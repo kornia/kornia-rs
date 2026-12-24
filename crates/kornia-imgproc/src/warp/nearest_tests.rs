@@ -245,9 +245,30 @@ fn warp_u8_rejects_unsupported_interpolation() -> Result<(), ImageError> {
     Ok(())
 }
 
+/// One result of `warp_u8_nearest_non_finite_matrices`: `v` is the special
+/// coefficient, and `dst` was filled with 9.
+fn check_special(
+    result: Result<(), ImageError>,
+    dst: &Image<u8, 3>,
+    src: &Image<u8, 3>,
+    v: f32,
+    what: &str,
+) {
+    match result {
+        Ok(()) => {
+            assert!(v.is_finite(), "{what} was accepted");
+            assert!(only_source_values(dst, src), "{what}");
+        }
+        Err(ImageError::CannotComputeDeterminant) => {
+            assert!(dst.as_slice().iter().all(|&b| b == 9), "{what}");
+        }
+        Err(e) => panic!("{what}: {e}"),
+    }
+}
+
 /// Non-finite or huge matrix coefficients neither panic nor read out of
-/// bounds: every output byte is a source value or 0. A homography that cannot
-/// be inverted is reported as an error instead.
+/// bounds: every output byte is a source value or 0, or the call is an error
+/// and `dst` is unchanged. NaN and infinity are always errors.
 #[test]
 fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
     let src = labelled_src::<3>(5, 4)?;
@@ -266,18 +287,19 @@ fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
             let mut m = affine;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest)?;
-            assert!(only_source_values(&dst, &src), "affine {m:?}");
+            let result = warp_affine_u8(&src, &mut dst, &m, InterpolationMode::Nearest);
+            check_special(result, &dst, &src, v, &format!("affine {m:?}"));
+            // A large translation is valid and moves the image out of view.
+            if v.abs() == 1e30 && (i == 2 || i == 5) {
+                assert!(dst.as_slice().iter().all(|&b| b == 0), "affine {m:?}");
+            }
         }
         for i in 0..9 {
             let mut m = homography;
             m[i] = v;
             let mut dst = Image::<u8, 3>::from_size_val(sz(7, 6), 9)?;
-            match warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest) {
-                Ok(()) => assert!(only_source_values(&dst, &src), "homography {m:?}"),
-                Err(ImageError::CannotComputeDeterminant) => {}
-                Err(e) => return Err(e),
-            }
+            let result = warp_perspective_u8(&src, &mut dst, &m, InterpolationMode::Nearest);
+            check_special(result, &dst, &src, v, &format!("homography {m:?}"));
         }
     }
     Ok(())
@@ -322,7 +344,7 @@ mod cuda {
 
     use super::*;
     use crate::cuda::color::test_utils::default_stream;
-    use crate::warp::perspective::invert_homography;
+    use crate::warp::{affine::inverse_affine_matrix, perspective::invert_homography};
 
     /// Device vs host for one u8 nearest warp. Both destinations start at 7, so
     /// a pixel the kernel leaves unwritten shows.
@@ -352,13 +374,27 @@ mod cuda {
         stream: &Arc<CudaStream>,
     ) {
         let a = [h[0], h[1], h[2], h[3], h[4], h[5]];
-        assert_u8_nearest_device_equals_host::<C>(
-            src_size,
-            dst_size,
-            stream,
-            &format!("affine {a:?}"),
-            |s, d| warp_affine_u8(s, d, &a, InterpolationMode::Nearest),
-        );
+        let affine = |s: &Image<u8, C>, d: &mut Image<u8, C>| {
+            warp_affine_u8(s, d, &a, InterpolationMode::Nearest)
+        };
+        if inverse_affine_matrix(&a).is_ok() {
+            assert_u8_nearest_device_equals_host::<C>(
+                src_size,
+                dst_size,
+                stream,
+                &format!("affine {a:?}"),
+                affine,
+            );
+        } else {
+            let src = labelled_src::<C>(src_size.width, src_size.height).unwrap();
+            let dst = Image::<u8, C>::from_size_val(dst_size, 7).unwrap();
+            let mut d_dst = dst.to_cuda(stream).unwrap();
+            assert!(matches!(
+                affine(&src.to_cuda(stream).unwrap(), &mut d_dst),
+                Err(ImageError::CannotComputeDeterminant)
+            ));
+            assert!(d_dst.to_host_owned().unwrap().as_slice() == dst.as_slice());
+        }
         if invert_homography(h).is_some() {
             assert_u8_nearest_device_equals_host::<C>(
                 src_size,

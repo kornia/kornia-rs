@@ -19,6 +19,9 @@ use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
 /// Returns:
 ///
 /// The inverted 2x3 affine transformation matrix.
+///
+/// If `m` is finite and its determinant is zero, every element of the result is
+/// zero.
 pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     let (a, b, c, d, e, f) = (m[0], m[1], m[2], m[3], m[4], m[5]);
 
@@ -39,6 +42,18 @@ pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
     let new_f = -(new_d * c + new_e * f);
 
     [new_a, new_b, new_c, new_d, new_e, new_f]
+}
+
+/// [`invert_affine_transform`], but an error if the determinant is zero, or if
+/// it or the inverse is not finite.
+pub(super) fn inverse_affine_matrix(m: &[f32; 6]) -> Result<[f32; 6], ImageError> {
+    let inv = invert_affine_transform(m);
+    // The linear part is all zero if the determinant is zero or overflows.
+    let singular = [inv[0], inv[1], inv[3], inv[4]].iter().all(|&v| v == 0.0);
+    if singular || inv.iter().any(|v| !v.is_finite()) {
+        return Err(ImageError::CannotComputeDeterminant);
+    }
+    Ok(inv)
 }
 
 /// Returns a 2x3 rotation matrix for a 2D rotation around a center point.
@@ -96,6 +111,12 @@ pub fn get_rotation_matrix2d(center: (f32, f32), angle: f32, scale: f32) -> [f32
 ///
 /// The output image with shape (new_height, new_width, channels).
 ///
+/// # Errors
+///
+/// * [`ImageError::CannotComputeDeterminant`] if the determinant of
+///   `m` is zero, or if it or the inverse is not finite in `f32`. `dst` is
+///   then unchanged.
+///
 /// # Example
 ///
 /// ```
@@ -139,11 +160,12 @@ pub fn warp_affine<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec
             .run(|stream| super::cuda::warp_affine_f32_cuda(src, dst, m, interpolation, stream));
     }
 
-    let m_inv = invert_affine_transform(m);
+    let m_inv = inverse_affine_matrix(m)?;
 
     let src_w = src.cols();
     let src_h = src.rows();
@@ -394,6 +416,9 @@ fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
+/// * [`ImageError::CannotComputeDeterminant`] if the determinant of
+///   `m` is zero, or if it or the inverse is not finite in `f32`. `dst` is
+///   then unchanged.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -442,12 +467,13 @@ fn warp_affine_u8_bilinear<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec.run(|stream| {
             super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Bilinear, stream)
         });
     }
 
-    let m_inv = invert_affine_transform(m);
+    let m_inv = inverse_affine_matrix(m)?;
     let src_w = src.cols() as i32;
     let src_h = src.rows() as i32;
     let src_stride = src.cols() * C;
@@ -522,12 +548,13 @@ fn warp_affine_u8_nearest<const C: usize>(
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::pair_residency(src, dst)?
     {
+        inverse_affine_matrix(m)?;
         return exec.run(|stream| {
             super::cuda::warp_affine_u8_cuda(src, dst, m, InterpolationMode::Nearest, stream)
         });
     }
 
-    let m_inv = invert_affine_transform(m);
+    let m_inv = inverse_affine_matrix(m)?;
     let (src_w, src_h) = (src.cols(), src.rows());
     let (src_w_f, src_h_f) = (src_w as f32, src_h as f32);
     let (dsx, dsy) = (m_inv[0], m_inv[3]);
@@ -558,6 +585,56 @@ fn warp_affine_u8_nearest<const C: usize>(
 mod tests {
 
     use kornia_image::{Image, ImageError, ImageSize};
+
+    /// A matrix without a usable inverse is an error in both modes and leaves
+    /// `dst` alone. A strong downscale is still valid.
+    #[test]
+    fn warp_affine_requires_an_inverse() -> Result<(), ImageError> {
+        use crate::interpolation::InterpolationMode::{Bilinear, Nearest};
+        let size = ImageSize {
+            width: 3,
+            height: 2,
+        };
+        let src = Image::<u8, 1>::new(size, vec![11, 12, 13, 14, 15, 16])?;
+        let src_f = Image::<f32, 1>::new(size, vec![11.0, 12.0, 13.0, 14.0, 15.0, 16.0])?;
+        let rejected = [
+            ("zero matrix", [0.0; 6]),
+            ("parallel rows", [2.0, 1.0, 5.0, 4.0, 2.0, -3.0]),
+            ("NaN", [1.0, 0.0, f32::NAN, 0.0, 1.0, 0.0]),
+            ("infinite", [f32::INFINITY, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            ("determinant overflows", [1e30, 0.0, 0.0, 0.0, 1e30, 0.0]),
+            (
+                "1 / determinant overflows",
+                [1e-20, 0.0, 0.0, 0.0, 1e-20, 0.0],
+            ),
+        ];
+        for mode in [Nearest, Bilinear] {
+            let mut dst = Image::<u8, 1>::from_size_val(size, 200)?;
+            let mut dst_f = Image::<f32, 1>::from_size_val(size, 200.0)?;
+            for (what, m) in &rejected {
+                let results = [
+                    super::warp_affine_u8(&src, &mut dst, m, mode),
+                    super::warp_affine(&src_f, &mut dst_f, m, mode),
+                ];
+                for result in results {
+                    assert!(
+                        matches!(result, Err(ImageError::CannotComputeDeterminant)),
+                        "{what} {mode:?}: {result:?}"
+                    );
+                }
+            }
+            assert_eq!(dst.as_slice(), [200; 6]);
+            assert_eq!(dst_f.as_slice(), [200.0; 6]);
+
+            // Only the first pixel maps into the source.
+            let m = [1e-3, 0.0, 0.0, 0.0, 1e-3, 0.0];
+            super::warp_affine_u8(&src, &mut dst, &m, mode)?;
+            super::warp_affine(&src_f, &mut dst_f, &m, mode)?;
+            assert_eq!(dst.as_slice(), [11, 0, 0, 0, 0, 0]);
+            assert_eq!(dst_f.as_slice(), [11.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        Ok(())
+    }
 
     /// A destination pixel whose source coordinate lands *exactly* on the top or
     /// left edge (`sx == 0.0` / `sy == 0.0`) is inside the image and must be

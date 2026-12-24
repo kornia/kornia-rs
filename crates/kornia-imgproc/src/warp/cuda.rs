@@ -408,6 +408,43 @@ mod tests {
         assert!(matches!(err, ImageError::MixedResidency), "got {err:?}");
     }
 
+    /// A device pair rejects a singular matrix and keeps `dst`. For a mixed
+    /// pair the residency error comes first.
+    #[test]
+    fn singular_affine_is_a_typed_error() {
+        let stream = default_stream();
+        let (src, mut host_dst) = host_pair(16, 16);
+        let d_src = src.to_cuda(&stream).unwrap();
+        let mut d_dst = src.to_cuda(&stream).unwrap();
+        let m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for mode in [InterpolationMode::Nearest, InterpolationMode::Bilinear] {
+            let err = warp_affine(&d_src, &mut d_dst, &m, mode).unwrap_err();
+            assert!(
+                matches!(err, ImageError::CannotComputeDeterminant),
+                "got {err:?}"
+            );
+            let err = warp_affine(&d_src, &mut host_dst, &m, mode).unwrap_err();
+            assert!(matches!(err, ImageError::MixedResidency), "got {err:?}");
+        }
+        assert_eq!(d_dst.to_host_owned().unwrap().as_slice(), src.as_slice());
+
+        let src_u8 = Image::<u8, 3>::from_size_val(src.size(), 7).unwrap();
+        let d_src_u8 = src_u8.to_cuda(&stream).unwrap();
+        let mut d_dst_u8 = Image::<u8, 3>::from_size_val(src.size(), 9)
+            .unwrap()
+            .to_cuda(&stream)
+            .unwrap();
+        for mode in [InterpolationMode::Nearest, InterpolationMode::Bilinear] {
+            let err = crate::warp::warp_affine_u8(&d_src_u8, &mut d_dst_u8, &m, mode).unwrap_err();
+            assert!(
+                matches!(err, ImageError::CannotComputeDeterminant),
+                "got {err:?}"
+            );
+        }
+        let kept = d_dst_u8.to_host_owned().unwrap();
+        assert!(kept.as_slice().iter().all(|&v| v == 9));
+    }
+
     /// A device pair with a channel count the kernels don't support errors —
     /// never a silent CPU fallback.
     #[test]

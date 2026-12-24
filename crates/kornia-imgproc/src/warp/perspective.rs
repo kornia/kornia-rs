@@ -31,7 +31,8 @@ fn adjugate3x3(m: &[f32; 9]) -> [f32; 9] {
 
 /// Invert a 3×3 homography matrix.
 ///
-/// Returns `None` for singular or near-singular matrices.  The singularity
+/// Returns `None` for singular or near-singular matrices, and if the
+/// determinant or the inverse is not finite.  The singularity
 /// test is **scale-invariant**: the determinant is normalised by `|h[8]|³`
 /// before comparison so that a geometrically valid but unnormalised homography
 /// (all entries multiplied by a small scalar) is not incorrectly rejected —
@@ -47,7 +48,7 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     } else {
         det
     };
-    if det_norm.abs() < 1e-10 {
+    if !det.is_finite() || det_norm.abs() < 1e-10 {
         return None;
     }
     let adj = adjugate3x3(m);
@@ -56,7 +57,7 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     for i in 0..9 {
         inv[i] = adj[i] * inv_det;
     }
-    Some(inv)
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
 pub(super) fn inverse_perspective_matrix(m: &[f32; 9]) -> Result<[f32; 9], ImageError> {
@@ -189,7 +190,8 @@ pub fn warp_perspective<const C: usize>(
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
-/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular.
+/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular, or if its
+///   determinant or inverse is not finite in `f32`.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -473,6 +475,23 @@ mod tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn invert_homography_requires_finite_values() {
+        let diag = |s: f32| [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, 1.0];
+        let mut nan = diag(1.0);
+        nan[5] = f32::NAN;
+        assert_eq!(super::invert_homography(&nan), None);
+        // The determinant overflows.
+        assert_eq!(super::invert_homography(&diag(1e30)), None);
+        // The determinant is 1e-6, but the inverse translation overflows.
+        let mut far = diag(1e-3);
+        far[2] = 1e37;
+        assert_eq!(super::invert_homography(&far), None);
+
+        let inv = super::invert_homography(&diag(0.5)).expect("a downscale is valid");
+        assert_eq!(inv, diag(2.0));
     }
 
     #[test]
