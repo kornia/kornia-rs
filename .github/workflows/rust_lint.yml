@@ -29,19 +29,28 @@ permissions:
 jobs:
   lint:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Rustfmt
+            runner: ubuntu-latest
             command: rust-fmt-check
             needs-sccache: false
           - name: Clippy
+            runner: ubuntu-latest
             command: rust-clippy
             needs-sccache: true
           - name: Check
+            runner: ubuntu-latest
             command: rust-check
+            needs-sccache: true
+          # NEON code behind cfg(target_arch = "aarch64") is never compiled
+          # by the x86_64 Clippy job above, so lint it on arm too (#1856).
+          - name: Clippy - aarch64
+            runner: ubuntu-24.04-arm
+            command: rust-clippy
             needs-sccache: true
 
     steps:
