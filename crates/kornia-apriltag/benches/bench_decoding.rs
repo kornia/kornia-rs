@@ -64,6 +64,15 @@ fn bench_decoding(c: &mut Criterion) {
         });
     });
 
+    let board_config = DecodeTagsConfig::kalibr_april_grid().unwrap();
+    let mut board_detector = AprilTagDecoder::new(board_config, gray_img.size()).unwrap();
+    c.bench_function("kornia-apriltag/kalibr_april_grid", |b| {
+        b.iter(|| {
+            std::hint::black_box(board_detector.decode(&gray_img).unwrap());
+            board_detector.clear();
+        });
+    });
+
     bench_estimate_pose(c, &kornia_detector.decode(&gray_img).unwrap()[0]);
     bench_cached_clusters(c, &gray_img);
 

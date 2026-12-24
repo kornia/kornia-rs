@@ -13,6 +13,7 @@
 ## 🔑 Key Features
 
 *   **Multi-Family Support:** Detects various tag families including `Tag16H5`, `Tag25H9`, `Tag36H11`, and Circle tags (`TagCircle21H7`, `TagCircle49H12`).
+*   **Calibration Boards:** Detects the tags of a printed Kalibr AprilGrid and gives their 3D points on the board.
 *   **High Performance:** Optimized implementation with efficient image thresholding, segmentation, and quad fitting.
 *   **Configurable Pipeline:** Fine-tune detection parameters such as sharpening, edge refinement, and quad decimation.
 *   **Pure Rust:** No external C/C++ dependencies, ensuring easy compilation and cross-platform support.
@@ -64,6 +65,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+```
+
+### Detecting a Kalibr AprilGrid
+
+The tags of a Kalibr AprilGrid have a wider black border and touch the board's corner squares, so they need their own config:
+
+```rust
+use kornia_apriltag::{board::AprilGridBoard, AprilTagDecoder, DecodeTagsConfig};
+
+let board = AprilGridBoard::from_kalibr(6, 6, 0.088, 0.3);
+let mut decoder = AprilTagDecoder::new(DecodeTagsConfig::kalibr_april_grid()?, image.size())?;
+for tag in decoder.decode(&image)? {
+    // Top-left, top-right, bottom-right and bottom-left on the board, like the 3D points.
+    let pixels = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|(x, y)| tag.quad.homography_project(x, y));
+    let points = board.object_points(tag.id);
 }
 ```
 

@@ -137,6 +137,20 @@ impl PyDecodeTagsConfig {
             PyErr::new::<PyException, _>(e.to_string())
         })?))
     }
+
+    /// Create the config for a printed Kalibr AprilGrid.
+    ///
+    /// Its tag36h11 tags have a black border two bits wide and touch the board's corner
+    /// squares. This config finds only some of the tags with the usual one-bit border.
+    ///
+    /// Returns:
+    ///     A new `DecodeTagsConfig`.
+    #[staticmethod]
+    pub fn kalibr_april_grid() -> PyResult<Self> {
+        Ok(Self(DecodeTagsConfig::kalibr_april_grid().map_err(
+            |e| PyErr::new::<PyException, _>(e.to_string()),
+        )?))
+    }
 }
 
 #[pyclass(name = "FitQuadConfig", eq, get_all, set_all, from_py_object)]

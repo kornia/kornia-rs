@@ -41,6 +41,8 @@ impl AprilGridBoard {
 
     /// New board from the Kalibr convention, where spacing is a RATIO of the tag size
     /// (`gap = spacing_ratio * tag_size`).
+    ///
+    /// Detect its tags with [`DecodeTagsConfig::kalibr_april_grid`](crate::DecodeTagsConfig::kalibr_april_grid).
     pub fn from_kalibr(rows: usize, cols: usize, tag_size_m: f64, spacing_ratio: f64) -> Self {
         Self::new(rows, cols, tag_size_m, spacing_ratio * tag_size_m)
     }

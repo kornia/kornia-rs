@@ -122,6 +122,28 @@ def test_apriltag_decoder():
         assert ay == pytest.approx(ey, abs=0.5)
 
 
+def test_kalibr_april_grid():
+    # Tag 0 in the code table of Kalibr's target generator, first bit at the top left; a zero
+    # bit is black. Around it: the two-bit border and the board's corner squares.
+    code = 0xD5D628584
+    bits = [(code >> (35 - i)) & 1 for i in range(36)]
+    cells = np.ones((20, 20), dtype=np.uint8)
+    cells[5:15, 5:15] = 0
+    cells[7:13, 7:13] = np.reshape(bits, (6, 6))
+    for y in (2, 15):
+        for x in (2, 15):
+            cells[y : y + 3, x : x + 3] = 0
+    img = (30 + 190 * np.kron(cells, np.ones((8, 8), dtype=np.uint8)))[..., None]
+    size = K.image.ImageSize(160, 160)
+
+    config = K.apriltag.DecodeTagsConfig.kalibr_april_grid()
+    detection = K.apriltag.AprilTagDecoder(config, size).decode(img)
+    assert [d.id for d in detection] == [0]
+    expected_quad = [(120.0, 40.0), (120.0, 120.0), (40.0, 120.0), (40.0, 40.0)]
+    for corner, expected in zip(detection[0].quad.corners, expected_quad):
+        assert corner == pytest.approx(expected, abs=0.5)
+
+
 def test_decode_tags_config_tag_families_getter():
     kinds = [TagFamilyKind("tag36_h11"), TagFamilyKind("tag16_h5")]
     config = K.apriltag.DecodeTagsConfig(kinds)
