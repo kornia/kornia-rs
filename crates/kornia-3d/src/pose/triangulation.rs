@@ -50,7 +50,9 @@ pub struct TriangulationConfig {
     /// ambiguous (near-degenerate motion: pure rotation, planar scene, or
     /// very low parallax), and `two_view_estimate` returns
     /// `TwoViewError::AmbiguousCheirality` instead of silently committing to a
-    /// pose that two candidates score equally well. Set to 1.0 to disable.
+    /// pose that two candidates score equally well. When a homography is
+    /// ambiguous, only its poses above this fraction of the best count can
+    /// confirm the fallback to the epipolar pose. Set to 1.0 to disable.
     /// Default 0.7 follows ORB-SLAM3's `Initializer::ReconstructF` rule.
     pub cheirality_ambiguity_max: f64,
 }

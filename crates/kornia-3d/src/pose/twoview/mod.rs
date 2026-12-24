@@ -19,7 +19,8 @@
 //!     │   ────────────────────────────────────────────────────────────
 //!     ▼
 //! Model selection: H wins iff H_inliers > 0.8 × epipolar_inliers (planar scene);
-//! an H whose pose is ambiguous falls back to the epipolar pose
+//! an H whose best poses tie falls back to the epipolar pose if that has
+//! support off the plane and agrees with one of the tied poses
 //!     │
 //!     ▼
 //! Cheirality vote (4 candidates from E, ≥4 from H):
@@ -85,7 +86,7 @@ use crate::pose::{
     decompose_essential, decompose_homography, enforce_essential_constraints,
     essential_from_fundamental, HomographyError,
 };
-use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64, SO3F64};
 use rand::{rngs::ChaCha12Rng, Rng, SeedableRng};
 
 mod lo_lm;
@@ -994,10 +995,12 @@ impl TwoViewEstimator {
     /// frame pair. A homography RANSAC that finds no model is not an error (the
     /// homography cannot win). A homography that wins with an ambiguous pose
     /// falls back to the epipolar pose when at least 5 epipolar inliers lie off
-    /// its plane (transfer error above twice the homography threshold), and
-    /// otherwise returns its own [`TwoViewError::AmbiguousCheirality`]: on a
-    /// plane the epipolar pose is undetermined. Errors from a custom
-    /// [`EpipolarSolver`] are returned unchanged.
+    /// its plane (transfer error above twice the homography threshold) and that
+    /// pose is within 5° (rotation) and 20° (translation direction) of one of
+    /// the homography's tied poses. Otherwise it returns its own
+    /// [`TwoViewError::AmbiguousCheirality`]: on a plane the epipolar pose is
+    /// undetermined. Errors from a custom [`EpipolarSolver`] are returned
+    /// unchanged.
     pub fn estimate(
         &self,
         x1: &[Vec2F64],
@@ -1118,6 +1121,8 @@ impl TwoViewEstimator {
                 .powi(2),
         };
 
+        let mut ambiguity = None;
+        let mut tied_poses = Vec::new();
         if let Some(h) = res_h.filter(|h| {
             (h.inlier_count as f64) > self.homography_inlier_ratio * (epi.inlier_count as f64)
         }) {
@@ -1130,10 +1135,11 @@ impl TwoViewEstimator {
                 model: TwoViewModel::Homography(homography),
             };
             // A homography whose two best poses tie falls back to the
-            // epipolar model, if that model has support off the plane. One
+            // epipolar model, if that model has support off the plane and its
+            // pose agrees with one of the tied ones (checked below). One
             // with no pose in front of both cameras does not: on a plane
             // without parallax the epipolar pose is no better.
-            match self.pose_from(&views, candidate) {
+            match self.pose_from(&views, candidate, &mut tied_poses) {
                 Err(err @ TwoViewError::AmbiguousCheirality { .. }) => {
                     let off_plane = count_off_plane_inliers(
                         x1,
@@ -1145,6 +1151,7 @@ impl TwoViewEstimator {
                     if off_plane < MIN_FALLBACK_OFF_PLANE_INLIERS {
                         return Err(err);
                     }
+                    ambiguity = Some(err);
                 }
                 result => return result,
             }
@@ -1159,15 +1166,26 @@ impl TwoViewEstimator {
             residual_threshold: epi.residual_threshold,
             model: epi.model,
         };
-        self.pose_from(&views, candidate)
+        let result = self.pose_from(&views, candidate, &mut Vec::new())?;
+        if let Some(err) = ambiguity {
+            let agrees = tied_poses
+                .iter()
+                .any(|(r, t)| poses_agree(r, t, &result.rotation, &result.translation));
+            if !agrees {
+                return Err(err);
+            }
+        }
+        Ok(result)
     }
 
     /// Pick `candidate`'s pose by the cheirality vote, triangulate its inliers
-    /// and refine it.
+    /// and refine it. On [`TwoViewError::AmbiguousCheirality`], `tied_poses`
+    /// receives the winner and every pose too close to it in the vote.
     fn pose_from(
         &self,
         views: &Views<'_>,
         candidate: Candidate,
+        tied_poses: &mut Vec<(Mat3F64, Vec3F64)>,
     ) -> Result<TwoViewResult, TwoViewError> {
         let Candidate {
             poses,
@@ -1190,6 +1208,7 @@ impl TwoViewEstimator {
         let mut best_count = 0usize;
         let mut second_count = 0usize;
         let mut best_idx = None;
+        let mut counts = Vec::with_capacity(poses.len());
         for (idx, (r, t)) in poses.iter().enumerate() {
             let count = count_cheirality_fast(
                 &views.rays1,
@@ -1199,6 +1218,7 @@ impl TwoViewEstimator {
                 t,
                 views.min_parallax_sin2,
             );
+            counts.push(count);
             if count >= self.triangulation.min_cheirality_count && count > best_count {
                 second_count = best_count;
                 best_count = count;
@@ -1222,6 +1242,13 @@ impl TwoViewEstimator {
         if ambiguity_max < 1.0 && best_count > 0 {
             let ratio = second_count as f64 / best_count as f64;
             if ratio > ambiguity_max {
+                let tied = |count: usize| count as f64 / best_count as f64 > ambiguity_max;
+                tied_poses.extend(
+                    poses
+                        .iter()
+                        .zip(counts)
+                        .filter_map(|(&pose, count)| tied(count).then_some(pose)),
+                );
                 return Err(TwoViewError::AmbiguousCheirality {
                     best: best_count,
                     second: second_count,
@@ -1274,6 +1301,39 @@ impl TwoViewEstimator {
 /// (3 seeds), 81 of 14850 runs become errors and pose mAA@10° goes from 0.4505
 /// to 0.4492.
 const MIN_FALLBACK_OFF_PLANE_INLIERS: usize = 5;
+
+/// Largest rotation, in degrees, between the fallback's epipolar pose and the
+/// closest of the homography's tied poses.
+///
+/// If the plane is real, the true pose is one of those, so an epipolar pose far
+/// from all of them rests on wrong matches that happen to fit the fundamental
+/// matrix.
+///
+/// Measured on 222 pairs of a flat recording (TUM
+/// `fr3_nostructure_texture_far`, SIFT matches; wrong is more than 5° or 20°
+/// off the ground truth), 60 right and 122 wrong poses without the limits:
+///
+/// - 5° and 20°: 59 right, 66 wrong.
+/// - 2.5° and 10°: 43 right, 64 wrong.
+/// - 10° and 40°: 60 right, 97 wrong.
+///
+/// The limits were chosen on this recording. They hold on a flat one that was
+/// not used for the choice (`fr3_nostructure_texture_near_withloop`): fewer
+/// wrong poses, and no right one lost.
+const MAX_FALLBACK_ROTATION_DEG: f64 = 5.0;
+
+/// Largest angle, in degrees, between the two poses' translation directions.
+/// See [`MAX_FALLBACK_ROTATION_DEG`].
+const MAX_FALLBACK_TRANSLATION_DEG: f64 = 20.0;
+
+/// Whether two poses are within [`MAX_FALLBACK_ROTATION_DEG`] and
+/// [`MAX_FALLBACK_TRANSLATION_DEG`] of each other. Opposite translations differ.
+fn poses_agree(r1: &Mat3F64, t1: &Vec3F64, r2: &Mat3F64, t2: &Vec3F64) -> bool {
+    let rotation = SO3F64::from_matrix(&(r1.transpose() * *r2)).angle();
+    let cos_translation = t1.normalize().dot(t2.normalize());
+    rotation <= MAX_FALLBACK_ROTATION_DEG.to_radians()
+        && cos_translation >= MAX_FALLBACK_TRANSLATION_DEG.to_radians().cos()
+}
 
 /// Multiple of the homography threshold beyond which a correspondence's
 /// transfer error puts it off the homography's plane. Twice the inlier
