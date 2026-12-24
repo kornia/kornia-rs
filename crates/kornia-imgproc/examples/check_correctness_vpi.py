@@ -48,6 +48,8 @@ import sys
 
 import numpy as np
 
+from correctness_helpers import ramp, report
+
 try:
     import vpi  # noqa: F401 — just test availability
     HAS_VPI = True
@@ -58,18 +60,10 @@ RESIZE_BIN = "./target/release/examples/dump_cuda_resize"
 WARP_AFF_BIN = "./target/release/examples/dump_cuda_warp_affine"
 WARP_PER_BIN = "./target/release/examples/dump_cuda_warp_perspective"
 
-PASS = "\033[32m✅ PASS\033[0m"
-FAIL = "\033[31m❌ FAIL\033[0m"
-INFO = "\033[33m⚠  INFO\033[0m"
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def ramp(n: int) -> np.ndarray:
-    return (np.arange(n, dtype=np.float64) / max(n - 1, 1)).astype(np.float32)
-
 
 def run_rust(bin_path: str, *args) -> dict:
     out = subprocess.run(
@@ -77,24 +71,6 @@ def run_rust(bin_path: str, *args) -> dict:
         capture_output=True, text=True, check=True,
     ).stdout
     return json.loads(out)
-
-
-def report(label: str, gpu: np.ndarray, ref: np.ndarray, tol: float | None) -> bool:
-    diff = np.abs(gpu.astype(np.float64) - ref.astype(np.float64))
-    max_err = float(diff.max())
-    mean_err = float(diff.mean())
-
-    if tol is None:
-        status = INFO
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}  (report only)"
-        ok = True
-    else:
-        ok = max_err <= tol
-        status = PASS if ok else FAIL
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}  tol={tol:.0e}"
-
-    print(f"  {status}  {label:<52}  {verdict}")
-    return ok
 
 
 def np_to_vpi_f32(arr: np.ndarray):
@@ -245,7 +221,7 @@ def check_resize(all_ok: bool) -> bool:
             continue
 
         label = f"resize {mode:8}  {sw}×{sh}→{dw}×{dh}"
-        ok = report(label, gpu, ref, tol)
+        ok = report(label, gpu, ref, tol, label_width=52)
         all_ok = all_ok and ok
 
     return all_ok
@@ -279,7 +255,7 @@ def check_warp_affine(all_ok: bool) -> bool:
             continue
 
         label = f"warp_affine {mode:8}  {w}×{h}  angle={angle:5.1f}°"
-        ok = report(label, gpu, ref, tol)
+        ok = report(label, gpu, ref, tol, label_width=52)
         all_ok = all_ok and ok
 
     return all_ok
@@ -313,7 +289,7 @@ def check_warp_perspective(all_ok: bool) -> bool:
             continue
 
         label = f"warp_perspective {mode:8}  {w}×{h}  angle={angle:5.1f}°"
-        ok = report(label, gpu, ref, tol)
+        ok = report(label, gpu, ref, tol, label_width=52)
         all_ok = all_ok and ok
 
     return all_ok
