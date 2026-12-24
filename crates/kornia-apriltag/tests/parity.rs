@@ -40,6 +40,13 @@ use kornia_image::{Image, ImageSize};
 /// ≤0.6 px, so a 1.0 px tolerance comfortably covers real FP precision differences.
 const CORNER_TOLERANCE: f32 = 1.0;
 
+/// Maximum allowed difference between the C and kornia decision margins.
+///
+/// The margin depends on the corners. On `apriltags_tag36h11.jpg` the one tag whose corners
+/// are 0.5 px from C's differs by 3.6, every other tag by less than 0.3. Reading the tag bits
+/// half a pixel off changes it by up to 23.
+const MARGIN_TOLERANCE: f32 = 5.0;
+
 /// Number of codes in Tag36H11, one image each in `apriltag-imgs/tag36h11`.
 const TAG36H11_CODES: usize = 587;
 
@@ -98,18 +105,18 @@ fn build_kornia_detector(width: usize, height: usize, downscale_factor: usize) -
 }
 
 /// Run the C detector on a grayscale byte slice. Returns every detection as
-/// `(id, hamming, corners)` — scenes contain repeated ids; never key by id.
+/// `(id, hamming, decision_margin, corners)` — scenes contain repeated ids; never key by id.
 fn run_c(
     gray: &[u8],
     width: usize,
     height: usize,
     det: &mut apriltag::Detector,
-) -> Vec<(usize, usize, [[f64; 2]; 4])> {
+) -> Vec<(usize, usize, f32, [[f64; 2]; 4])> {
     let mut c_img = apriltag::Image::zeros_with_stride(width, height, width).unwrap();
     c_img.as_slice_mut().copy_from_slice(gray);
     det.detect(&c_img)
         .into_iter()
-        .map(|d| (d.id(), d.hamming(), d.corners()))
+        .map(|d| (d.id(), d.hamming(), d.decision_margin(), d.corners()))
         .collect()
 }
 
@@ -174,6 +181,7 @@ fn best_corner_alignment(c_corners: &[[f64; 2]; 4], k_det: &KorniaDetection) -> 
 /// For every C detection, finds the spatially closest Kornia candidate (from the full
 /// pre-dedup set) and asserts:
 /// - hamming distances match exactly
+/// - decision margins agree within `MARGIN_TOLERANCE`
 /// - corner coordinates agree within `corner_tolerance_px` under best-alignment permutation
 ///
 /// Using the full candidate set (not just the max-margin-per-id survivor) handles images
@@ -205,7 +213,7 @@ fn check_image(
     let mut global_max_delta: f32 = 0.0;
 
     // Every C detection must have a spatially close Kornia candidate with matching hamming.
-    for &(c_id, c_hamming, c_corners) in &c_dets {
+    for &(c_id, c_hamming, c_margin, c_corners) in &c_dets {
         let c_corners = &c_corners;
         // Filter candidates to those with same id AND hamming ≤ c_hamming (including equal).
         // We match on id AND hamming to mirror C's quick-decode semantics.
@@ -270,6 +278,17 @@ fn check_image(
             max_delta,
             corner_tolerance_px,
             best_perm
+        );
+
+        let margin_delta = (k.decision_margin - c_margin).abs();
+        println!(
+            "    decision margin: C={c_margin:.3}  kornia={:.3}  delta={margin_delta:.3}",
+            k.decision_margin
+        );
+        assert!(
+            margin_delta <= MARGIN_TOLERANCE,
+            "[{label}] tag ID {c_id}: decision margin {:.3}, C {c_margin:.3}",
+            k.decision_margin
         );
     }
 
