@@ -11,6 +11,10 @@ One row per kernel (and arch), plus a short section. Method:
 | `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
 | `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.193 | 1.21-1.35 (1 thread) | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
 | `apply_colormap_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.362 | not recorded | 0.39 median (clocks locked) |
+| `rgb_from_rgba_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.221-0.223 | 2.09-2.20 (20 threads) | 0.988 min, 0.968 median (unlocked; 0.621 at 1080p) |
+| `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | pending | | | pending maintainer Orin run |
+| `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.220-0.223 | 2.32-2.50 (20 threads) | 0.982 min, 0.993 median (unlocked; 0.592 at 1080p) |
+| `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | pending | | | pending maintainer Orin run |
 
 ## System
 
@@ -305,3 +309,45 @@ thread goes byte by byte over 4 pixels one block stride apart.
   0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
   9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread), over
   the 8 library-comparison runs: 1.22-1.26, 0.27-0.28, 0.010.
+
+## `rgb_from_rgba_u8` and `rgb_from_bgra_u8`
+
+4->3 channel strip (drop alpha; `bgra` also swaps R and B), 4 px/thread: four
+`u32` loads (16 bytes), three `u32` stores (12 RGB bytes), with a byte path for
+the final partial quad and unaligned (odd-offset DLPack) slices. Replaces
+main's 1 px/thread NVRTC kernels as default while keeping them as fallbacks;
+the `_bg_` alpha-blend variants remain on NVRTC (#1591).
+
+- **Codegen (`ptxas -v`, `sm_75`/`sm_87`/`sm_89`):** `rgb_from_rgba_u8` uses 14
+  registers, `rgb_from_bgra_u8` uses 16 registers; both report 0 bytes stack
+  frame and 0 spill stores/loads.
+- **Parity:** `rgb_from_rgba_u8_bit_exact`, `rgb_from_bgra_u8_bit_exact`,
+  `*_nvrtc_fallback_bit_exact`, `rgb_from_rgba_u8_degenerate_npixels`,
+  `rgb_from_rgba_u8_kernel_selection`, `rgb_from_rgba_u8_misaligned_alias`,
+  `rgb_from_rgba_u8_orders_streams`, and `rgb_from_rgba_u8_shape_and_residency`
+  pass against the public CPU `rgb_from_rgba` / `rgb_from_bgra` functions (plus
+  `orin-test-bench.sh` passing all 17 PTX entries on `sm_121`).
+- **vs main's NVRTC on RTX Spark N1X (`sm_121`, driver 621.14, CUDA 13.5,
+  clocks unlocked):** `scripts/cuda-oxide/orin-test-bench.sh --base
+  upstream/main --cycles 5` (ran against `cbee38fb` on 2026-12-25 before
+  rebasing onto `eec7cfcd`, whose intervening commits do not touch `swizzle.rs`,
+  `device/src/color.rs`, or `bench_cuda_oxide.rs`; separate target dirs,
+  binaries alternated). Min / median of the 5 cycle minima, ms (320x240 is
+  launch-bound and omitted):
+
+  | Kernel | Size | head (oxide) | main (NVRTC) | head/main |
+  |---|---|---:|---:|---:|
+  | `rgb_from_rgba_u8` | 3840x2160 | 0.2208 / 0.2229 | 0.2234 / 0.2302 | 0.988 / 0.968 |
+  | `rgb_from_rgba_u8` | 1920x1080 | 0.0291 / 0.0300 | 0.0481 / 0.0483 | 0.605 / 0.621 |
+  | `rgb_from_bgra_u8` | 3840x2160 | 0.2198 / 0.2230 | 0.2239 / 0.2245 | 0.982 / 0.993 |
+  | `rgb_from_bgra_u8` | 1920x1080 | 0.0286 / 0.0292 | 0.0479 / 0.0493 | 0.597 / 0.592 |
+
+  At 4K (~58 MB read+write) both kernels saturate DRAM bandwidth (~263-264
+  GB/s); at 1080p (L2-resident) the 4 px/thread word path cuts runtime by
+  ~38-41%.
+- **Orin (`sm_87`) and external GPU baselines (VPI / OpenCV CUDA / NPP):** Not
+  run locally: VPI requires a Jetson Orin (none available locally; Orin timing
+  cells are left empty for a maintainer run of
+  `scripts/cuda-oxide/orin-test-bench.sh --base upstream/main`), OpenCV CUDA is
+  not installed on this ARM64 WSL2 machine, and NPP has no in-repo benchmark
+  harness.
