@@ -7,3 +7,6 @@ if __name__ == "__main__":
     rows = np.random.default_rng(17).integers(256, size=(1000, 32), dtype=np.uint8)
     vocab = OrbVocabulary.train(rows, max_depth=3)
     compat_print("transform", bench(lambda: vocab.transform(rows)))
+    compat_print(
+        "transform_with_direct_index", bench(lambda: vocab.transform_with_direct_index(rows))
+    )

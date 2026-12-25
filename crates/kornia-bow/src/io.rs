@@ -1,5 +1,7 @@
+//! Read and write binary vocabularies as files or byte buffers.
+
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Write};
 
 use crate::{
     metric::{DistanceMetric, MetricType},
@@ -14,9 +16,34 @@ const PREALLOC_BLOCKS: usize = 1 << 16;
 
 impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
     /// Persists the vocabulary to a file.
+    ///
+    /// # Errors
+    /// Returns an error if creating, encoding or flushing the file fails.
     pub fn save(&self, path: &str) -> BowResult<()> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
+        self.write_to(BufWriter::new(File::create(path)?))
+    }
+
+    /// Returns the full binary vocabulary in the format written by [`Self::save`].
+    ///
+    /// # Errors
+    /// Returns [`BowError::Bincode`] if encoding fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use kornia_bow::orb_slam3::{OrbVocabulary, pack_orb_descriptor};
+    /// let rows = [pack_orb_descriptor(&[0; 32]); 10];
+    /// let bytes = OrbVocabulary::train(&rows, 1)?.to_bytes()?;
+    /// let restored = OrbVocabulary::from_bytes(&bytes)?;
+    /// assert_eq!(restored.to_bytes()?, bytes);
+    /// # Ok::<(), kornia_bow::BowError>(())
+    /// ```
+    pub fn to_bytes(&self) -> BowResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write_to(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn write_to(&self, mut writer: impl Write) -> BowResult<()> {
         let config = bincode::config::standard();
 
         bincode::encode_into_std_write(B as u64, &mut writer, config)
@@ -26,6 +53,7 @@ impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
         bincode::encode_into_std_write(self, &mut writer, config)
             .map_err(|e| BowError::Bincode(e.to_string()))?;
 
+        writer.flush()?;
         Ok(())
     }
 
@@ -54,7 +82,24 @@ impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
     pub fn load(path: &str) -> BowResult<Self> {
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        let mut reader = BufReader::new(file);
+        Self::read_from(BufReader::new(file), file_len)
+    }
+
+    /// Decodes one complete .bow file or [`Self::to_bytes`] result using [`Self::load`]'s checks.
+    ///
+    /// # Errors
+    /// Returns the same decode and validation errors as [`Self::load`], or
+    /// [`BowError::Bincode`] if bytes remain after the vocabulary.
+    pub fn from_bytes(mut bytes: &[u8]) -> BowResult<Self> {
+        let len = bytes.len() as u64;
+        let tree = Self::read_from(&mut bytes, len)?;
+        if !bytes.is_empty() {
+            return Err(BowError::Bincode("trailing vocabulary data".into()));
+        }
+        Ok(tree)
+    }
+
+    fn read_from(mut reader: impl Read, file_len: u64) -> BowResult<Self> {
         // Every value below is decoded with its own call, so this caps the bytes a
         // single header field or block may claim (bincode checks container lengths
         // against it before allocating).
@@ -183,6 +228,57 @@ mod tests {
         let path = write_raw_vocab(&dir, u64::MAX / 1024, &[], 0);
         let result = Vocabulary::<B, Hamming<D>>::load(&path);
         assert!(matches!(result, Err(BowError::VocabularyTooLarge { .. })));
+    }
+
+    #[test]
+    fn bytes_use_file_format_and_checks() -> Result<(), Box<dyn std::error::Error>> {
+        type Tree = Vocabulary<B, Hamming<D>>;
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("tree.bow");
+        let leaf = BlockCluster {
+            content: BlockContent::Leaf(Default::default()),
+            ..Default::default()
+        };
+        let mut tree = Tree {
+            blocks: vec![leaf],
+            root_idx: 0,
+        };
+        // The buffer accepts the tree, but the empty slice rejects the final write.
+        let buffered = BufWriter::new(&mut [] as &mut [u8]);
+        assert!(matches!(tree.write_to(buffered), Err(BowError::Io(_))));
+        tree.save(&file.to_string_lossy())?;
+        let bytes = tree.to_bytes()?;
+        assert_eq!(bytes, std::fs::read(&file)?);
+        assert_eq!(Tree::from_bytes(&bytes)?.to_bytes()?, bytes);
+        assert!(Tree::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Tree::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_err());
+        assert!(matches!(
+            Vocabulary::<2, Hamming<D>>::from_bytes(&bytes),
+            Err(BowError::VocabularyMismatch { .. })
+        ));
+        assert!(matches!(
+            Vocabulary::<B, L2<D>>::from_bytes(&bytes),
+            Err(BowError::MetricMismatch { .. })
+        ));
+        tree.root_idx = 1;
+        assert!(matches!(
+            Tree::from_bytes(&tree.to_bytes()?),
+            Err(BowError::CorruptedVocabulary)
+        ));
+        tree.root_idx = 0;
+        tree.blocks[0].content = BlockContent::Internal(InternalMeta {
+            children_base_idx: u32::MAX,
+        });
+        assert!(matches!(
+            Tree::from_bytes(&tree.to_bytes()?),
+            Err(BowError::CorruptedVocabulary)
+        ));
+        let path = write_raw_vocab(&dir, u64::MAX, &[], 0);
+        assert!(matches!(
+            Tree::from_bytes(&std::fs::read(path)?),
+            Err(BowError::VocabularyTooLarge { .. })
+        ));
+        Ok(())
     }
 
     #[test]
