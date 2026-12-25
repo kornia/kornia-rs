@@ -228,7 +228,13 @@ fn parse_point3d_line(line: &str) -> Result<ColmapPoint3d, ColmapError> {
 fn parse_image_line(line1: &str, line2: &str) -> Result<ColmapImage, ColmapError> {
     // split the line into parts by whitespace
     let parts1 = line1.split_whitespace().collect::<Vec<_>>();
-    let parts2 = line2.split_whitespace().collect::<Vec<_>>();
+    // A `#` line in the POINTS2D position holds no points: COLMAP's reader
+    // stops at the first token that is not a number.
+    let parts2 = if line2.trim_start().starts_with('#') {
+        Vec::new()
+    } else {
+        line2.split_whitespace().collect::<Vec<_>>()
+    };
 
     // check if the number of parts is correct (indexed up to parts1[9] below)
     if parts1.len() < 10 {
@@ -386,7 +392,29 @@ mod tests {
     }
 
     #[test]
+    fn test_read_images_txt_points_line_is_never_skipped() -> Result<(), ColmapError> {
+        // A blank or `#` line right after an image line is its POINTS2D line,
+        // not a comment: the next image must still be read as an image.
+        let dir = tempfile::tempdir()?;
+        for points_line in ["", "   ", "# not a comment here"] {
+            let text = format!(
+                "1 1 0 0 0 0 0 0 1 a.png\n{points_line}\n2 1 0 0 0 0 0 0 1 b.png\n1.0 2.0 7\n"
+            );
+            for text in [text.clone(), text.replace('\n', "\r\n")] {
+                let images = read_images_txt(write(&dir, "images.txt", &text))?;
+                let ids = images.iter().map(|i| i.image_id).collect::<Vec<_>>();
+                assert_eq!(ids, [1, 2], "{text:?}");
+                assert_eq!(images[1].points2d, [(1.0, 2.0, 7)], "{text:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_parse_image_line_name_with_spaces() -> Result<(), ColmapError> {
+        // Inner whitespace is kept exactly, including runs of spaces.
+        let img = parse_image_line("1 1 0 0 0 0 0 0 2 a  b\tc.png", "")?;
+        assert_eq!(img.name, "a  b\tc.png");
         let img = parse_image_line("1 1 0 0 0 0 0 0 2   left cam/0001 a.png \r", "")?;
         assert_eq!(img.name, "left cam/0001 a.png");
         assert_eq!(img.camera_id, 2);
