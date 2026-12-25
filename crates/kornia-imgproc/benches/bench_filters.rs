@@ -94,7 +94,8 @@ fn bench_filters(c: &mut Criterion) {
 
 /// The library's `gaussian_blur_u8` with a 3x3 kernel over a range of sigmas
 /// (0.85 is the binomial's `[64, 128, 64]`; which of the others take the
-/// binomial depends on the revision) and with a 7x7 kernel, at 1080p, at
+/// binomial depends on the revision), with a 7x7 kernel, and with 5x5 and
+/// 9x9 kernels (the striped general path on x86-64), at 1080p, at
 /// 256x192 (gray and RGB, either side of the 3x3 serial cutoff) and on a
 /// 64x48 frame (where spreading the work over threads costs more than the
 /// blur). Only API that predates these changes, so the same file builds on
@@ -139,6 +140,8 @@ fn bench_gaussian_blur_u8_lib(c: &mut Criterion) {
         (3, 1.2),
         (3, 2.0),
         (7, 1.5),
+        (5, 1.0),
+        (9, 2.0),
     ] {
         let id = format!("k{k}_sigma{sigma}");
         let mut dst = Image::<u8, 1>::from_size_val(size, 0).unwrap();

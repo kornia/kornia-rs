@@ -758,8 +758,8 @@ fn resolve_gaussian_params(
 /// by up to 4 levels (about 1 on average for uniformly random pixels).
 ///
 /// A Gaussian whose side taps all round to 0 in Q8 (k = 1, or sigma below
-/// about 0.28 at any k, which includes sigma 0 at k = 3: it resolves to 0.25)
-/// leaves its axis unchanged.
+/// about 0.283 at any k, which includes sigma 0 at k = 3: it resolves to
+/// 0.25) leaves its axis unchanged.
 ///
 /// * `src` - Source u8 image.
 /// * `dst` - Destination u8 image (same size as src).
@@ -904,7 +904,10 @@ pub(crate) fn gaussian_kernel_7_q8(sigma: f32) -> [u8; 7] {
 /// caller's row buffers: the same bytes as [`gaussian_blur_u8`] with
 /// `kernel_size = (7, 7)` and the sigma `kx`/`ky` came from
 /// ([`gaussian_kernel_7_q8`]), without allocating once `ring` and `padded`
-/// have grown to the largest plane.
+/// have grown to the largest plane. The exception is a sigma below about
+/// 0.283, whose side taps are all 0: [`gaussian_blur_u8`] then copies the
+/// axis (see [`q8_taps`]) while this still scales by 255/256. Its caller,
+/// ORB, uses sigma 2.0.
 ///
 /// Returns `false`, leaving `dst` untouched, when this CPU has no 7x7 SIMD
 /// path (x86-64 without AVX2); the caller then uses [`gaussian_blur_u8`].
@@ -978,7 +981,13 @@ fn quantize_kernel_256_into(kernel: &[f32], ik: &mut [u8]) {
 /// When every side tap rounds to 0, the centre needs all 256 of the weight,
 /// which a u8 cannot hold (the quantizer leaves 255, so each pass would scale
 /// by 255/256). Such a unit kernel is cut to its centre tap: the Q8 passes run
-/// a 1-tap kernel as the identity.
+/// a 1-tap kernel as the identity. Kernels with a non-zero side tap are
+/// returned as they are.
+///
+/// A Gaussian so wide that every tap rounds to 0 (largest weight below 1/512:
+/// sigma from about 204.3 with `kernel_size` 0, k = 1635) quantizes to the
+/// same `[0, .., 255, .., 0]` and so becomes a copy too, rather than the
+/// 255/256 scaling it had; quantizing such kernels is left to #1908.
 fn q8_taps(ik: &[u8]) -> &[u8] {
     let half = ik.len() / 2;
     if ik[..half].iter().chain(&ik[half + 1..]).all(|&w| w == 0) {
@@ -1107,8 +1116,13 @@ fn separable_blur_u8_striped(
     half_y: usize,
 ) {
     if kernel_y.len() == 1 {
-        // A 1-tap `kernel_y` is the identity: the H-pass alone, no ring.
-        hpass_u8_rows(src, dst, rows, cols, channels, kernel_x, half_x);
+        // A 1-tap `kernel_y` is the identity: the H-pass alone, no ring, and
+        // with a 1-tap `kernel_x` too, a copy.
+        if kernel_x.len() == 1 {
+            dst.copy_from_slice(src);
+        } else {
+            hpass_u8_rows(src, dst, rows, cols, channels, kernel_x, half_x);
+        }
         return;
     }
     let stride = cols * channels;
@@ -1362,6 +1376,7 @@ fn hpass_u8_rows(
     #[cfg(target_arch = "aarch64")]
     let kvecs_x: Vec<_> = kernel_x
         .iter()
+        // SAFETY: NEON is architectural on aarch64; register-only op.
         .map(|&w| unsafe { std::arch::aarch64::vdup_n_u8(w) })
         .collect();
     dst.par_chunks_mut(stride).enumerate().for_each_init(
