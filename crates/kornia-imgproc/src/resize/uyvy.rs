@@ -2,8 +2,8 @@
 //!
 //! Luma (`W x H`) and each chroma component (`W/2 x H`) are resampled as
 //! independent planes on their own half-pixel grids, but no full-frame plane is
-//! ever built: nearest gathers straight from the packed rows, and the filtered
-//! modes keep only the prepared source rows under the vertical kernel, in a
+//! ever built: nearest and bilinear halving read straight from the packed rows, and
+//! the other modes keep only the prepared source rows under the vertical kernel, in a
 //! [`RowRing`] per parallel split.
 
 use std::ops::Range;
@@ -16,7 +16,7 @@ use super::common::{
 };
 use super::kernels::{
     bilinear_row_u8, horizontal_row_rgb_u8, nearest_row_uyvy, planes_from_uyvy_row,
-    uyvy_row_from_planes, vertical_row, BilinearXTaps,
+    pyrdown_row_uyvy, uyvy_row_from_planes, vertical_row, BilinearXTaps,
 };
 use super::nearest::nearest_index;
 use crate::{
@@ -43,8 +43,10 @@ const STACK_TAPS: usize = 32;
 /// [`resize_fast_u8`](super::resize_fast_u8) applied to the Y, U and V planes, so
 /// `Bicubic` and `Lanczos` are antialiased on downscale.
 ///
-/// `Nearest` is usually faster than converting through RGB. `Bicubic`, `Lanczos` and
-/// `Bilinear` at exactly half or double size can be slower (`Bilinear` x2 about 9x on one thread).
+/// `Nearest` is usually faster than converting through RGB, and so on aarch64 are
+/// `Bilinear` and downscaling with `Bicubic` or `Lanczos`. Upscaling with those two, or
+/// with `Bilinear` to exactly double size (about 5x on one thread), can be slower.
+/// Elsewhere `Bicubic` and `Lanczos` can be slower at any scale.
 ///
 /// # Arguments
 ///
@@ -87,6 +89,9 @@ pub fn resize_fast_uyvy(
         InterpolationMode::Nearest => resize_nearest(src, dst),
         InterpolationMode::Bilinear if src_w < 4 || src_h < 2 => {
             return Err(ImageError::InvalidImageSize(src_w, src_h, 4, 2));
+        }
+        InterpolationMode::Bilinear if (src_w, src_h) == (dst.width() * 2, dst.height() * 2) => {
+            pyrdown_2x(src, dst)
         }
         InterpolationMode::Bilinear => resize_bilinear(src, dst),
         InterpolationMode::Bicubic => resize_separable(src, dst, FilterKind::Cubic)?,
@@ -159,6 +164,17 @@ fn resize_nearest(src: &Uyvy8, dst: &mut Uyvy8) {
         .for_each(|(y, dst_row)| {
             let src_row = packed_row(src, nearest_index(y, scale_y, src_h));
             nearest_row_uyvy(src_row, &groups, dst_row);
+        });
+}
+
+/// `Bilinear` at exactly half size, where every tap weighs one half: the same
+/// bytes as [`resize_bilinear`].
+fn pyrdown_2x(src: &Uyvy8, dst: &mut Uyvy8) {
+    par_rows_exact_mut(dst.as_slice_mut(), src.width())
+        .enumerate()
+        .with_min_len(MIN_ROWS_PER_SPLIT)
+        .for_each(|(y, dst_row)| {
+            pyrdown_row_uyvy(packed_row(src, 2 * y), packed_row(src, 2 * y + 1), dst_row);
         });
 }
 
