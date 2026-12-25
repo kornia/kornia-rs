@@ -330,6 +330,27 @@ fn bench_rig(c: &mut Criterion) {
             .collect()
     };
     let (any, one) = (triples(N_POINTS), triples(first_camera));
+    // Input for bench_poselib_gp3p.py: one line per cross-camera triple with its origins,
+    // directions and world points, then each gp3p pose as rotation rows and translation.
+    if let Ok(path) = std::env::var("KORNIA_GP3P_TRIPLES") {
+        let line = |t: &[RayMatch; 3]| {
+            let rays = t
+                .iter()
+                .flat_map(|m| [m.ray.origin, m.ray.direction, m.point_world]);
+            let mut values: Vec<f64> = rays.flat_map(|v| v.to_array()).collect();
+            for pose in gp3p(t) {
+                values.extend(pose.rotation.transpose().to_cols_array());
+                values.extend(pose.translation.to_array());
+            }
+            values
+                .iter()
+                .map(f64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let lines: Vec<String> = any.iter().map(line).collect();
+        std::fs::write(path, lines.join("\n") + "\n").expect("write KORNIA_GP3P_TRIPLES");
+    }
     let mut group = c.benchmark_group("rig_three_point_x1000");
     for (name, triples, solve) in [
         (

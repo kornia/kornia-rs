@@ -108,7 +108,7 @@ impl Mul<f64> for Poly {
 }
 
 /// `f_ij` as `λi² + λj² − 2 c λi λj + 2 a λi − 2 b λj + e`.
-struct Pair {
+pub(super) struct Pair {
     c: f64,
     a: f64,
     b: f64,
@@ -117,7 +117,13 @@ struct Pair {
 
 impl Pair {
     /// From the origins, unit bearings and world points of matches `i` and `j`.
-    fn new(o: &[Vec3F64; 3], d: &[Vec3F64; 3], x: &[Vec3F64; 3], i: usize, j: usize) -> Self {
+    pub(super) fn new(
+        o: &[Vec3F64; 3],
+        d: &[Vec3F64; 3],
+        x: &[Vec3F64; 3],
+        i: usize,
+        j: usize,
+    ) -> Self {
         let w = o[i] - o[j];
         let side = x[i] - x[j];
         Self {
@@ -151,19 +157,28 @@ impl Pair {
 
 /// At most `steps` steps of Newton's method on the three quadrics from `l`:
 /// the depths if they then hold to [`SOLVED_TOL`], `None` for a start on a
-/// wrong branch.
-fn polish(mut l: [f64; 3], [f12, f13, f23]: &[Pair; 3], steps: usize) -> Option<[f64; 3]> {
+/// wrong branch or one that is not finite.
+pub(super) fn polish(
+    mut l: [f64; 3],
+    [f12, f13, f23]: &[Pair; 3],
+    steps: usize,
+) -> Option<[f64; 3]> {
     let worst = |l: &[f64; 3]| {
         let r = [
             f12.value(l[0], l[1]),
             f13.value(l[0], l[2]),
             f23.value(l[1], l[2]),
         ];
-        (r, r.iter().fold(0.0f64, |m, v| m.max(v.abs())))
+        // `f64::max` drops NaN, so a residual that is not finite counts as infinite.
+        let size = match r.iter().all(|v| v.is_finite()) {
+            true => r.iter().fold(0.0f64, |m, v| m.max(v.abs())),
+            false => f64::INFINITY,
+        };
+        (r, size)
     };
     let scale = 1.0 + l.iter().map(|v| v * v).sum::<f64>();
-    // False for NaN.
-    let near = worst(&l).1 <= NEAR_TOL * scale;
+    // False for NaN depths and for depths whose squares overflow.
+    let near = scale.is_finite() && worst(&l).1 <= NEAR_TOL * scale;
     if !near {
         return None;
     }
@@ -320,7 +335,7 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
         std::array::from_fn(|k| (k + 1) as f64 * octic.get(k + 1).unwrap_or(&0.0));
     let derivative = &derivative[..degree];
     let mut critical = [0.0; MAX_SOLUTIONS - 1];
-    let critical_count = roots_in(derivative, 0.0, hi, &mut critical);
+    let critical_count = roots_in::<8>(derivative, 0.0, hi, &mut critical);
     let critical = &critical[..critical_count];
     let mut roots = [0.0; 2 * MAX_SOLUTIONS - 1];
     let simple = roots_between(octic, derivative, 0.0, hi, critical, &mut roots);

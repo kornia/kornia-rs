@@ -1,5 +1,6 @@
 //! Tests of [`gp3p`] and [`ransac_gp3p`] on synthetic rigs.
 
+use super::gp3p::{polish, Pair};
 use super::*;
 use crate::pnp::p3p::solve_p3p_multi;
 use kornia_algebra::{Mat3AF32, Vec2F32, SO3F64};
@@ -704,4 +705,27 @@ fn gp3p_returns_every_solution() {
         poses += ours.len();
     }
     println!("gp3p completeness: {solutions} multi-start solutions, all among {poses} poses");
+}
+
+/// Depths that are NaN, infinite or too large to square are no solution, even
+/// though `f64::max` folds their NaN residuals away.
+#[test]
+fn polish_rejects_depths_that_are_not_finite() {
+    let o = [
+        Vec3F64::ZERO,
+        Vec3F64::new(0.1, 0.0, 0.0),
+        Vec3F64::new(0.0, 0.1, 0.0),
+    ];
+    let d = [Vec3F64::new(0.0, 0.0, 1.0); 3];
+    let x = [0, 1, 2].map(|i| o[i] + d[i] * (2.0 + i as f64));
+    let pairs = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| Pair::new(&o, &d, &x, i, j));
+    assert_eq!(polish([2.0, 3.0, 4.0], &pairs, 4), Some([2.0, 3.0, 4.0]));
+    for start in [
+        [1e200; 3],
+        [1e160, 1e160, 1.0],
+        [f64::INFINITY, 3.0, 4.0],
+        [f64::NAN, 3.0, 4.0],
+    ] {
+        assert_eq!(polish(start, &pairs, 40), None, "{start:?}");
+    }
 }

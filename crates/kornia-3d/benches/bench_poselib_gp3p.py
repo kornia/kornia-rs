@@ -1,0 +1,46 @@
+"""Reference for bench_rig's gp3p rows: PoseLib's generalized P3P on the same 1000 triples.
+
+    pip install poselib==2.0.5 numpy
+    KORNIA_GP3P_TRIPLES=/tmp/gp3p.txt cargo bench -p kornia-3d --bench bench_pnp -- '^rig'
+    OMP_NUM_THREADS=1 taskset -c 2 python bench_poselib_gp3p.py /tmp/gp3p.txt
+
+Each line of the file is one cross-camera triple of the bench (origins, directions, world
+points), then kornia's gp3p poses (rotation rows, translation). The time per 1000 calls is on
+one thread and includes Python call overhead.
+"""
+
+import sys
+from timeit import repeat
+
+import numpy as np
+import poselib
+
+print(poselib.__version__, np.__version__)
+triples, kornia = [], []
+for line in open(sys.argv[1]):
+    v = np.array(line.split(), dtype=float)
+    triples.append(tuple(v[:27].reshape(3, 3, 3).transpose(1, 0, 2)))
+    kornia.append([(r[:9].reshape(3, 3), r[9:]) for r in v[27:].reshape(-1, 12)])
+
+
+def reference(p, x, X):
+    poses = [(q.R, q.t) for q in poselib.gp3p(p, x, X)]
+    return [(R, t) for R, t in poses if min(np.einsum("ij,ij->i", X @ R.T + t - p, x)) > 0]
+
+
+def gap(pose, others):
+    gaps = [max(abs(pose[0] - R).max(), abs(pose[1] - t).max()) for R, t in others]
+    return min(gaps, default=np.inf)
+
+
+worst, n_ref, n_kornia = 0.0, 0, 0
+for t, ours in zip(triples, kornia):
+    ref = reference(*t)
+    n_ref, n_kornia = n_ref + len(ref), n_kornia + len(ours)
+    worst = max([worst] + [gap(a, ours) for a in ref] + [gap(a, ref) for a in ours])
+print(len(triples), "triples:", n_ref, "positive-depth poses,", n_kornia, "from kornia")
+print("worst gap between matched poses", worst)
+assert n_ref == n_kornia and worst < 1e-6
+
+times = repeat(lambda: [poselib.gp3p(*t) for t in triples], number=1, repeat=200)
+print("gp3p x1000: min", min(times) * 1e3, "ms, median", np.median(times) * 1e3, "ms")

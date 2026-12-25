@@ -273,10 +273,6 @@ impl CameraModel for FisheyeCamera {
 /// Coefficient capacity of [`first_root`]: polynomials up to degree 4.
 const MAX_COEFFS: usize = 5;
 
-/// Coefficient capacity of [`roots_in`]: polynomials up to degree 8 (the
-/// generalized P3P octic).
-const ROOTS_MAX_COEFFS: usize = 9;
-
 /// Iteration cap for [`monotone_root`]; bisection alone halves the bracket each time.
 const ROOT_MAX_ITER: usize = 60;
 
@@ -287,25 +283,25 @@ const ROOT_MAX_ITER: usize = 60;
 /// them.
 fn first_root(c: &[f64], lo: f64, hi: f64) -> Option<f64> {
     let mut roots = [0.0; MAX_COEFFS];
-    let count = roots_in(c, lo, hi, &mut roots);
+    let count = roots_in::<MAX_COEFFS>(c, lo, hi, &mut roots);
     roots[..count].first().copied()
 }
 
 /// Writes the roots of `c` in `(lo, hi]`, ascending, into `out` and returns
-/// how many there are: at most the degree. `c` has at most
-/// [`ROOTS_MAX_COEFFS`] coefficients and `out` room for its degree.
-pub(crate) fn roots_in(c: &[f64], lo: f64, hi: f64, out: &mut [f64]) -> usize {
+/// how many there are: at most the degree. `c` has at most `N` coefficients
+/// and `out` room for its degree.
+pub(crate) fn roots_in<const N: usize>(c: &[f64], lo: f64, hi: f64, out: &mut [f64]) -> usize {
     let degree = c.len() - 1;
     if degree == 0 {
         return 0;
     }
-    let mut dc = [0.0; ROOTS_MAX_COEFFS];
+    let mut dc = [0.0; N];
     for i in 1..=degree {
         dc[i - 1] = i as f64 * c[i];
     }
     let dc = &dc[..degree];
-    let mut critical = [0.0; ROOTS_MAX_COEFFS];
-    let n_critical = roots_in(dc, lo, hi, &mut critical);
+    let mut critical = [0.0; N];
+    let n_critical = roots_in::<N>(dc, lo, hi, &mut critical);
     roots_between(c, dc, lo, hi, &critical[..n_critical], out)
 }
 
