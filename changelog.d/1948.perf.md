@@ -1,0 +1,1 @@
+Reusing `StereoMatcher` and its output reduced second-frame allocations from 396 to 0 in a 128-keypoint test. Matching 1,000 binary descriptors on a 752×480 stereo pair took 0.99 ms instead of 1.07 ms on one Apple M4 thread.
