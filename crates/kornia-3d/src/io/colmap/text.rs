@@ -24,6 +24,9 @@ pub enum ColmapError {
 
 /// Read the cameras.txt file and return a vector of ColmapCamera structs.
 ///
+/// Lines that are empty or start with `#` are skipped wherever they appear,
+/// as COLMAP's own reader does.
+///
 /// # Arguments
 ///
 /// * `path` - The path to the cameras.txt file.
@@ -36,10 +39,9 @@ pub fn read_cameras_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapCamera>, Col
     let file = File::open(path)?;
     let reader = BufReader::new(file);
 
-    // skip the first 3 lines containing the header and parse the rest
     let cameras = reader
         .lines()
-        .skip(3)
+        .filter(|line| line.as_ref().map_or(true, |line| !is_skipped(line)))
         .map(|line| -> Result<ColmapCamera, ColmapError> {
             let line = line.map_err(ColmapError::from)?;
             parse_camera_line(&line)
@@ -50,6 +52,9 @@ pub fn read_cameras_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapCamera>, Col
 }
 
 /// Read the points3D.txt file and return a vector of ColmapPoint3d structs.
+///
+/// Lines that are empty or start with `#` are skipped wherever they appear,
+/// as COLMAP's own reader does.
 ///
 /// # Arguments
 ///
@@ -63,11 +68,9 @@ pub fn read_points3d_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapPoint3d>, C
     let file = File::open(path)?;
     let reader = BufReader::new(file);
 
-    // skip the first 3 lines containing the header and parse the rest
-
     let points = reader
         .lines()
-        .skip(3)
+        .filter(|line| line.as_ref().map_or(true, |line| !is_skipped(line)))
         .map(|line| -> Result<ColmapPoint3d, ColmapError> {
             let line = line.map_err(ColmapError::from)?;
             parse_point3d_line(&line)
@@ -78,6 +81,11 @@ pub fn read_points3d_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapPoint3d>, C
 }
 
 /// Read the images.txt file and return a vector of ColmapImage structs.
+///
+/// Lines that are empty or start with `#` are skipped between images, as
+/// COLMAP's own reader does; the line after each image line is its POINTS2D
+/// line, which may be empty. NAME is the rest of the image line, so it may
+/// contain spaces.
 ///
 /// # Arguments
 ///
@@ -91,20 +99,29 @@ pub fn read_images_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapImage>, Colma
     let file = File::open(path)?;
     let reader = BufReader::new(file);
 
-    let images = reader
-        .lines()
-        .skip(4)
-        .collect::<Result<Vec<_>, _>>()?
-        .chunks(2)
-        .map(|chunk| match chunk {
-            [line1, line2] => parse_image_line(line1, line2),
-            _ => Err(ColmapError::ParseError(
-                "Invalid number of lines".to_string(),
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut lines = reader.lines();
+    let mut images = Vec::new();
+    while let Some(line1) = lines.next() {
+        let line1 = line1?;
+        if is_skipped(&line1) {
+            continue;
+        }
+        // The POINTS2D line always follows its image line, and is empty for
+        // an image without observations.
+        let line2 = lines
+            .next()
+            .ok_or_else(|| ColmapError::ParseError("Invalid number of lines".to_string()))??;
+        images.push(parse_image_line(&line1, &line2)?);
+    }
 
     Ok(images)
+}
+
+/// Whether COLMAP skips `line` between records: empty after trimming, or a
+/// `#` comment.
+fn is_skipped(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.starts_with('#')
 }
 
 /// Utility functions for parsing COLMAP text files
@@ -220,6 +237,16 @@ fn parse_image_line(line1: &str, line2: &str) -> Result<ColmapImage, ColmapError
         )));
     }
 
+    // NAME is the rest of the line after CAMERA_ID: names may contain
+    // whitespace.
+    let name = parts1[..9]
+        .iter()
+        .fold(line1.trim_start(), |rest, part| {
+            rest[part.len()..].trim_start()
+        })
+        .trim_end()
+        .to_string();
+
     Ok(ColmapImage {
         image_id: parse_part(parts1[0])?,
         rotation: parts1[1..5]
@@ -239,7 +266,7 @@ fn parse_image_line(line1: &str, line2: &str) -> Result<ColmapImage, ColmapError
                 ColmapError::ParseError("Invalid number of translation coordinates".to_string())
             })?,
         camera_id: parse_part(parts1[8])?,
-        name: parts1[9].to_string(),
+        name,
         points2d: parts2
             .chunks_exact(3)
             .map(|chunk| -> Result<(f64, f64, i64), ColmapError> {
@@ -275,6 +302,92 @@ mod tests {
         std::fs::write(&path, b"#\n#\n#\n#\n1 2\n\n")?;
         let res = read_images_txt(&path);
         assert!(matches!(res, Err(ColmapError::ParseError(_))));
+        Ok(())
+    }
+
+    /// The header of each file as COLMAP writes it.
+    const CAMERAS_HEADER: &str = "# Camera list with one line of data per camera:\n#   CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]\n# Number of cameras: 2\n";
+    const IMAGES_HEADER: &str = "# Image list with two lines of data per image:\n#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n#   POINTS2D[] as (X, Y, POINT3D_ID)\n# Number of images: 2, mean observations per image: 0.5\n";
+    const POINTS_HEADER: &str = "# 3D point list with one line of data per point:\n#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n# Number of points: 2, mean track length: 1\n";
+    const CAMERAS: &str = "1 PINHOLE 640 480 500 500 320 240\n2 PINHOLE 640 480 510 510 320 240\n";
+    const IMAGES: &str = "1 1 0 0 0 0 0 0 1 a.png\n10.5 20.5 -1\n2 1 0 0 0 0 0 0 1 b.png\n\n";
+    const POINTS: &str = "1 0.5 0.5 0.5 255 0 0 0.1 1 0\n2 0.6 0.6 0.6 255 0 0 0.1\n";
+
+    fn write(dir: &tempfile::TempDir, name: &str, text: &str) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_read_cameras_txt_header_variants() -> Result<(), ColmapError> {
+        let dir = tempfile::tempdir()?;
+        for text in [
+            format!("{CAMERAS_HEADER}{CAMERAS}"),
+            // no header: COLMAP reads both cameras
+            CAMERAS.to_string(),
+            // trailing and inner blank lines, an extra comment, CRLF ends
+            format!("{CAMERAS_HEADER}# extra\n\n{CAMERAS}\n  \n"),
+            format!("{CAMERAS_HEADER}{CAMERAS}").replace('\n', "\r\n"),
+        ] {
+            let cameras = read_cameras_txt(write(&dir, "cameras.txt", &text))?;
+            let ids = cameras.iter().map(|c| c.camera_id).collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2], "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_points3d_txt_header_variants() -> Result<(), ColmapError> {
+        let dir = tempfile::tempdir()?;
+        for text in [
+            format!("{POINTS_HEADER}{POINTS}"),
+            POINTS.to_string(),
+            format!("{POINTS_HEADER}\n{POINTS}\n"),
+        ] {
+            let points = read_points3d_txt(write(&dir, "points3D.txt", &text))?;
+            let ids = points.iter().map(|p| p.point3d_id).collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2], "{text:?}");
+            assert_eq!(points[0].track, [(1, 0)]);
+            assert!(points[1].track.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_images_txt_header_variants() -> Result<(), ColmapError> {
+        let dir = tempfile::tempdir()?;
+        for text in [
+            format!("{IMAGES_HEADER}{IMAGES}"),
+            IMAGES.to_string(),
+            // the empty POINTS2D line of image 2 is kept; the blank line after it is skipped
+            format!("{IMAGES_HEADER}\n# extra\n{IMAGES}\n"),
+        ] {
+            let images = read_images_txt(write(&dir, "images.txt", &text))?;
+            let names = images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>();
+            assert_eq!(names, ["a.png", "b.png"], "{text:?}");
+            assert_eq!(images[0].points2d, [(10.5, 20.5, -1)]);
+            assert!(images[1].points2d.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_images_txt_missing_points_line() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = write(&dir, "images.txt", "1 1 0 0 0 0 0 0 1 a.png");
+        assert!(matches!(
+            read_images_txt(path),
+            Err(ColmapError::ParseError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_image_line_name_with_spaces() -> Result<(), ColmapError> {
+        let img = parse_image_line("1 1 0 0 0 0 0 0 2   left cam/0001 a.png \r", "")?;
+        assert_eq!(img.name, "left cam/0001 a.png");
+        assert_eq!(img.camera_id, 2);
         Ok(())
     }
 }
