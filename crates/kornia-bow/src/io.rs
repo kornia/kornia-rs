@@ -16,6 +16,9 @@ const PREALLOC_BLOCKS: usize = 1 << 16;
 
 impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
     /// Persists the vocabulary to a file.
+    ///
+    /// # Errors
+    /// Returns an error if creating, encoding or flushing the file fails.
     pub fn save(&self, path: &str) -> BowResult<()> {
         self.write_to(BufWriter::new(File::create(path)?))
     }
@@ -53,6 +56,7 @@ impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
         bincode::encode_into_std_write(self, &mut writer, config)
             .map_err(|e| BowError::Bincode(e.to_string()))?;
 
+        writer.flush()?;
         Ok(())
     }
 
@@ -248,6 +252,9 @@ mod tests {
             blocks: vec![leaf],
             root_idx: 0,
         };
+        // The buffer accepts the tree, but the empty slice rejects the final write.
+        let buffered = BufWriter::new(&mut [] as &mut [u8]);
+        assert!(matches!(tree.write_to(buffered), Err(BowError::Io(_))));
         tree.save(&file.to_string_lossy())?;
         let bytes = tree.to_bytes()?;
         assert_eq!(bytes, std::fs::read(&file)?);
