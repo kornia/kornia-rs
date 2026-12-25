@@ -1,0 +1,1 @@
+The `encode_image_tiff_*` functions now append to `buffer`, as documented, instead of overwriting it from the start. The appended bytes are a complete TIFF, so `&buffer[old_len..]` decodes on its own, and on error `buffer` keeps its old contents. **Behaviour change:** a buffer reused between calls now grows with every image; call `buffer.clear()` first to keep only the last one.
