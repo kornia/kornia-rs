@@ -75,6 +75,10 @@ name = "bench_affine_camera"
 
 [[bench]]
 harness = false
+name = "bench_project_points"
+
+[[bench]]
+harness = false
 name = "bench_affine_ba"
 
 [[bench]]

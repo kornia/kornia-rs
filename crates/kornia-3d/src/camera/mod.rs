@@ -18,7 +18,7 @@ mod pinhole;
 pub use affine::AffineCamera;
 pub use fisheye::FisheyeCamera;
 pub use fisheye624::Fisheye624Camera;
-pub use model::{Camera, CameraModel, Ray};
+pub use model::{project_points, Camera, CameraModel, ProjectPointsError, Ray};
 pub(crate) use pinhole::polynomial_distortion_jacobian;
 pub use pinhole::{PinholeCamera, ProjectionReject};
 
