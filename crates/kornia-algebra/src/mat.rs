@@ -565,6 +565,42 @@ impl Mat3AF32 {
     pub fn from_quat(quat: QuatF32) -> Self {
         Self(glam::Mat3A::from_quat(quat.0))
     }
+
+    /// Project the matrix onto the nearest rotation in the Frobenius norm.
+    ///
+    /// Computed as [`Mat3F64::nearest_rotation`] on the exact `f64` copy, then rounded to `f32`,
+    /// so `f32` and `f64` callers share one SVD path. The rounded result is a rotation to `f32`
+    /// precision: `det` and `RᵀR` are off by a few `f32` ulps.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - Any 3x3 matrix, e.g. a noisy rotation.
+    ///
+    /// # Returns
+    ///
+    /// The nearest rotation, or `None` in the cases where [`Mat3F64::nearest_rotation`] returns
+    /// `None` (a non-finite entry, or an SVD that does not converge).
+    ///
+    /// # Errors
+    ///
+    /// This method is infallible; the cases without a result return `None` (see `# Returns`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::Mat3AF32;
+    ///
+    /// // A rotation with a little noise on one entry.
+    /// let noisy = Mat3AF32::from_cols_array(&[1.0, 0.0, 0.0, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    /// let r = noisy.nearest_rotation().ok_or("no rotation")?;
+    /// assert!((r.determinant() - 1.0).abs() < 1e-6);
+    /// # Ok::<(), &str>(())
+    /// ```
+    pub fn nearest_rotation(self) -> Option<Self> {
+        Mat3F64::from(self)
+            .nearest_rotation()
+            .map(Mat3F64::as_mat3af32)
+    }
 }
 
 impl From<Mat3AF32> for Mat3F64 {
@@ -1104,6 +1140,34 @@ mod tests {
             nearest_sq < negated_sq - 0.1,
             "{nearest_sq} vs {negated_sq}"
         );
+        Ok(())
+    }
+
+    /// The `f32` version is the `f64` result rounded, so both share one SVD path; it rounds the
+    /// reflection case to the same rotation and has no result for a NaN matrix.
+    #[test]
+    fn test_mat3af32_nearest_rotation_is_the_f64_one_rounded() -> Result<(), &'static str> {
+        let a = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.8)).matrix();
+        let b = SO3F64::exp(Vec3F64::new(-0.6, 0.2, 0.4)).matrix();
+        let diag = |x, y, z| Mat3F64::from_diagonal(Vec3F64::new(x, y, z));
+        let noisy = Mat3AF32::from_cols_array(&[1.0, 0.0, 0.0, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let reflection = (a * diag(3.0, 2.0, -1.0) * b).as_mat3af32();
+        for m in [noisy, reflection] {
+            let got = m.nearest_rotation().ok_or("no rotation")?;
+            let expected = Mat3F64::from(m).nearest_rotation().ok_or("no rotation")?;
+            assert_eq!(got, expected.as_mat3af32());
+            assert!((got.determinant() - 1.0).abs() < 1e-6, "{got:?}");
+        }
+        assert!(
+            (reflection.nearest_rotation().ok_or("no rotation")? - (a * b).as_mat3af32())
+                .to_cols_array()
+                .iter()
+                .all(|v| v.abs() < 1e-6),
+            "the reflection's nearest rotation is A·B"
+        );
+        assert!(Mat3AF32::from_cols_array(&[f32::NAN; 9])
+            .nearest_rotation()
+            .is_none());
         Ok(())
     }
 

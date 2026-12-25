@@ -195,6 +195,25 @@ fn bench_nearest_rotation(c: &mut Criterion) {
     group.bench_function(BenchmarkId::new("nearest_rotation", ""), |b| {
         b.iter(|| black_box(black_box(m).nearest_rotation()))
     });
+    // The f32 version: the f64 path on the exact copy, rounded back.
+    let m32 = m.as_mat3af32();
+    group.bench_function(BenchmarkId::new("nearest_rotation_f32", ""), |b| {
+        b.iter(|| black_box(black_box(m32).nearest_rotation()))
+    });
+    // `umeyama`'s current f32 step: nalgebra's f32 SVD and the reflection fix.
+    let m32_na = nalgebra::Matrix3::<f32>::from_column_slice(&m32.to_cols_array());
+    group.bench_function(BenchmarkId::new("nalgebra_svd_f32", ""), |b| {
+        b.iter(|| {
+            let svd = nalgebra::SVD::new(black_box(m32_na), true, true);
+            let (Some(mut u), Some(v_t)) = (svd.u, svd.v_t) else {
+                return None;
+            };
+            if u.determinant() * v_t.determinant() < 0.0 {
+                u.column_mut(2).scale_mut(-1.0);
+            }
+            Some(black_box(u * v_t))
+        })
+    });
 
     group.finish();
 
