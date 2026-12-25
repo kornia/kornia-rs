@@ -1,3 +1,4 @@
+use super::box_u8::{self, Extremum};
 use super::kernels::Kernel;
 use crate::padding::{spatial_padding, Padding2D, PaddingMode};
 use crate::parallel::prelude::*;
@@ -72,6 +73,10 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         right: pad_w,
     };
     spatial_padding(src, &mut padded, padding, padding_mode, constant_value)?;
+
+    if box_u8::try_filter(&padded, dst, kernel, Extremum::Max) {
+        return Ok(());
+    }
 
     // dilation
     let dst_slice = dst.as_slice_mut();
@@ -172,6 +177,10 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         right: pad_w,
     };
     spatial_padding(src, &mut padded, padding, padding_mode, constant_value)?;
+
+    if box_u8::try_filter(&padded, dst, kernel, Extremum::Min) {
+        return Ok(());
+    }
 
     // erosion
     let dst_slice = dst.as_slice_mut();

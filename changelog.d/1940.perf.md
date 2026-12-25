@@ -1,0 +1,1 @@
+`dilate` and `erode` on `u8` images with box kernels are much faster, with the same output bytes: at 1080p on an Apple M5, about 25-80x on 10 threads and more than 80x on one thread (gray 3x3 dilate: 8.6 ms to 0.28 ms). They now take the extremum along each kernel row, then down its columns. `open` and `close` get faster the same way. Other kernels and pixel types are unchanged.
