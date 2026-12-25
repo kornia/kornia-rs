@@ -580,6 +580,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let bow_mod = PyModule::new(py, "bow")?;
     bow_mod.add_class::<bow::OrbVocabulary>()?;
     bow_mod.add_class::<bow::BoW>()?;
+    bow_mod.add_class::<bow::DirectIndex>()?;
     m.add_submodule(&bow_mod)?;
 
     // Augmentations submodule

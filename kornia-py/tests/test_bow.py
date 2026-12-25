@@ -1,10 +1,11 @@
+import pickle
 from threading import get_ident
 
 import numpy as np
 import pytest
 
 import kornia_rs as K
-from kornia_rs.bow import BoW, OrbVocabulary
+from kornia_rs.bow import BoW, DirectIndex, OrbVocabulary
 
 
 def test_orb_place_recognition():
@@ -18,6 +19,10 @@ def test_orb_place_recognition():
     assert bow.l1_similarity(other) == pytest.approx(1)
     assert bow.score(other, metric="l2") == pytest.approx(1, abs=1e-12)
     assert bow.score(other) == bow.l1_similarity(other)
+    restored = pickle.loads(pickle.dumps(vocab))
+    indexed, index = restored.transform_with_direct_index(desc)
+    assert dict(indexed) == dict(bow)
+    assert sorted(i for group in index.values() for i in group) == list(range(len(desc)))
 
 
 def descriptors(*values):
@@ -119,7 +124,7 @@ def test_invalid_vocabulary_files(tmp_path):
 
 def test_descriptor_validation(vocab):
     desc = np.zeros((10, 32), dtype=np.uint8)
-    for fn in (OrbVocabulary.train, vocab.transform):
+    for fn in (OrbVocabulary.train, vocab.transform, vocab.transform_with_direct_index):
         for bad in (desc.astype(float), desc[0], desc[..., None]):
             with pytest.raises(TypeError, match="uint8"):
                 fn(bad)
@@ -133,3 +138,76 @@ def test_descriptor_validation(vocab):
         OrbVocabulary.train(desc[:9])
     with pytest.raises(ValueError, match="max_depth"):
         OrbVocabulary.train(desc, max_depth=0)
+
+
+def test_sparse_mappings(vocab):
+    bow, index = vocab.transform_with_direct_index(descriptors(255, 255), level=1)
+    for obj, value in [(bow, 1.0), (index, [0, 1])]:
+        assert list(obj) == obj.keys() == [1]
+        assert len(obj) == 1 and 1 in obj and 0 not in obj
+        assert obj[1] == obj.get(1) == value
+        assert obj.values() == [value] and obj.items() == [(1, value)]
+        for key in (0, -1, 2**32, "missing"):
+            assert key not in obj and obj.get(key) is None
+            assert obj.get(key, "fallback") == "fallback"
+            with pytest.raises(KeyError):
+                obj[key]
+    index[1].clear()
+    assert index[1] == [0, 1]
+    for obj in (bow, index, BoW(), DirectIndex()):
+        assert dict(pickle.loads(pickle.dumps(obj))) == dict(obj)
+
+
+def test_index_levels(vocab):
+    rows = descriptors(15, 0, 255)
+    _, root = vocab.transform_with_direct_index(rows, level=0)
+    assert sorted(root[0]) == [0, 1, 2]
+    bow, index = vocab.transform_with_direct_index(rows, level=1)
+    assert dict(index) == {0: [1], 1: [2], 2: [0]}
+    assert dict(bow) == {0: 0.5, 1: 0.5}
+    for level in (-1, 2, 2**64):
+        with pytest.raises(ValueError, match="level"):
+            vocab.transform_with_direct_index(rows, level=level)
+    with pytest.raises(TypeError):
+        vocab.transform_with_direct_index(rows, level=1.5)
+    trained = OrbVocabulary.train(np.zeros((10, 32), np.uint8), max_depth=2)
+    with pytest.raises(ValueError, match="level"):
+        trained.transform_with_direct_index(descriptors(255), level=3)
+
+
+def test_level_exists_on_another_branch(tmp_path):
+    path = tmp_path / f"unbalanced-{get_ident()}.txt"
+    # The left path ends at level 2, while the right reaches level 3.
+    nodes = [(0, 0, 0), (0, 0, 255), (1, 1, 0), (2, 0, 255), (4, 1, 255)]
+    path.write_text("10 3 0 0\n" + "".join(
+        f"{parent} {leaf} " + f"{byte} " * 32 + "1\n" for parent, leaf, byte in nodes
+    ))
+    vocab = OrbVocabulary.from_orb_slam3(str(path))
+    assert not vocab.transform_with_direct_index(descriptors(0), level=3)[1]
+    _, index = vocab.transform_with_direct_index(descriptors(0, 255), level=3)
+    assert index.values() == [[1]]
+    with pytest.raises(ValueError, match="level"):
+        vocab.transform_with_direct_index(descriptors(0), level=4)
+
+
+def test_pickle_validation(vocab, tmp_path):
+    vocab = pickle.loads(pickle.dumps(vocab))
+    data = vocab.__getstate__()
+    restore, args = vocab.__reduce__()
+    assert args == (data,)
+    path = tmp_path / f"saved-{get_ident()}.bow"
+    path.write_bytes(data)
+    rows = descriptors(0, 255)
+    assert dict(OrbVocabulary.from_file(str(path)).transform(rows)) == dict(vocab.transform(rows))
+    huge = b"\x0a\x00\xfd" + b"\xff" * 8
+    for bad in (b"", b"\xff", huge, data[:-1], data + b"x", data[:-1] + b"\x01"):
+        with pytest.raises(ValueError):
+            restore(bad)
+    # Replace the first little-endian f32 weight of 1.0 with NaN.
+    with pytest.raises(ValueError, match="weights"):
+        restore(data.replace(b"\x00\x00\x80\x3f", b"\x00\x00\xc0\x7f", 1))
+    for bad in (((0, float("nan")),), ((1, 1.0), (0, 1.0)), ((0, 0.5), (0, 0.5))):
+        with pytest.raises(ValueError):
+            BoW().__setstate__(bad)
+    with pytest.raises(ValueError):
+        DirectIndex().__setstate__(((1, []),))

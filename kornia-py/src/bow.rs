@@ -1,13 +1,17 @@
 //! Train once with `vocab = K.bow.OrbVocabulary.train(descriptors)`, then compare
 //! frames with `vocab.transform(query).score(vocab.transform(reference))`.
+//! Use `bow, index = vocab.transform_with_direct_index(query, level=2)` to
+//! group candidate matches. All three objects support pickle protocol 2 and up.
 
 use crate::pyutils::{require_c_contig_aligned, value_err};
 use kornia_bow::metric::Feature;
 use kornia_bow::orb_slam3::{self as orb, pack_orb_descriptor, OrbVocabulary as Tree, ORB_WORDS};
 use kornia_bow::BlockContent;
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyKeyError, PyOverflowError, PyTypeError};
 use pyo3::prelude::*;
+use pyo3::types::{PyIterator, PyList, PyTuple, PyType};
+use pyo3::IntoPyObjectExt;
 use rayon::prelude::*;
 
 /// Keep the borrow guard alive until the last worker has finished reading.
@@ -93,17 +97,173 @@ impl OrbVocabulary {
             BoW::sparse(self.0.transform(rows).map_err(value_err)?)
         })
     }
-}
 
-/// Sparse visual word weights indexed by word ID.
-#[pyclass(module = "kornia_rs.bow")]
-pub(super) struct BoW(kornia_bow::BoW);
-
-impl BoW {
-    fn items(&self) -> &[(u32, f32)] {
-        &(self.0).0
+    /// Group matching features by vocabulary node.
+    /// Args:
+    ///     descriptors: Nonempty C-contiguous (N, 32) uint8 array.
+    ///     level: Depth from the root (0). Shorter paths are omitted.
+    /// Returns:
+    ///     The histogram and a mapping from node IDs to descriptor rows.
+    /// Raises:
+    ///     ValueError: Empty descriptors, invalid weights or level outside the tree.
+    #[pyo3(signature = (descriptors, level=2))]
+    fn transform_with_direct_index(
+        &self,
+        descriptors: &Bound<'_, PyAny>,
+        #[pyo3(from_py_with = extract_level)] level: usize,
+    ) -> PyResult<(BoW, DirectIndex)> {
+        with_descriptors(descriptors, 1, |rows| {
+            let (bow, index) = self
+                .0
+                .transform_with_direct_index(rows, level)
+                .map_err(value_err)?;
+            if index.0.is_empty() && !has_level(&self.0, level) {
+                return Err(value_err("level exceeds vocabulary depth"));
+            }
+            Ok((BoW::sparse(bow)?, DirectIndex(index)))
+        })
     }
 
+    fn __getstate__(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
+        py.detach(|| self.0.to_bytes()).map_err(value_err)
+    }
+
+    /// Restore pickle data with the same checks as a binary vocabulary file.
+    #[classmethod]
+    fn _from_bytes(cls: &Bound<'_, PyType>, state: &[u8]) -> PyResult<Self> {
+        cls.py()
+            .detach(|| Self::checked(Tree::from_bytes(state).map_err(value_err)?))
+    }
+
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, (Vec<u8>,))> {
+        let restore = py.get_type::<Self>().getattr("_from_bytes")?.unbind();
+        Ok((restore, (self.__getstate__(py)?,)))
+    }
+}
+
+fn extract_level(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    value.extract::<usize>().map_err(|error| {
+        if error.is_instance_of::<PyOverflowError>(value.py()) {
+            value_err("level outside vocabulary depth")
+        } else {
+            error
+        }
+    })
+}
+
+// An empty index can also mean every query took a shorter branch.
+// Only walk the tree in that case. A binary vocabulary can contain cycles.
+fn has_level(tree: &Tree, level: usize) -> bool {
+    if level > tree.blocks.len() {
+        return false;
+    }
+    let mut seen = vec![false; tree.blocks.len()];
+    let mut stack = vec![(tree.root_idx as usize, 1)];
+    while let Some((i, depth)) = stack.pop() {
+        if seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        if depth >= level {
+            return true;
+        }
+        if let BlockContent::Internal(node) = &tree.blocks[i].content {
+            let base = node.children_base_idx as usize;
+            stack.extend((base..base + orb::ORB_BRANCHING).map(|j| (j, depth + 1)));
+        }
+    }
+    false
+}
+
+// Both core types already store sorted pairs for binary search.
+macro_rules! mapping {
+    ($class:ident, $doc:literal, $value:ty, $valid:expr) => {
+        #[doc = $doc]
+        #[pyclass(module = "kornia_rs.bow", mapping)]
+        pub(super) struct $class(kornia_bow::$class);
+
+        impl $class {
+            fn lookup(&self, key: &Bound<'_, PyAny>) -> Option<&$value> {
+                let id = key.extract::<u32>().ok()?;
+                let i = self.items().binary_search_by_key(&id, |p| p.0).ok()?;
+                Some(&self.items()[i].1)
+            }
+        }
+
+        #[pymethods]
+        impl $class {
+            #[new]
+            fn new() -> Self {
+                Self(kornia_bow::$class(Vec::new()))
+            }
+
+            fn __len__(&self) -> usize {
+                self.items().len()
+            }
+
+            fn __contains__(&self, key: &Bound<'_, PyAny>) -> bool {
+                self.lookup(key).is_some()
+            }
+
+            fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<&$value> {
+                self.lookup(key)
+                    .ok_or_else(|| PyKeyError::new_err(key.clone().unbind()))
+            }
+
+            /// Look up an ID, returning default if absent.
+            #[pyo3(signature = (key, default=None))]
+            fn get(
+                &self,
+                key: &Bound<'_, PyAny>,
+                default: Option<Py<PyAny>>,
+            ) -> PyResult<Option<Py<PyAny>>> {
+                match self.lookup(key) {
+                    Some(v) => v.into_py_any(key.py()).map(Some),
+                    None => Ok(default),
+                }
+            }
+
+            /// Return the IDs in ascending order.
+            fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+                PyList::new(py, self.items().iter().map(|pair| pair.0))
+            }
+
+            fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+                self.keys(py)?.try_iter()
+            }
+
+            /// Return the values in ID order.
+            fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+                PyList::new(py, self.items().iter().map(|pair| &pair.1))
+            }
+
+            /// Return (ID, value) pairs in ID order.
+            fn items(&self) -> &[(u32, $value)] {
+                &(self.0).0
+            }
+
+            fn __getstate__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+                PyTuple::new(py, self.items())
+            }
+
+            fn __setstate__(&mut self, entries: Vec<(u32, $value)>) -> PyResult<()> {
+                let valid = entries.iter().all(|(_, v)| ($valid)(v));
+                if !valid || !entries.is_sorted_by(|a, b| a.0 < b.0) {
+                    return Err(value_err("invalid values or unordered or duplicate IDs"));
+                }
+                self.0 = kornia_bow::$class(entries);
+                Ok(())
+            }
+        }
+    };
+}
+
+mapping!(BoW, "Sparse word weights.", f32, |&w: &f32| w > 0.0
+    && w <= 1.0);
+mapping!(DirectIndex, "Node to rows.", Vec<u32>, |v: &[u32]| !v
+    .is_empty());
+
+impl BoW {
     fn sparse(mut bow: kornia_bow::BoW) -> PyResult<Self> {
         if bow.0.iter().any(|p| !p.1.is_finite()) {
             return Err(value_err("word weight overflow"));
