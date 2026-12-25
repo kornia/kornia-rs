@@ -36,6 +36,7 @@
 
 use crate::parallel::prelude::*;
 use kornia_image::Image;
+use std::sync::Mutex;
 
 /// Pyramid levels supported by both backends (ORB-SLAM3 uses 8).
 pub const MAX_LEVELS: usize = 8;
@@ -263,13 +264,93 @@ impl StereoMatches {
     }
 }
 
+/// Candidate indices for each image row, stored contiguously so moving keypoints
+/// between rows does not force individual row buffers to grow.
+#[derive(Debug, Default)]
+struct RowBuckets {
+    offsets: Vec<usize>,
+    indices: Vec<u32>,
+}
+
+impl RowBuckets {
+    /// Rebuild in ascending right-index order to preserve the tie break.
+    fn rebuild(&mut self, spans: &[Option<(i32, i32)>], rows: i32) {
+        self.offsets.clear();
+        self.indices.clear();
+        if rows == i32::MAX {
+            // Without an image, scan all candidates and check their spans directly.
+            self.indices.extend(0..spans.len() as u32);
+            return;
+        }
+
+        self.offsets.resize(rows as usize + 1, 0);
+        for &(lo, hi) in spans.iter().flatten() {
+            for row in lo..=hi {
+                self.offsets[row as usize] += 1;
+            }
+        }
+        // Prefix sums give exclusive ends. Filling backwards turns them into
+        // starts, leaving the last offset one past the final candidate.
+        let mut total = 0;
+        for end in &mut self.offsets {
+            total += *end;
+            *end = total;
+        }
+        self.indices.resize(total, 0);
+        for (ir, span) in spans.iter().enumerate().rev() {
+            if let Some((lo, hi)) = *span {
+                for row in lo..=hi {
+                    let start = &mut self.offsets[row as usize];
+                    *start -= 1;
+                    self.indices[*start] = ir as u32;
+                }
+            }
+        }
+    }
+
+    /// Candidates in a clamped image row, or all candidates without an image.
+    fn row(&self, row: usize) -> &[u32] {
+        if self.offsets.is_empty() {
+            &self.indices
+        } else {
+            &self.indices[self.offsets[row]..self.offsets[row + 1]]
+        }
+    }
+}
+
+/// Refined right coordinate, depth, right index and SAD for one left keypoint.
+type MatchResult = (f32, f32, usize, i32);
+
+#[derive(Debug, Default)]
+struct MatchScratch {
+    spans: Vec<Option<(i32, i32)>>,
+    buckets: RowBuckets,
+    results: Vec<Option<MatchResult>>,
+    sads: Vec<i32>,
+}
+
 /// Sparse stereo matcher; see the [module docs](self).
-#[derive(Debug, Clone)]
+///
+/// Reuses scratch capacity between calls. Concurrent calls on the same matcher
+/// use temporary storage when the cache is busy. Clones start with empty scratch.
+#[derive(Debug)]
 pub struct StereoMatcher {
     pub(crate) cfg: StereoMatchConfig,
     /// `scale_factor^o` and its inverse per octave, padded to [`MAX_LEVELS`] with 1.0.
     pub(crate) scale: [f32; MAX_LEVELS],
     pub(crate) inv_scale: [f32; MAX_LEVELS],
+    scratch: Mutex<MatchScratch>,
+}
+
+impl Clone for StereoMatcher {
+    fn clone(&self) -> Self {
+        Self {
+            cfg: self.cfg.clone(),
+            scale: self.scale,
+            inv_scale: self.inv_scale,
+            scratch: Mutex::default(),
+        }
+    }
 }
 
 impl StereoMatcher {
@@ -298,6 +379,7 @@ impl StereoMatcher {
             cfg,
             scale,
             inv_scale,
+            scratch: Mutex::default(),
         })
     }
 
@@ -376,43 +458,35 @@ impl StereoMatcher {
         }
         let cfg = &self.cfg;
 
-        // Row buckets in ascending right index. Without an image `rows` is unbounded, so,
-        // like the CUDA twin, every right keypoint is scanned against its span instead.
-        let spans: Vec<Option<(i32, i32)>> = (0..right.xy.len())
-            .map(|ir| {
-                let o = octave_of(right.octaves, ir, cfg.n_levels)?;
-                Some(row_span(
-                    right.xy[ir][1],
-                    cfg.row_band * self.scale[o],
-                    rows,
-                ))
-            })
-            .collect();
-        let bucketed = rows != i32::MAX;
-        let row_bucket: Vec<Vec<u32>> = if bucketed {
-            // Spans are clipped to [0, rows - 1], so the table never outgrows the image.
-            let mut b = vec![Vec::new(); rows as usize];
-            for (ir, span) in spans.iter().enumerate() {
-                if let Some((lo, hi)) = *span {
-                    for r in lo..=hi {
-                        b[r as usize].push(ir as u32);
-                    }
-                }
-            }
-            b
-        } else {
-            vec![(0..right.xy.len() as u32).collect()]
-        };
+        // Never wait for another call: it may itself be waiting for this worker thread.
+        let mut cached = self.scratch.try_lock().ok();
+        let mut local = MatchScratch::default();
+        let MatchScratch {
+            spans,
+            buckets,
+            results,
+            sads,
+        } = cached.as_deref_mut().unwrap_or(&mut local);
+        spans.clear();
+        spans.extend((0..right.xy.len()).map(|ir| {
+            let o = octave_of(right.octaves, ir, cfg.n_levels)?;
+            Some(row_span(
+                right.xy[ir][1],
+                cfg.row_band * self.scale[o],
+                rows,
+            ))
+        }));
+        buckets.rebuild(spans, rows);
 
         // Left keypoints are independent until the median reject, so they match in
         // parallel; results land by index, keeping the output deterministic.
         let has_octaves = left.octaves.is_some() || right.octaves.is_some();
-        let match_one = |il: usize| -> Option<(f32, f32, usize, i32)> {
+        let match_one = |il: usize| -> Option<MatchResult> {
             let [u_l, v_l] = left.xy[il];
             let o_l = octave_of(left.octaves, il, cfg.n_levels)?;
             let (min_u, max_u) = disparity_window(u_l, cfg.min_disparity, cfg.max_disparity)?;
             let row = left_row(v_l, rows);
-            let cands = row_bucket.get(if bucketed { row as usize } else { 0 })?;
+            let cands = buckets.row(row as usize);
             let mut best = Best::new(&left.descriptors);
             for &ir in cands {
                 let ir = ir as usize;
@@ -452,34 +526,29 @@ impl StereoMatcher {
             let (u_r, depth) = finish(u_l, u_r, cfg)?;
             Some((u_r, depth, ir0, sad))
         };
-        let results: Vec<Option<(f32, f32, usize, i32)>> = (0..left.xy.len())
+        (0..left.xy.len())
             .into_par_iter()
             .with_min_len(64)
             .map(match_one)
-            .collect();
-        let mut accepted: Vec<(i32, usize)> = Vec::new();
-        for (il, r) in results.into_iter().enumerate() {
-            if let Some((u_r, depth, ir0, sad)) = r {
+            .collect_into_vec(results);
+
+        let threshold = cfg.sad.and_then(|s| s.median_factor).and_then(|factor| {
+            sads.clear();
+            sads.extend(results.iter().flatten().map(|r| r.3));
+            if sads.is_empty() {
+                return None;
+            }
+            let k = sads.len() / 2;
+            let (_, median, _) = sads.select_nth_unstable(k);
+            Some(median_threshold(factor, *median))
+        });
+        for (il, result) in results.iter().enumerate() {
+            if let Some((u_r, depth, ir0, sad)) = *result
+                && !threshold.is_some_and(|th| median_rejects(sad, th))
+            {
                 out.u_right[il] = u_r;
                 out.depth[il] = depth;
                 out.right_idx[il] = ir0 as i32;
-                accepted.push((sad, il));
-            }
-        }
-
-        if let Some(factor) = cfg.sad.and_then(|s| s.median_factor)
-            && !accepted.is_empty()
-        {
-            let mut sads: Vec<i32> = accepted.iter().map(|a| a.0).collect();
-            let k = sads.len() / 2;
-            let (_, median, _) = sads.select_nth_unstable(k);
-            let th = median_threshold(factor, *median);
-            for &(sad, il) in &accepted {
-                if median_rejects(sad, th) {
-                    out.u_right[il] = -1.0;
-                    out.depth[il] = -1.0;
-                    out.right_idx[il] = -1;
-                }
             }
         }
         Ok(())
@@ -614,6 +683,9 @@ fn octave_gate(has_octaves: bool, o_l: usize, o_r: usize) -> bool {
 
 /// Counts differing bits in paired bytes of two descriptors of equal, validated width.
 fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    if let (Ok(a), Ok(b)) = (a.try_into(), b.try_into()) {
+        return kornia_imgproc::features::hamming_distance::<32>(a, b);
+    }
     a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
@@ -966,6 +1038,80 @@ pub(crate) mod tests {
     fn cfg() -> StereoMatchConfig {
         // fx 300 px, 10 cm baseline -> bf 30, disparities up to 300 px.
         StereoMatchConfig::new(300.0, 0.1)
+    }
+
+    #[test]
+    fn bucketed_ties_survive_unbounded_and_busy_calls() -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = cfg();
+        config.sad = None;
+        let matcher = StereoMatcher::new(config)?;
+        let mut out = StereoMatches::default();
+        let image = [Image::from_size_val(
+            ImageSize {
+                width: 96,
+                height: 48,
+            },
+            0,
+        )?];
+        let left = kps(&[[48., 16.]], &[0; 32], &[], true);
+        let right = kps(&[[42., 16.], [44., 17.]], &[0; 64], &[], true);
+        for pyramid in [&image[..], &[], &image[..]] {
+            matcher.match_into(pyramid, pyramid, &left, &right, &mut out)?;
+            assert_eq!(out.right_idx, [0]);
+        }
+
+        // Simulate another call using the cache without relying on thread scheduling.
+        let _busy = matcher.scratch.try_lock().unwrap();
+        matcher.match_into(&image, &image, &left, &right, &mut out)?;
+        assert_eq!(out.right_idx, [0]);
+        Ok(())
+    }
+
+    #[test]
+    fn hamming_counts_all_bits_at_different_widths() {
+        let a = [0b1010_0101; 33];
+        let b = [0b1011_0011; 33];
+        for n in [1, 31, 32, 33] {
+            assert_eq!(hamming(&a[..n], &b[..n]), 3 * n as u32);
+        }
+    }
+
+    #[test]
+    fn matches_survive_changes_in_image_size() -> Result<(), Box<dyn std::error::Error>> {
+        let matcher = StereoMatcher::new(cfg())?;
+        let mut out = StereoMatches::default();
+        // Symmetric texture gives an exact six-pixel disparity. The middle patch is
+        // corrupted, so the zero median rejects it. The high row disappears and returns.
+        for (width, height, n) in [(96, 80, 3), (80, 48, 2), (96, 80, 3)] {
+            let size = ImageSize { width, height };
+            let image = |shift: usize| {
+                let pixels = (0..width * height)
+                    .map(|i| (i % width + shift).abs_diff(48).pow(2) as u8)
+                    .collect();
+                Image::new(size, pixels)
+            };
+            let mut right = image(6)?;
+            right.as_slice_mut()[32 * width + 43] += 1;
+            let lxy = [[48., 16.], [48., 32.], [48., 64.]];
+            let rxy = [[42., 32.], [42., 16.], [42., 64.]];
+            let desc = [0; 3 * 32];
+            let l = kps(&lxy[..n], &desc[..n * 32], &[], true);
+            let r = kps(&rxy[..n], &desc[..n * 32], &[], true);
+            matcher.match_into(&[image(0)?], &[right], &l, &r, &mut out)?;
+            if n == 3 {
+                assert_eq!(out.right_idx, [1, -1, 2]);
+                assert_eq!(out.u_right, [42., -1., 42.]);
+                assert_eq!(out.depth, [5., -1., 5.]);
+            } else {
+                // With two matches the upper median keeps the noisy patch. Pin the
+                // sub-pixel coordinate from the original per-frame implementation.
+                let refined = 41.99178_f32;
+                assert_eq!(out.right_idx, [1, 0]);
+                assert_eq!(out.u_right, [42., refined]);
+                assert_eq!(out.depth, [5., 30. / (48. - refined)]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

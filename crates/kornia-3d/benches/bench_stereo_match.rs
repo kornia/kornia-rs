@@ -1,7 +1,10 @@
 //! Sparse stereo matching on a 752x480 rectified pair (EuRoC's resolution): CPU
 //! reference vs the CUDA twin, binary (ORB-like, 32 B) and float (XFeat-like, 64-D).
 //!
-//! `cargo bench -p kornia-3d --bench bench_stereo_match [--features cuda]`
+//! Compare steady-state CPU matching with `RAYON_NUM_THREADS=1` and `4`. For each
+//! thread count, run `cargo bench -p kornia-3d --bench bench_stereo_match -- --save-baseline main-N`
+//! on the base, then replace `--save-baseline` with `--baseline` on the change.
+//! Use a distinct `N` for each thread count. Add `--features cuda` for the GPU twin.
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::stereo::{
@@ -116,6 +119,9 @@ fn bench_stereo_match(c: &mut Criterion) {
             let lp = [s.left.clone()];
             let rp = [s.right.clone()];
             let mut out = StereoMatches::default();
+            // Warm both matcher scratch and output before timing repeated frames.
+            m.match_into(&lp, &rp, &l, &r, &mut out).unwrap();
+            assert!(out.num_matched() > 0);
             group.bench_with_input(BenchmarkId::new(format!("cpu_{kind}"), n), &n, |b, _| {
                 b.iter(|| m.match_into(&lp, &rp, &l, &r, &mut out).unwrap())
             });
