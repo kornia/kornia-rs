@@ -17,18 +17,20 @@
 //!   the `vrhaddq_u8(a, vrhaddq_u8(a, b))` identity. Scalar + aarch64 NEON.
 //! - [`horizontal_row_rgb_u8`]  — Q14 separable horizontal pass for RGB.
 //!   Generic over channels via the `const C: usize` parameter. Scalar +
-//!   aarch64 NEON (C=3 only).
+//!   aarch64 NEON (C=3 and C=1) + AVX2 (C=3).
 //! - [`horizontal_rows_rgb_u8_x4`] — 4-row NEON variant of the above that
 //!   shares one coefficient LUT fetch across four src rows. aarch64 only.
 //! - [`vertical_row`]           — Q14 separable vertical pass. Scalar +
 //!   aarch64 NEON.
 //! - [`bilinear_row_u8`]        — Q14 two-row bilinear blend for one
-//!   destination row (generic `C`). Scalar (NEON/AVX2 slots per the pattern
-//!   below).
+//!   destination row (generic `C`). Scalar + aarch64 NEON and SSE2 (C=1 only).
 //! - [`nearest_row_u8`]         — LUT-gather nearest row (generic `C`).
 //!   Scalar (memcpy-bound).
 //! - [`nearest_row_uyvy`]       — LUT-gather nearest packed UYVY row. Scalar.
-//! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — UYVY row to planes and back. Scalar.
+//! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — UYVY row to planes
+//!   and back. Scalar + aarch64 NEON.
+//! - [`pyrdown_row_uyvy`]       — 2× box average of two packed UYVY rows.
+//!   Scalar + aarch64 NEON.
 //!
 //! # Adding a new backend
 //!
@@ -407,6 +409,85 @@ pub(super) fn horizontal_row_rgb_u8<const C: usize, I: Copy + Into<u32>>(
 /// edges do not clamp as one contiguous slice.
 #[inline]
 fn horizontal_row_c1<X: Copy + Into<u32>>(
+    src: &[u8],
+    out: &mut [i16],
+    kx: usize,
+    xsrc: &[X],
+    xw: &[i16],
+    round1: i32,
+) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let done = unsafe { horizontal_row_c1_neon(src, out, kx, xsrc, xw, round1) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let (xsrc, xw) = (&xsrc[done * kx..], &xw[done * kx..]);
+    horizontal_row_c1_scalar(src, &mut out[done..], kx, xsrc, xw, round1);
+}
+
+/// Four outputs per step; returns how many are done. One tap loop drives the four
+/// windows in blocks of eight taps, the last block masked to the taps left. A
+/// group with a clamped window, or too close to the row end for whole blocks,
+/// takes [`horizontal_row_c1_scalar`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn horizontal_row_c1_neon<X: Copy + Into<u32>>(
+    src: &[u8],
+    out: &mut [i16],
+    kx: usize,
+    xsrc: &[X],
+    xw: &[i16],
+    round1: i32,
+) -> usize {
+    use std::arch::aarch64::*;
+    let span = kx.next_multiple_of(8);
+    let mask: [i16; 8] = std::array::from_fn(|t| if t + span < kx + 8 { -1 } else { 0 });
+    // SAFETY: `mask` holds eight `i16`s.
+    let mask = unsafe { vld1q_s16(mask.as_ptr()) };
+    let mut done = 0;
+    for (o, xs) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(xsrc.chunks_exact(4 * kx))
+    {
+        let Some(w) = xw[done * kx..].get(..3 * kx + span) else {
+            break;
+        };
+        done += 4;
+        let col = |i: usize| xs[i].into() as usize;
+        let first = [col(0), col(kx), col(2 * kx), col(3 * kx)];
+        let whole =
+            |i: usize| first[i] + span <= src.len() && col(i * kx + kx - 1) + 1 == first[i] + kx;
+        if !(whole(0) && whole(1) && whole(2) && whole(3)) {
+            horizontal_row_c1_scalar(src, o, kx, xs, w, round1);
+            continue;
+        }
+        let mut acc = [vdupq_n_s32(0); 4];
+        for t in (0..span).step_by(8) {
+            for (i, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: `t + 8 <= span`, `first[i] + span <= src.len()` and
+                // `i * kx + span <= w.len()`.
+                let (p, w) = unsafe {
+                    let p = vld1_u8(src.as_ptr().add(first[i] + t));
+                    (p, vld1q_s16(w.as_ptr().add(i * kx + t)))
+                };
+                let p = vreinterpretq_s16_u16(vmovl_u8(p));
+                let w = if t + 8 == span { vandq_s16(w, mask) } else { w };
+                let low = vmlal_s16(*acc, vget_low_s16(p), vget_low_s16(w));
+                *acc = vmlal_high_s16(low, p, w);
+            }
+        }
+        let sums = vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
+        let sums = vqshrn_n_s32::<14>(vaddq_s32(sums, vdupq_n_s32(round1)));
+        // SAFETY: `o` holds four `i16`s.
+        unsafe { vst1_s16(o.as_mut_ptr(), sums) };
+    }
+    done
+}
+
+#[inline]
+fn horizontal_row_c1_scalar<X: Copy + Into<u32>>(
     src: &[u8],
     out: &mut [i16],
     kx: usize,
@@ -1152,7 +1233,7 @@ unsafe fn vertical_row_avx2(rows: &[&[i16]], w: &[i16], dst_row: &mut [u8], n: u
 // ──────────────────────────────────────────────────────────────────────────
 
 /// Precomputed per-destination-column x taps for [`bilinear_row_u8`]:
-/// `ofs[x]` = left source pixel index, `fx`/`fx1` = Q14 fraction and its
+/// `ofs[x]` = left source pixel index (ascending), `fx`/`fx1` = Q14 fraction and its
 /// complement (`fx + fx1 == 1 << 14`).
 pub(super) struct BilinearXTaps<'a> {
     pub ofs: &'a [u32],
@@ -1199,6 +1280,11 @@ fn bilinear_row_c1_simd(
     {
         // SAFETY: SSE2 is part of x86_64; every access is bounds-checked.
         return unsafe { bilinear_row_c1_sse2(row0, row1, x, fy, fy1, dst_row) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64.
+        return unsafe { bilinear_row_c1_neon(row0, row1, x, fy, fy1, dst_row) };
     }
     #[allow(unreachable_code)]
     {
@@ -1283,6 +1369,69 @@ unsafe fn bilinear_row_c1_sse2(
         i += STEP;
     }
     i
+}
+
+/// Eight outputs per step, the same integers as [`bilinear_row_u8_scalar`]: the
+/// horizontal sums fit `u32`, the vertical blend is widened to `u64`. Eight taps
+/// spanning at most 32 columns are picked from one table lookup; other groups
+/// take the scalar row. Returns how many outputs are done.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn bilinear_row_c1_neon(
+    row0: &[u8],
+    row1: &[u8],
+    x: &BilinearXTaps<'_>,
+    fy: u32,
+    fy1: u32,
+    dst_row: &mut [u8],
+) -> usize {
+    use std::arch::aarch64::*;
+    let narrow = |w: &[u32; 8]| {
+        // SAFETY: `w` holds eight `u32`s.
+        let w = unsafe { vld1q_u32_x2(w.as_ptr()) };
+        vmovn_high_u32(vmovn_u32(w.0), w.1)
+    };
+    let blend = |top: uint32x4_t, bot: uint32x4_t| {
+        let low = vmull_n_u32(vget_low_u32(top), fy1);
+        let low = vmlal_n_u32(low, vget_low_u32(bot), fy);
+        let high = vmlal_high_n_u32(vmull_high_n_u32(top, fy1), bot, fy);
+        vmovn_u32(vrshrn_high_n_u64::<28>(vrshrn_n_u64::<28>(low), high))
+    };
+    let taps = x.ofs.as_chunks::<8>().0.iter();
+    let taps = taps
+        .zip(x.fx.as_chunks::<8>().0)
+        .zip(x.fx1.as_chunks::<8>().0);
+    let mut done = 0;
+    for (d, ((ofs, fx), fx1)) in dst_row.as_chunks_mut::<8>().0.iter_mut().zip(taps) {
+        done += 8;
+        let columns = ofs[0] as usize..ofs[0] as usize + 32;
+        let (Some(row0), Some(row1), true) = (
+            row0.get(columns.clone()),
+            row1.get(columns),
+            ofs[7] <= ofs[0] + 30,
+        ) else {
+            let x = BilinearXTaps { ofs, fx, fx1 };
+            bilinear_row_u8_scalar::<1>(row0, row1, &x, fy, fy1, d);
+            continue;
+        };
+        let left = vmovn_u16(vsubq_u16(narrow(ofs), vdupq_n_u16(ofs[0] as u16)));
+        let right = vadd_u8(left, vdup_n_u8(1));
+        let (fx, fx1) = (narrow(fx), narrow(fx1));
+        let horizontal = |row: &[u8]| {
+            // SAFETY: `row` holds the 32 bytes of `columns`.
+            let row = unsafe { vld1q_u8_x2(row.as_ptr()) };
+            let left = vmovl_u8(vqtbl2_u8(row, left));
+            let right = vmovl_u8(vqtbl2_u8(row, right));
+            let low = vmull_u16(vget_low_u16(left), vget_low_u16(fx1));
+            let low = vmlal_u16(low, vget_low_u16(right), vget_low_u16(fx));
+            (low, vmlal_high_u16(vmull_high_u16(left, fx1), right, fx))
+        };
+        let (top, bot) = (horizontal(row0), horizontal(row1));
+        let out = vcombine_u16(blend(top.0, bot.0), blend(top.1, bot.1));
+        // SAFETY: `d` holds eight `u8`s.
+        unsafe { vst1_u8(d.as_mut_ptr(), vmovn_u16(out)) };
+    }
+    done
 }
 
 #[inline]
@@ -1474,11 +1623,39 @@ pub(super) fn nearest_row_uyvy(src_row: &[u8], groups: &[[usize; 3]], dst_row: &
 pub(super) fn planes_from_uyvy_row(src_row: &[u8], planes: &mut [u8]) {
     let (y, uv) = planes.split_at_mut(src_row.len() / 2);
     let (u, v) = uv.split_at_mut(src_row.len() / 4);
-    let luma = y.as_chunks_mut::<2>().0.iter_mut();
-    let groups = src_row.as_chunks::<4>().0.iter();
-    for (((px, y), u), v) in groups.zip(luma).zip(u).zip(v) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let done = unsafe { planes_from_uyvy_row_neon(src_row, y, u, v) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let luma = y[done * 2..].as_chunks_mut::<2>().0.iter_mut();
+    let groups = src_row[done * 4..].as_chunks::<4>().0.iter();
+    let chroma = u[done..].iter_mut().zip(&mut v[done..]);
+    for ((px, y), (u, v)) in groups.zip(luma).zip(chroma) {
         [*u, y[0], *v, y[1]] = *px;
     }
+}
+
+/// Sixteen `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn planes_from_uyvy_row_neon(src: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    let luma = y.as_chunks_mut::<32>().0.iter_mut();
+    let chroma = u.as_chunks_mut::<16>().0.iter_mut();
+    let chroma = chroma.zip(v.as_chunks_mut::<16>().0);
+    let mut done = 0;
+    for ((px, y), (u, v)) in src.as_chunks::<64>().0.iter().zip(luma).zip(chroma) {
+        // SAFETY: `px` holds 64 bytes, `y` 32, `u` and `v` 16 each.
+        unsafe {
+            let px = vld4q_u8(px.as_ptr());
+            vst2q_u8(y.as_mut_ptr(), uint8x16x2_t(px.1, px.3));
+            vst1q_u8(u.as_mut_ptr(), px.0);
+            vst1q_u8(v.as_mut_ptr(), px.2);
+        }
+        done += 16;
+    }
+    done
 }
 
 /// Inverse of [`planes_from_uyvy_row`].
@@ -1486,11 +1663,93 @@ pub(super) fn planes_from_uyvy_row(src_row: &[u8], planes: &mut [u8]) {
 pub(super) fn uyvy_row_from_planes(planes: &[u8], dst_row: &mut [u8]) {
     let (y, uv) = planes.split_at(dst_row.len() / 2);
     let (u, v) = uv.split_at(dst_row.len() / 4);
-    let luma = y.as_chunks::<2>().0.iter();
-    let groups = dst_row.as_chunks_mut::<4>().0.iter_mut();
-    for (((px, y), u), v) in groups.zip(luma).zip(u).zip(v) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let done = unsafe { uyvy_row_from_planes_neon(y, u, v, dst_row) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let luma = y[done * 2..].as_chunks::<2>().0.iter();
+    let groups = dst_row[done * 4..].as_chunks_mut::<4>().0.iter_mut();
+    let chroma = u[done..].iter().zip(&v[done..]);
+    for ((px, y), (u, v)) in groups.zip(luma).zip(chroma) {
         *px = [*u, y[0], *v, y[1]];
     }
+}
+
+/// Sixteen `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn uyvy_row_from_planes_neon(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    let luma = y.as_chunks::<32>().0.iter();
+    let chroma = u.as_chunks::<16>().0.iter().zip(v.as_chunks::<16>().0);
+    let mut done = 0;
+    for ((px, y), (u, v)) in dst.as_chunks_mut::<64>().0.iter_mut().zip(luma).zip(chroma) {
+        // SAFETY: `px` holds 64 bytes, `y` 32, `u` and `v` 16 each.
+        unsafe {
+            let (y, u, v) = (
+                vld2q_u8(y.as_ptr()),
+                vld1q_u8(u.as_ptr()),
+                vld1q_u8(v.as_ptr()),
+            );
+            vst4q_u8(px.as_mut_ptr(), uint8x16x4_t(u, y.0, v, y.1));
+        }
+        done += 16;
+    }
+    done
+}
+
+/// Halve two packed UYVY rows into one: each output sample is the rounded mean
+/// `(a + b + c + d + 2) >> 2` of a 2x2 block of its own component. This equals
+/// [`bilinear_row_u8`] with every fraction at one half.
+#[inline]
+pub(super) fn pyrdown_row_uyvy(row0: &[u8], row1: &[u8], dst_row: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is baseline on aarch64.
+    let done = unsafe { pyrdown_row_uyvy_neon(row0, row1, dst_row) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let rows = row0[done * 8..].as_chunks::<8>().0.iter();
+    let rows = rows.zip(row1[done * 8..].as_chunks::<8>().0);
+    for (px, (a, b)) in dst_row[done * 4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rows)
+    {
+        let sum = |i: usize, j: usize| a[i] as u16 + a[j] as u16 + b[i] as u16 + b[j] as u16;
+        *px = [sum(0, 4), sum(1, 3), sum(2, 6), sum(5, 7)].map(|s| ((s + 2) >> 2) as u8);
+    }
+}
+
+/// Eight output `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+fn pyrdown_row_uyvy_neon(row0: &[u8], row1: &[u8], dst_row: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    // Neighbouring chroma samples are adjacent lanes; the two luma samples of a
+    // group are the same lane of two registers.
+    let chroma = |a, b| vrshrn_n_u16::<2>(vpadalq_u8(vpaddlq_u8(a), b));
+    let rows = row0
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(row1.as_chunks::<64>().0);
+    let mut done = 0;
+    for (px, (a, b)) in dst_row.as_chunks_mut::<32>().0.iter_mut().zip(rows) {
+        // SAFETY: `a` and `b` hold 64 bytes each.
+        let (a, b) = unsafe { (vld4q_u8(a.as_ptr()), vld4q_u8(b.as_ptr())) };
+        let low = |v| vget_low_u8(v);
+        let y_low = vaddq_u16(vaddl_u8(low(a.1), low(a.3)), vaddl_u8(low(b.1), low(b.3)));
+        let y_high = vaddq_u16(vaddl_high_u8(a.1, a.3), vaddl_high_u8(b.1, b.3));
+        let (y_low, y_high) = (vrshrn_n_u16::<2>(y_low), vrshrn_n_u16::<2>(y_high));
+        let (y0, y1) = (vuzp1_u8(y_low, y_high), vuzp2_u8(y_low, y_high));
+        let out = uint8x8x4_t(chroma(a.0, b.0), y0, chroma(a.2, b.2), y1);
+        // SAFETY: `px` holds 32 bytes.
+        unsafe { vst4_u8(px.as_mut_ptr(), out) };
+        done += 8;
+    }
+    done
 }
 
 #[cfg(test)]
@@ -1596,15 +1855,15 @@ mod tests {
     /// Window starts run from fully left-clamped to fully right-clamped.
     fn check_c1<X: Copy + Into<u32>>(column: impl Fn(i32) -> X) {
         let noise = |i: i32| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
-        let src: Vec<u8> = (0..23).map(noise).collect();
-        for kx in [1, 2, 4, 7] {
-            let windows = (1 - kx..23).flat_map(|x0| x0..x0 + kx);
-            let xsrc: Vec<X> = windows.map(|x| column(x.clamp(0, 22))).collect();
+        let src: Vec<u8> = (0..67).map(noise).collect();
+        for kx in [1, 2, 4, 7, 8, 12, 18] {
+            let windows = (1 - kx..67).flat_map(|x0| x0..x0 + kx);
+            let xsrc: Vec<X> = windows.map(|x| column(x.clamp(0, 66))).collect();
             let weight = |i| (noise(i + 9) as i16 - 100) * 100;
             let xw: Vec<i16> = (0..xsrc.len() as i32).map(weight).collect();
             let (kx, mut want) = (kx as usize, vec![i16::MIN; xsrc.len() / kx as usize]);
             let (mut got, dst_w) = (want.clone(), want.len());
-            horizontal_row_scalar::<1, X>(&src, &mut want, dst_w, kx, &xsrc, &xw, 22, 1 << 13);
+            horizontal_row_scalar::<1, X>(&src, &mut want, dst_w, kx, &xsrc, &xw, 66, 1 << 13);
             horizontal_row_c1(&src, &mut got, kx, &xsrc, &xw, 1 << 13);
             assert_eq!(got, want, "kx {kx}");
         }
@@ -1614,5 +1873,46 @@ mod tests {
     fn horizontal_c1_matches_scalar_with_u16_and_u32_columns() {
         check_c1(|column| column as u16);
         check_c1(|column| column as u32);
+    }
+
+    /// Every tail length around the SIMD steps, against per-sample definitions.
+    #[test]
+    fn uyvy_rows_match_their_definition() {
+        let noise = |i: usize| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
+        for w in [2, 4, 6, 14, 16, 18, 30, 32, 34, 66] {
+            let packed: Vec<u8> = (0..w * 2).map(noise).collect();
+            let luma = (0..w).map(|x| packed[2 * x + 1]);
+            let chroma = |c: usize| (0..w / 2).map(move |x| 4 * x + c);
+            let chroma = chroma(0).chain(chroma(2)).map(|i| packed[i]);
+            let want: Vec<u8> = luma.chain(chroma).collect();
+            let (mut planes, mut repacked) = (vec![0; w * 2], vec![0; w * 2]);
+            planes_from_uyvy_row(&packed, &mut planes);
+            assert_eq!(planes, want, "planes, width {w}");
+            uyvy_row_from_planes(&planes, &mut repacked);
+            assert_eq!(repacked, packed, "packed, width {w}");
+
+            // Halving, against the bilinear row with both fractions at one half.
+            let rows: [Vec<u8>; 2] = [5, 7].map(|k| (0..w * 4).map(|i| noise(i * k)).collect());
+            let mut split = [vec![0; w * 4], vec![0; w * 4]];
+            for (row, planes) in rows.iter().zip(&mut split) {
+                planes_from_uyvy_row(row, planes);
+            }
+            let ofs: Vec<u32> = (0..w as u32).map(|x| 2 * x).collect();
+            let half = vec![1 << 13; w];
+            let taps = BilinearXTaps {
+                ofs: &ofs,
+                fx: &half,
+                fx1: &half,
+            };
+            for (from, len) in [(0, w), (w, w / 2), (w + w / 2, w / 2)] {
+                let [a, b] = [0, 1].map(|r| &split[r][2 * from..][..2 * len]);
+                let out = &mut planes[from..][..len];
+                bilinear_row_u8_scalar::<1>(a, b, &taps, 1 << 13, 1 << 13, out);
+            }
+            pyrdown_row_uyvy(&rows[0], &rows[1], &mut repacked);
+            let mut got = vec![0; w * 2];
+            planes_from_uyvy_row(&repacked, &mut got);
+            assert_eq!(got, planes, "halved, width {w}");
+        }
     }
 }

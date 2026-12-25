@@ -119,6 +119,77 @@ fn parity_against_planar_reference_all_modes_and_ratios() -> Result<(), ImageErr
     Ok(())
 }
 
+/// Widths around every SIMD step, at exactly half and double size and at ratios
+/// off by one luma pair, with sources of noise and of saturated samples.
+#[test]
+fn parity_at_simd_step_widths() -> Result<(), ImageError> {
+    for w in [4, 6, 14, 16, 18, 30, 32, 34, 62, 64, 66, 130] {
+        for (src_size, dst_size) in [
+            (sz(2 * w, 10), sz(w, 5)),
+            (sz(w, 5), sz(2 * w, 10)),
+            (sz(2 * w + 2, 10), sz(w, 5)),
+            (sz(2 * w, 11), sz(w, 5)),
+            (sz(5 * w, 9), sz(w, 4)),
+        ] {
+            let noise = synthetic_uyvy(src_size.width, src_size.height);
+            let saturated = noise
+                .as_slice()
+                .iter()
+                .map(|&b| if b > 127 { 255 } else { 0 });
+            let saturated = Uyvy8::from_size_vec(src_size, saturated.collect())?;
+            for src in [&noise, &saturated] {
+                for mode in [
+                    InterpolationMode::Nearest,
+                    InterpolationMode::Bilinear,
+                    InterpolationMode::Bicubic,
+                    InterpolationMode::Lanczos,
+                ] {
+                    let expected = reference_planar_uyvy_resize(src, dst_size, mode)?;
+                    let mut dst = Uyvy8::from_size_val(dst_size, 0xA5)?;
+                    resize_fast_uyvy(src, &mut dst, mode)?;
+                    assert_eq!(
+                        dst.as_slice(),
+                        expected.as_slice(),
+                        "{src_size} -> {dst_size} ({mode:?})"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Bilinear` at exactly half size is the rounded mean of each component's 2x2
+/// block. The luma blocks take every sum of four samples, 0 to 1020.
+#[test]
+fn bilinear_half_size_is_the_rounded_block_mean() -> Result<(), ImageError> {
+    let (w, h) = (2048, 4);
+    // The four samples of block column `k` are `(k + i) / 4`, `i` in 0..4: they sum to `k`.
+    let sample = |x: usize, y: usize| ((x / 2 + x % 2 + y % 2 * 2) / 4).min(255) as u8;
+    let mut data = Vec::with_capacity(w * h * 2);
+    for y in 0..h {
+        for m in 0..w / 2 {
+            let (u, v) = (sample(m, y), 255 - sample(m, y));
+            data.extend([u, sample(2 * m, y), v, sample(2 * m + 1, y)]);
+        }
+    }
+    let src = Uyvy8::from_size_vec(sz(w, h), data)?;
+    let mut dst = Uyvy8::from_size_val(sz(w / 2, h / 2), 0)?;
+    resize_fast_uyvy(&src, &mut dst, InterpolationMode::Bilinear)?;
+    let mean = |i: [usize; 4]| {
+        let sum: u32 = i.iter().map(|&i| src.as_slice()[i] as u32).sum();
+        ((sum + 2) / 4) as u8
+    };
+    for (i, px) in dst.as_slice().as_chunks::<4>().0.iter().enumerate() {
+        let (y, m) = (i / (w / 4), i % (w / 4));
+        let (a, b) = (2 * y * w * 2 + m * 8, (2 * y + 1) * w * 2 + m * 8);
+        let want =
+            [(0, 4), (1, 3), (2, 6), (5, 7)].map(|(j, k)| mean([a + j, a + k, b + j, b + k]));
+        assert_eq!(px, &want, "row {y}, group {m}");
+    }
+    Ok(())
+}
+
 #[test]
 fn narrow_two_pixel_source_supported_for_nearest_bicubic_lanczos() -> Result<(), ImageError> {
     for (src_size, dst_sizes) in [
