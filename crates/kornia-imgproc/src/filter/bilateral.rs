@@ -186,6 +186,12 @@ pub fn build_tables(d: i32, sigma_color: f64, sigma_space: f64) -> BilateralTabl
 /// borders (pipeline in the module docs). `sigma <= 1e-6` copies the input
 /// through. Device pairs run the CUDA kernel with the same
 /// host-built tables — byte-identical to the CPU path.
+///
+/// # Errors
+///
+/// Returns [`ImageError::InvalidImageSize`] if the image sizes differ,
+/// [`ImageError::InvalidSigmaValue`] if either sigma is NaN, or
+/// [`ImageError::InvalidKernelLength`] if the radius exceeds [`BILATERAL_MAX_RADIUS`].
 pub fn bilateral_filter(
     src: &Image<u8, 1>,
     dst: &mut Image<u8, 1>,
@@ -199,6 +205,12 @@ pub fn bilateral_filter(
             src.rows(),
             dst.cols(),
             dst.rows(),
+        ));
+    }
+    if sigma_color.is_nan() || sigma_space.is_nan() {
+        return Err(ImageError::InvalidSigmaValue(
+            sigma_color as f32,
+            sigma_space as f32,
         ));
     }
     const EPS: f64 = 1e-6;
@@ -429,6 +441,37 @@ mod tests {
             width: w,
             height: h,
         }
+    }
+
+    #[test]
+    fn nan_sigma_leaves_destination_untouched() -> Result<(), ImageError> {
+        let src = Image::<u8, 1>::from_size_val(sz(4, 3), 100)?;
+        for (color, space) in [
+            (f64::NAN, 10.0),
+            (10.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            // A zero sigma would otherwise copy the input to the destination.
+            (0.0, f64::NAN),
+            (f64::NAN, 0.0),
+        ] {
+            let mut dst = Image::from_size_val(src.size(), 7)?;
+            assert!(matches!(
+                bilateral_filter(&src, &mut dst, 5, color, space),
+                Err(ImageError::InvalidSigmaValue(_, _))
+            ));
+            assert_eq!(dst.as_slice(), &[7; 12]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_color_sigma_keeps_spatial_blur() -> Result<(), ImageError> {
+        let src = Image::<u8, 1>::new(sz(3, 1), vec![0, 255, 0])?;
+        let mut dst = Image::from_size_val(src.size(), 0)?;
+        bilateral_filter(&src, &mut dst, 3, f64::INFINITY, 10.0)?;
+        // The five taps include the bright pixel twice at the edges and three times at the center.
+        assert_eq!(dst.as_slice(), &[102, 153, 102]);
+        Ok(())
     }
 
     #[test]
