@@ -1,71 +1,46 @@
-import timeit
+"""Time reading a JPEG file into RGB pixels with kornia-rs and other libraries.
+
+Every library runs on one thread and returns the same RGB pixels, which
+``test_library_agreement.py`` checks. torchvision is optional.
+
+Run: python kornia-py/benchmarks/bench_io.py
+"""
+
+import os
+
+# rayon reads this once, when its thread pool starts.
+os.environ["RAYON_NUM_THREADS"] = "1"
+
 from pathlib import Path
 
 import cv2
-from PIL import Image as PILImage
 import numpy as np
-
+from _bench import compare, print_table
 from kornia_rs.image import Image
+from PIL import Image as PILImage
 
-# tensorflow is heavy and rarely installed alongside cv2/PIL/kornia. Guard
-# the import so the bench still runs the OpenCV/Pillow/Kornia rows without
-# it; the TF row is appended only if `tf.keras.utils.load_img` is available.
 try:
-    import tensorflow as tf
-    HAVE_TF = True
+    import torch
+    from torchvision.io import ImageReadMode, read_image
 except ImportError:
-    HAVE_TF = False
+    torch = None
 
-image_path = str(Path(__file__).resolve().parents[2] / "tests" / "data" / "dog.jpeg")
-N = 5000  # number of iterations
-
-
-def read_image_opencv(image_path: str) -> None:
-    return cv2.imread(image_path)
+IMAGE_PATH = str(Path(__file__).resolve().parents[2] / "tests" / "data" / "dog.jpeg")
 
 
-def read_image_pillow(image_path: str) -> None:
-    return np.array(PILImage.open(image_path))
+def runners():
+    """Return one JPEG reader per installed library."""
+    cv2.setNumThreads(1)
+    fns = {
+        "kornia-rs": lambda: Image.load(IMAGE_PATH),
+        "OpenCV": lambda: cv2.imread(IMAGE_PATH, cv2.IMREAD_COLOR_RGB),
+        "Pillow": lambda: np.array(PILImage.open(IMAGE_PATH)),
+    }
+    if torch is not None:
+        torch.set_num_threads(1)
+        fns["torchvision"] = lambda: read_image(IMAGE_PATH, ImageReadMode.RGB)
+    return fns
 
 
-def read_image_kornia(image_path: str) -> None:
-    return Image.load(image_path)
-
-
-def read_image_tensorflow(image_path: str) -> None:
-    return tf.keras.utils.load_img(image_path)
-
-
-tests = [
-    {
-        "name": "OpenCV",
-        "stmt": "read_image_opencv(image_path)",
-        "setup": "from __main__ import read_image_opencv",
-        "globals": {"image_path": image_path},
-    },
-    {
-        "name": "Pillow",
-        "stmt": "read_image_pillow(image_path)",
-        "setup": "from __main__ import read_image_pillow",
-        "globals": {"image_path": image_path},
-    },
-    {
-        "name": "Kornia",
-        "stmt": "read_image_kornia(image_path)",
-        "setup": "from __main__ import read_image_kornia",
-        "globals": {"image_path": image_path},
-    },
-]
-if HAVE_TF:
-    tests.append({
-        "name": "Tensorflow",
-        "stmt": "read_image_tensorflow(image_path)",
-        "setup": "from __main__ import read_image_tensorflow",
-        "globals": {"image_path": image_path},
-    })
-
-for test in tests:
-    timer = timeit.Timer(
-        stmt=test["stmt"], setup=test["setup"], globals=test["globals"]
-    )
-    print(f"{test['name']}: {timer.timeit(N)/ N * 1e3:.2f} ms")
+if __name__ == "__main__":
+    print_table("Read JPEG 258x195 to RGB, 1 thread", compare(runners()))

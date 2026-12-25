@@ -22,6 +22,7 @@ Fast, [thread-safe](#-python) image I/O and processing with a single API that ru
 - [Examples](#examples-image-processing)
 - [Python Usage](#python-usage)
 - [GPU / CUDA](#gpu--cuda)
+- [Benchmarks](#benchmarks)
 - [Development](#-development)
 - [Contributing](#-contributing)
 - [Citation](#citation)
@@ -417,6 +418,28 @@ OPENBLAS_NUM_THREADS=1 pixi run -e default python kornia-py/examples/affine_bund
 The dense reduced camera solve targets few-camera, many-point scenes. The
 SciPy comparison uses the same objective but different linear algebra and
 stopping rules; its timing is specific to this generated example.
+
+## Benchmarks
+
+CPU timings of the Python API on one thread, for the 258×195 RGB image
+`tests/data/dog.jpeg`:
+
+| Operation | min (ms) | p50 (ms) | p95 (ms) |
+|---|---:|---:|---:|
+| Read JPEG | 0.190 | 0.209 | 0.370 |
+| Resize to 128×128, bilinear | 0.098 | 0.103 | 0.162 |
+| Resize to 128×128, bicubic, antialiased | 0.336 | 0.345 | 0.534 |
+
+Measured on 2026-12-25 with the `kornia-rs` 0.2.1 wheel on an Intel Core i7-13620H,
+Windows 11, Python 3.14.0. To run them:
+
+```bash
+python kornia-py/benchmarks/bench_io.py
+python kornia-py/benchmarks/bench_resize.py
+```
+
+[`kornia-py/benchmarks.md`](kornia-py/benchmarks.md#jpeg-read-and-resize-on-one-thread-x86_64)
+has the packages the scripts need, the comparison tables and results for more operations.
 
 ## 🧑‍💻 Development
 

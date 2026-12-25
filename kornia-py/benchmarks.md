@@ -157,6 +157,61 @@ Resize results across interpolation modes, `antialias` flag, and source→dest s
 | 1080p → 2160p (up) | bicubic  | 17.9 | 17.9 | 21.6 | 229 | **1.21× faster** |
 | 1080p → 2160p (up) | lanczos  | 40.6 | 40.6 | 43.3 | 283 | **1.07× faster** |
 
+## JPEG read and resize on one thread (x86_64)
+
+Every library runs on one thread, and each table holds one operation with one filter.
+`benchmarks/test_library_agreement.py` checks each output against the kornia-rs one: it has
+the same shape and differs by at most 1 level (2 for bicubic).
+
+| Field | Value |
+|-------|-------|
+| Date | 2026-12-25 |
+| CPU | Intel Core i7-13620H |
+| OS / Python | Windows 11 / 3.14.0 |
+| kornia-rs | 0.2.1 (PyPI wheel) |
+| OpenCV | 5.1.0 (`opencv-python-headless` 5.1.0.95) |
+| Pillow | 13.0.0 |
+| torch / torchvision | 2.16.0+cpu / 0.29.2+cpu |
+| Image | `tests/data/dog.jpeg`, 258×195 RGB u8 |
+| Threads | 1: `RAYON_NUM_THREADS=1`, `cv2.setNumThreads(1)`, `torch.set_num_threads(1)`; Pillow has no thread pool |
+
+The scripts need `kornia-rs`, `numpy`, `opencv-python-headless` and `pillow`. The torchvision
+rows appear only if it is installed.
+
+```bash
+python kornia-py/benchmarks/bench_io.py
+python kornia-py/benchmarks/bench_resize.py
+```
+
+The tables show the last of three runs. Each p50 varied by less than 10% between runs.
+
+Read JPEG to RGB:
+
+| Library | min (ms) | p50 (ms) | p95 (ms) |
+|---|---:|---:|---:|
+| kornia-rs | 0.190 | 0.209 | 0.370 |
+| OpenCV | 0.186 | 0.200 | 0.359 |
+| Pillow | 0.323 | 0.409 | 0.662 |
+| torchvision | 0.208 | 0.230 | 0.425 |
+
+Resize to 128×128, bilinear without antialiasing. Pillow has no row because its bilinear
+filter antialiases when downscaling:
+
+| Library | Filter | min (ms) | p50 (ms) | p95 (ms) |
+|---|---|---:|---:|---:|
+| kornia-rs | `"bilinear"` | 0.098 | 0.103 | 0.162 |
+| OpenCV | `INTER_LINEAR` | 0.038 | 0.039 | 0.054 |
+| torchvision | `BILINEAR`, `antialias=False` | 0.227 | 0.274 | 0.432 |
+
+Resize to 128×128, bicubic with antialiasing. OpenCV has no row because `INTER_CUBIC`
+does not antialias:
+
+| Library | Filter | min (ms) | p50 (ms) | p95 (ms) |
+|---|---|---:|---:|---:|
+| kornia-rs | `"bicubic"`, `antialias=True` | 0.336 | 0.345 | 0.534 |
+| Pillow | `BICUBIC` | 0.411 | 0.440 | 0.670 |
+| torchvision | `BICUBIC`, `antialias=True` | 0.258 | 0.312 | 0.533 |
+
 ## Image I/O & end-to-end vs PIL + OpenCV — bake-off (1080p RGB)
 
 Head-to-head ``Image`` API shootout against Pillow 12.2.0 and OpenCV 4.13.0 on the same Jetson, release build. Run via ``python kornia-py/benchmarks/bake_off_pil_cv2.py`` (uses the new ``_bench.py`` best-of-N harness — GC disabled, per-call ns timing, min reported). The fastest runner per op is starred in the script's output.
