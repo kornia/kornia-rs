@@ -42,7 +42,9 @@ def test_metrics_and_normalization(vocab):
     assert a.score(b, "bhattacharyya") == pytest.approx(np.sqrt(0.75))
     expected = 1 - np.sqrt(1 - 3 / np.sqrt(10))
     assert a.l2_similarity(b) == b.score(a, "l2") == pytest.approx(expected)
-    assert b.kl_divergence(a) == pytest.approx(np.log(4 / 3))
+    assert b.kl_divergence(a) == pytest.approx(np.log(4 / 3), abs=1e-14)
+    missing = 0.25 * np.log(0.25 / float(np.finfo(np.float32).eps))
+    assert a.kl_divergence(b) == pytest.approx(missing + 0.75 * np.log(0.75), abs=1e-14)
     assert b.kl_divergence(b) == 0
     for name in ("kl", "unknown"):
         with pytest.raises(ValueError):
@@ -94,21 +96,25 @@ def test_binary_vocabulary(tmp_path):
             OrbVocabulary.from_file(str(path))
 
 
-def test_invalid_file_and_empty_vocabulary(tmp_path):
+def test_vocabulary_requires_training_or_loading():
+    with pytest.raises(TypeError):
+        OrbVocabulary()
+
+
+def test_invalid_vocabulary_files(tmp_path):
     path = tmp_path / f"bad-{get_ident()}"
     for load in (OrbVocabulary.from_file, OrbVocabulary.from_orb_slam3):
         path.unlink(missing_ok=True)
         with pytest.raises(ValueError):
             load(str(path))
-        path.write_bytes(b"\xff")
-        with pytest.raises(ValueError):
-            load(str(path))
+        for data in (b"", b"\xff"):
+            path.write_bytes(data)
+            with pytest.raises(ValueError):
+                load(str(path))
     for weight in ("nan", "inf", "-1"):
         path.write_text("10 1 0 0\n0 1 " + "0 " * 32 + weight)
         with pytest.raises(ValueError):
             OrbVocabulary.from_orb_slam3(str(path))
-    with pytest.raises(ValueError, match="empty vocabulary"):
-        OrbVocabulary().transform(descriptors(0))
 
 
 def test_descriptor_validation(vocab):

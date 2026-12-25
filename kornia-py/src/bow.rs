@@ -36,13 +36,9 @@ fn with_descriptors<T: Send>(
 /// A vocabulary trained on C-contiguous (N, 32) uint8 descriptors.
 /// Do not modify the input until the call returns. Workers read it without the GIL.
 #[pyclass(module = "kornia_rs.bow")]
-pub(super) struct OrbVocabulary(Option<Tree>);
+pub(super) struct OrbVocabulary(Tree);
 
 impl OrbVocabulary {
-    fn tree(&self) -> PyResult<&Tree> {
-        self.0.as_ref().ok_or_else(|| value_err("empty vocabulary"))
-    }
-
     fn checked(tree: Tree) -> PyResult<Self> {
         // The loaders validate indices, but weights must also be valid for scoring.
         for block in &tree.blocks {
@@ -52,17 +48,12 @@ impl OrbVocabulary {
                 return Err(value_err("expected finite nonnegative word weights"));
             }
         }
-        Ok(Self(Some(tree)))
+        Ok(Self(tree))
     }
 }
 
 #[pymethods]
 impl OrbVocabulary {
-    #[new]
-    fn new() -> Self {
-        Self(None)
-    }
-
     /// Train the vocabulary on ORB descriptors.
     /// Args:
     ///     descriptors: A uint8 array of shape (N, 32) with N >= 10.
@@ -76,8 +67,9 @@ impl OrbVocabulary {
             return Err(value_err("max_depth must be positive"));
         }
         with_descriptors(descriptors, orb::ORB_BRANCHING, |rows| {
-            let tree = Tree::train(rows, max_depth.into()).map_err(value_err)?;
-            Ok(Self(Some(tree)))
+            Tree::train(rows, max_depth.into())
+                .map(Self)
+                .map_err(value_err)
         })
     }
 
@@ -94,12 +86,11 @@ impl OrbVocabulary {
     }
 
     /// Transform nonempty (N, 32) ORB descriptors into an L1-normalized histogram.
-    /// Zero weights, including f32 underflows, are omitted. Empty vocabularies
-    /// and weight overflow raise ValueError.
+    /// Zero weights, including f32 underflows, are omitted. Empty inputs and
+    /// nonfinite weights returned by the vocabulary raise ValueError.
     fn transform(&self, descriptors: &Bound<'_, PyAny>) -> PyResult<BoW> {
-        let tree = self.tree()?;
         with_descriptors(descriptors, 1, |rows| {
-            BoW::sparse(tree.transform(rows).map_err(value_err)?)
+            BoW::sparse(self.0.transform(rows).map_err(value_err)?)
         })
     }
 }
@@ -186,10 +177,6 @@ impl BoW {
 
     /// Return KL divergence for L1-normalized histograms. Lower is better.
     fn kl_divergence(&self, other: &Self) -> f64 {
-        let score = self.0.kl_divergence(&other.0);
-        if score.is_finite() {
-            return score.into();
-        }
         // A ratio of two positive f32 weights can overflow before the logarithm.
         self.items()
             .iter()
