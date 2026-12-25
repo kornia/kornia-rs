@@ -1078,4 +1078,84 @@ mod pad_to_square_tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_pad_to_square_pad_exceeds_source_rows() -> Result<(), ImageError> {
+        let src = img(2, 8, (1..=16).collect())?;
+        let cases: [(PaddingMode, [u8; 8], [u8; 8]); 5] = [
+            (
+                PaddingMode::Constant,
+                [99, 99, 99, 1, 2, 99, 99, 99],
+                [99, 99, 99, 15, 16, 99, 99, 99],
+            ),
+            (
+                PaddingMode::Replicate,
+                [1, 1, 1, 1, 2, 2, 2, 2],
+                [15, 15, 15, 15, 16, 16, 16, 16],
+            ),
+            (
+                PaddingMode::Reflect,
+                [2, 2, 1, 1, 2, 2, 1, 1],
+                [16, 16, 15, 15, 16, 16, 15, 15],
+            ),
+            (
+                PaddingMode::Reflect101,
+                [2, 1, 2, 1, 2, 1, 2, 1],
+                [16, 15, 16, 15, 16, 15, 16, 15],
+            ),
+            (
+                PaddingMode::Wrap,
+                [2, 1, 2, 1, 2, 1, 2, 1],
+                [16, 15, 16, 15, 16, 15, 16, 15],
+            ),
+        ];
+        for (mode, first, last) in cases {
+            let mut dst = img(8, 8, vec![0; 64])?;
+            pad_to_square(&src, &mut dst, mode, [99])?;
+            assert_eq!(&dst.as_slice()[0..8], first.as_slice(), "mode {:?}", mode);
+            assert_eq!(&dst.as_slice()[56..64], last.as_slice(), "mode {:?}", mode);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pad_to_square_pad_exceeds_source_columns() -> Result<(), ImageError> {
+        let src = img(8, 2, (1..=16).collect())?;
+        let cases: [(PaddingMode, [u8; 8], [u8; 8]); 5] = [
+            (
+                PaddingMode::Constant,
+                [99, 99, 99, 1, 9, 99, 99, 99],
+                [99, 99, 99, 8, 16, 99, 99, 99],
+            ),
+            (
+                PaddingMode::Replicate,
+                [1, 1, 1, 1, 9, 9, 9, 9],
+                [8, 8, 8, 8, 16, 16, 16, 16],
+            ),
+            (
+                PaddingMode::Reflect,
+                [9, 9, 1, 1, 9, 9, 1, 1],
+                [16, 16, 8, 8, 16, 16, 8, 8],
+            ),
+            (
+                PaddingMode::Reflect101,
+                [9, 1, 9, 1, 9, 1, 9, 1],
+                [16, 8, 16, 8, 16, 8, 16, 8],
+            ),
+            (
+                PaddingMode::Wrap,
+                [9, 1, 9, 1, 9, 1, 9, 1],
+                [16, 8, 16, 8, 16, 8, 16, 8],
+            ),
+        ];
+        for (mode, first, last) in cases {
+            let mut dst = img(8, 8, vec![0; 64])?;
+            pad_to_square(&src, &mut dst, mode, [99])?;
+            let col0: Vec<u8> = (0..8).map(|r| dst.as_slice()[r * 8]).collect();
+            let col7: Vec<u8> = (0..8).map(|r| dst.as_slice()[r * 8 + 7]).collect();
+            assert_eq!(col0.as_slice(), first.as_slice(), "mode {:?}", mode);
+            assert_eq!(col7.as_slice(), last.as_slice(), "mode {:?}", mode);
+        }
+        Ok(())
+    }
 }
