@@ -569,6 +569,7 @@ where
 /// Encodes an RGB u8 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_rgb8(image: &Image<u8, 3>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
     append_tiff::<colortype::RGB8, u8>(image.as_slice(), image.size(), buffer)
 }
@@ -576,6 +577,7 @@ pub fn encode_image_tiff_rgb8(image: &Image<u8, 3>, buffer: &mut Vec<u8>) -> Res
 /// Encodes a grayscale u8 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_mono8(image: &Image<u8, 1>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
     append_tiff::<colortype::Gray8, u8>(image.as_slice(), image.size(), buffer)
 }
@@ -583,6 +585,7 @@ pub fn encode_image_tiff_mono8(image: &Image<u8, 1>, buffer: &mut Vec<u8>) -> Re
 /// Encodes an RGB u16 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_rgb16(image: &Image<u16, 3>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
     append_tiff::<colortype::RGB16, u16>(image.as_slice(), image.size(), buffer)
 }
@@ -590,6 +593,7 @@ pub fn encode_image_tiff_rgb16(image: &Image<u16, 3>, buffer: &mut Vec<u8>) -> R
 /// Encodes a grayscale u16 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_mono16(
     image: &Image<u16, 1>,
     buffer: &mut Vec<u8>,
@@ -600,6 +604,7 @@ pub fn encode_image_tiff_mono16(
 /// Encodes a grayscale f32 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_mono32f(
     image: &Image<f32, 1>,
     buffer: &mut Vec<u8>,
@@ -610,6 +615,7 @@ pub fn encode_image_tiff_mono32f(
 /// Encodes an RGB f32 image as TIFF bytes into `buffer` (appended).
 ///
 /// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
+/// Call `buffer.clear()` first to reuse the buffer.
 pub fn encode_image_tiff_rgb32f(
     image: &Image<f32, 3>,
     buffer: &mut Vec<u8>,
