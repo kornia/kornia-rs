@@ -45,6 +45,13 @@ const MIN_TAGS_FOUND: [(usize, &[f32], [usize; 3]); 6] = [
 /// `downscale_factor` 1 and `threshold_split` 0.5.
 const CORNER_TOLERANCE: f32 = 5.0;
 
+/// Corner distance in pixels up to which the failure message treats an unmatched detection as the
+/// tag of its nearest annotation: just under half the smallest distance between two annotated tags
+/// (17.3 px).
+///
+/// Only the message depends on it, not whether the test fails.
+const SAME_TAG_DISTANCE: f32 = 8.5;
+
 struct Annotation {
     /// Line number in the annotation file, starting at 1.
     line: usize,
@@ -117,26 +124,34 @@ fn annotation_line(det: &Detection) -> String {
     format!("{}, {}", det.id, corners.join(", "))
 }
 
-/// Explains what to check when `det` is not within tolerance of any annotation.
+/// Explains what to check when no annotation with the ID of `det` is within tolerance.
+///
+/// The nearest annotation is searched across all IDs, because the detected ID may be wrong.
 fn unmatched_message(photo: &str, det: &Detection, annotations: &[Annotation]) -> String {
     let nearest = annotations
         .iter()
-        .filter(|a| a.id == det.id)
-        .map(|a| (corner_distance(det, &a.corners), a.line))
+        .map(|a| (corner_distance(det, &a.corners), a))
         .min_by(|(a, _), (b, _)| a.total_cmp(b));
-    let (id, line) = (det.id, annotation_line(det));
-    let known_tag = match nearest {
-        Some((distance, nearest_line)) => format!(
-            "The nearest annotation with tag ID {id} is line {nearest_line}, with a corner \
-             distance of {distance:.2} px (tolerance {CORNER_TOLERANCE} px). If it marks the same \
-             tag, the detected corners are wrong: do not add a second annotation for it."
+    let nearest_text = match nearest {
+        Some((distance, a)) => format!(
+            "The nearest annotation is line {}, with tag ID {} and a corner distance of \
+             {distance:.2} px (tolerance {CORNER_TOLERANCE} px).",
+            a.line, a.id
         ),
-        None => format!("No annotation has tag ID {id}."),
+        None => "The file has no annotations.".to_string(),
+    };
+    let advice = if nearest.is_some_and(|(distance, _)| distance <= SAME_TAG_DISTANCE) {
+        "This is most likely the same tag, detected with a wrong ID or wrong corners: do not add \
+         an annotation for it. Detected:"
+    } else {
+        "If the tag is already annotated, its detected ID or corners are wrong: do not add a \
+         second annotation. If it is real and not annotated yet, add this line to the .txt file:"
     };
     format!(
-        "detected tag matches no annotation in tests/data/{photo}.txt. {known_tag}\n\
-         Inspect tests/data/{photo}.jpg at the corners below. If the tag is real and not annotated \
-         yet, add this line to the .txt file:\n{line}"
+        "detected tag ID {} matches no annotation in tests/data/{photo}.txt. {nearest_text}\n\
+         Inspect tests/data/{photo}.jpg at the corners below. {advice}\n{}",
+        det.id,
+        annotation_line(det)
     )
 }
 
