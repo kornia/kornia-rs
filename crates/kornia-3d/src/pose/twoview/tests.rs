@@ -3665,3 +3665,167 @@ fn guided_zero_budget_does_not_panic() {
     );
     assert_eq!(format!("{:?}", base.err()), format!("{:?}", guided.err()));
 }
+
+// -------- points3d belong to the returned pose (#1949) --------
+
+/// Mean pixel error of `points` (camera-1 coordinates) projected into both
+/// cameras through `k` and the pose `(r, t)`, against the matches at
+/// `indices`.
+fn mean_reprojection_px(
+    points: &[Vec3F64],
+    indices: &[usize],
+    x1: &[Vec2F64],
+    x2: &[Vec2F64],
+    k: &Mat3F64,
+    r: &Mat3F64,
+    t: &Vec3F64,
+) -> f64 {
+    let project = |p: Vec3F64| {
+        let q = *k * p;
+        Vec2F64::new(q.x / q.z, q.y / q.z)
+    };
+    let total: f64 = points
+        .iter()
+        .zip(indices)
+        .map(|(&p, &i)| {
+            let e1 = project(p) - x1[i];
+            let e2 = project(*r * p + *t) - x2[i];
+            0.5 * (e1.length() + e2.length())
+        })
+        .sum();
+    total / points.len() as f64
+}
+
+/// Returns its input pose with the translation reversed, which puts every
+/// point behind one of the cameras.
+struct BehindRefiner;
+
+impl PoseRefiner for BehindRefiner {
+    fn refine(&self, r: Mat3F64, t: Vec3F64, _ctx: &RefineContext<'_>) -> (Mat3F64, Vec3F64) {
+        (r, -t)
+    }
+}
+
+/// Each pose a refiner was given, with the pose it returned.
+type RefinedPoses = Vec<((Mat3F64, Vec3F64), (Mat3F64, Vec3F64))>;
+
+/// The default refiner, recording each pose it is given (a cheirality vote's
+/// pose before refinement) and what it returns.
+#[derive(Default)]
+struct RecordingRefiner {
+    inner: LmRefiner,
+    seen: std::sync::Arc<std::sync::Mutex<RefinedPoses>>,
+}
+
+impl PoseRefiner for RecordingRefiner {
+    fn refine(&self, r: Mat3F64, t: Vec3F64, ctx: &RefineContext<'_>) -> (Mat3F64, Vec3F64) {
+        let refined = self.inner.refine(r, t, ctx);
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.push(((r, t), refined));
+        }
+        refined
+    }
+}
+
+/// On noisy scenes the default refiner moves the pose. `points3d` must then be
+/// triangulated with the returned pose, not with the vote's pose before
+/// refinement: projected through the returned pose, they must not miss their
+/// pixels by more than the points the vote's pose gives.
+#[test]
+fn points3d_are_triangulated_with_the_refined_pose() -> Result<(), TwoViewError> {
+    let mut moved = 0;
+    for seed in 0..10 {
+        let (x1, x2, _, _, k) = synthetic_two_view(200, 1.0, seed);
+        let refiner = RecordingRefiner::default();
+        let seen = refiner.seen.clone();
+        let estimator = TwoViewEstimator::builder().refiner(refiner).build();
+        let result =
+            estimator.estimate_with_rng(&x1, &x2, &k, &k, &mut ChaCha12Rng::seed_from_u64(seed))?;
+        // The vote's pose the returned pose was refined from.
+        let seen = seen.lock().map(|poses| poses.clone()).unwrap_or_default();
+        let returned = (result.rotation, result.translation);
+        let Some(&(vote_pose, _)) = seen.iter().find(|(_, refined)| *refined == returned) else {
+            panic!("seed {seed}: the returned pose is none of the refined poses");
+        };
+        assert!(!result.points3d.is_empty(), "seed {seed}");
+        assert_eq!(result.points3d.len(), result.inlier_indices.len());
+
+        // The points `points3d` held before: triangulated with the vote's pose.
+        let k_inv = k.inverse();
+        let params = TriangulateParams {
+            k1_inv: &k_inv,
+            k2_inv: &k_inv,
+            config: &estimator.triangulation,
+        };
+        let (_, old_points, old_indices) = triangulate_inliers(
+            &x1,
+            &x2,
+            &result.inliers,
+            &vote_pose.0,
+            &vote_pose.1,
+            &params,
+        );
+
+        let (r, t) = (result.rotation, result.translation);
+        let now = mean_reprojection_px(
+            &result.points3d,
+            &result.inlier_indices,
+            &x1,
+            &x2,
+            &k,
+            &r,
+            &t,
+        );
+        let before = mean_reprojection_px(&old_points, &old_indices, &x1, &x2, &k, &r, &t);
+        // On these scenes the points of the vote's pose miss by 0.5 px or more
+        // through the refined pose, those of the refined pose by under 0.2 px.
+        assert!(
+            now < 0.5 * before,
+            "seed {seed}: {now:.4} px with the refined pose, {before:.4} px with the vote's"
+        );
+        if rot_err_deg(&r, &vote_pose.0) > 1e-6 || t_err_deg(&t, &vote_pose.1) > 1e-6 {
+            moved += 1;
+        }
+    }
+    assert!(moved > 0, "refinement never moved the pose");
+    Ok(())
+}
+
+/// A refined pose that keeps no point falls back to the vote's pose and its
+/// points.
+#[test]
+fn refined_pose_without_points_keeps_the_vote_pose() -> Result<(), TwoViewError> {
+    let (x1, x2, _, _, k) = synthetic_two_view(200, 1.0, 7);
+    let estimator = TwoViewEstimator::builder().refiner(BehindRefiner).build();
+    let result =
+        estimator.estimate_with_rng(&x1, &x2, &k, &k, &mut ChaCha12Rng::seed_from_u64(7))?;
+    let k_inv = k.inverse();
+    let params = TriangulateParams {
+        k1_inv: &k_inv,
+        k2_inv: &k_inv,
+        config: &estimator.triangulation,
+    };
+    // The reversed translation keeps no point.
+    let (_, behind, _) = triangulate_inliers(
+        &x1,
+        &x2,
+        &result.inliers,
+        &result.rotation,
+        &(-result.translation),
+        &params,
+    );
+    assert!(behind.is_empty());
+    // So the result is the vote's pose with its own points.
+    let (_, points, indices) = triangulate_inliers(
+        &x1,
+        &x2,
+        &result.inliers,
+        &result.rotation,
+        &result.translation,
+        &params,
+    );
+    assert!(!result.points3d.is_empty());
+    assert_eq!(result.points3d, points);
+    assert_eq!(result.inlier_indices, indices);
+    Ok(())
+}
