@@ -2210,6 +2210,13 @@ fn two_view_on_a_plane_reports_the_ambiguous_homography() {
     }
 }
 
+/// Angle in degrees between two translation directions. Unlike [`t_err_deg`], an
+/// opposite direction counts as 180°: the cheirality vote decides the sign.
+fn signed_t_err_deg(t_est: &Vec3F64, t_gt: &Vec3F64) -> f64 {
+    let cos = t_est.normalize().dot(t_gt.normalize());
+    cos.clamp(-1.0, 1.0).acos().to_degrees()
+}
+
 /// Two views of one plane with ±1.7 px noise (σ = 1 px), camera 2 moved by `t`:
 /// 320 matches on the plane and 80 random outliers.
 fn very_noisy_plane_scene(seed: u64, t: Vec3F64) -> Ry5Scene {
@@ -2249,7 +2256,7 @@ fn two_view_picks_the_homography_pose_that_explains_more_matches() {
             .expect("planar pose");
         assert!(matches!(result.model, TwoViewModel::Homography(_)));
         let rot_err = rot_err_deg(&result.rotation, &s.r);
-        let t_err = t_err_deg(&result.translation, &s.t);
+        let t_err = signed_t_err_deg(&result.translation, &s.t);
         assert!(
             rot_err < 1.0 && t_err < 10.0,
             "seed {seed}: {rot_err} deg, {t_err} deg"
@@ -2269,7 +2276,7 @@ fn two_view_picks_the_homography_pose_with_few_matches() {
             .estimate(&s.x1, &s.x2, &s.k, &s.k)
             .expect("planar pose");
         let rot_err = rot_err_deg(&result.rotation, &s.r);
-        let t_err = t_err_deg(&result.translation, &s.t);
+        let t_err = signed_t_err_deg(&result.translation, &s.t);
         assert!(
             rot_err < 1.0 && t_err < 10.0,
             "seed {seed}: {rot_err} deg, {t_err} deg"
@@ -2337,7 +2344,7 @@ fn two_view_breaks_a_tie_the_matches_decide() {
             .estimate(&s.x1, &s.x2, &s.k, &s.k)
             .expect("planar pose");
         assert!(matches!(result.model, TwoViewModel::Homography(_)));
-        let t_err = t_err_deg(&result.translation, &s.t);
+        let t_err = signed_t_err_deg(&result.translation, &s.t);
         assert!(t_err < 2.0, "seed {seed}: {t_err} deg");
     }
 }
@@ -2442,7 +2449,10 @@ fn two_view_keeps_the_pose_of_a_few_exact_matches() {
             .estimate(&x1, &x2, &k, &k)
             .expect("exact pose");
         assert!(rot_err_deg(&result.rotation, &r) < 0.1, "seed {seed}");
-        assert!(t_err_deg(&result.translation, &t) < 0.1, "seed {seed}");
+        assert!(
+            signed_t_err_deg(&result.translation, &t) < 0.1,
+            "seed {seed}"
+        );
     }
 }
 
@@ -2480,7 +2490,7 @@ fn two_view_compares_poses_of_two_different_cameras() {
         let result = estimate(&s).expect("planar pose");
         assert!(matches!(result.model, TwoViewModel::Homography(_)));
         let rot_err = rot_err_deg(&result.rotation, &s.r);
-        let t_err = t_err_deg(&result.translation, &s.t);
+        let t_err = signed_t_err_deg(&result.translation, &s.t);
         assert!(
             rot_err < 1.0 && t_err < 10.0,
             "seed {seed}: {rot_err} deg, {t_err} deg"
