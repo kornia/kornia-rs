@@ -81,6 +81,8 @@ pub mod ransac;
 /// Registration algorithms.
 pub mod registration;
 
+pub mod rolling_shutter;
+
 /// Stereo geometry: rectification of non-row-aligned camera pairs.
 pub mod stereo;
 

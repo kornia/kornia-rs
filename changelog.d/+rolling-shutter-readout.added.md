@@ -1,0 +1,1 @@
+New `kornia_3d::rolling_shutter` module for cameras that read the image row by row: `Readout` gives the capture time of a row, and `derotate_normalized` moves the matches of a frame to one time with a known rotation (e.g. from a gyro), for `pnp::solve_pnp_ransac_normalized`. The `rolling_shutter_pnp` example compares both on a recording of TUM-RSVI.
