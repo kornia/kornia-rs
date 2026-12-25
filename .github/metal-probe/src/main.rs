@@ -256,6 +256,7 @@ fn floats(d: &Device, times: &mut Times) -> Check {
     check(raw == 0 && counts[3..] == [0; 3], "f32 parity")
 }
 
+// SAFETY: Darwin libc signatures match <unistd.h> and <sys/mman.h> on Apple targets.
 unsafe extern "C" {
     fn getpagesize() -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
@@ -290,8 +291,8 @@ fn no_copy(d: &Device, times: &mut Times) -> Check {
     let backing = PageAlignedBuf(NonNull::new(raw).ok_or("null mmap")?, len);
     check(raw.addr().is_multiple_of(page), "unaligned mmap")?;
     // SAFETY: a single writable mapping, exclusively initialized before GPU use.
-    unsafe { raw.write_bytes(0x5a, len) };
-    autoreleasepool(|_| {
+    unsafe { raw.cast::<u8>().write_bytes(0x5a, len) };
+    autoreleasepool(|_| -> Check {
         // SAFETY: both pages outlive the buffer and all commands in this pool.
         let buf = unsafe {
             d.newBufferWithBytesNoCopy_length_options_deallocator(backing.0, len, SHARED, None)
@@ -299,10 +300,13 @@ fn no_copy(d: &Device, times: &mut Times) -> Check {
         .ok_or("no-copy allocation failed")?;
         let ptr_eq = buf.contents().as_ptr() == raw;
         println!("bytesNoCopy ptr_eq={ptr_eq}");
+        let valid_layout = buf.length() >= len && buf.contents().cast::<u32>().is_aligned();
+        check(valid_layout, "short or unaligned no-copy buffer")?;
+        check(ptr_eq, "pointer changed")?;
         let p = pipeline(d, "store", shader, OFF)?;
         times.push(dispatch(&p, &[(&buf, 0)], 64, 1)?);
         drop(buf);
-        check(ptr_eq, "pointer changed")
+        Ok(())
     })?;
     // SAFETY: mapping is initialized and live, after GPU completion and buffer release.
     let bytes = unsafe { slice::from_raw_parts(raw.cast::<u8>(), len) };
@@ -335,7 +339,7 @@ fn main() -> ExitCode {
     let checks = [gray(&d, times), floats(&d, times), no_copy(&d, times)];
     println!("u8 / f32 / no-copy {checks:?}");
     let n = times.len();
-    let nz = times.iter().filter(|&&(s, e)| s != 0.0 && e != 0.0).count();
+    let nz = times.iter().filter(|&&(s, e)| s > 0.0 && e > 0.0).count();
     let (any, all) = (nz > 0, n > 0 && nz == n);
     println!("gpu_timestamps: dispatches={n}, any_nonzero={any}, all_nonzero={all}");
     ExitCode::from(u8::from(checks.iter().any(Result::is_err)))
