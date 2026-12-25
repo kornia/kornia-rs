@@ -146,6 +146,10 @@ impl DecodeTagsConfig {
     /// Tags with the usual one-bit border need [`TagFamilyKind::Tag36H11`]: this config finds
     /// only some of them.
     ///
+    /// Detections from this config have a family of their own: their
+    /// [`tag_family_kind`](decoder::Detection::tag_family_kind) is a [`TagFamilyKind::Custom`]
+    /// named `tag36_h11_kalibr`, not [`TagFamilyKind::Tag36H11`].
+    ///
     /// # Corner order
     ///
     /// [`Quad::corners`](quad::Quad::corners) starts at the top-right corner *in the image*, so

@@ -99,7 +99,7 @@ fn photograph(camera: &Mat3F64) -> Image<u8, 1> {
     Image::new(SIZE, pixels).unwrap()
 }
 
-/// Every tag is found, at every turn of the board, with its corners in the order of
+/// Every tag is found at twelve turns of the board, with its corners in the order of
 /// `AprilGridBoard::object_points`.
 #[test]
 fn finds_every_tag_with_corners_in_board_order() {

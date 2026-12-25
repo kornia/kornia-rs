@@ -142,6 +142,22 @@ impl PyDecodeTagsConfig {
     ///
     /// Its tag36h11 tags have a black border two bits wide and touch the board's corner
     /// squares. This config finds only some of the tags with the usual one-bit border.
+    /// Its detections report the family ``tag36_h11_kalibr``, not ``tag36_h11``.
+    ///
+    /// ``quad.corners`` starts at the top-right corner in the image, so its order changes
+    /// as the board turns, and pairing it with the board's points gives a wrong pose. Take
+    /// the corners in the tag's own frame from ``quad.homography``, which holds the 3x3
+    /// matrix column by column. They come top-left, top-right, bottom-right and bottom-left
+    /// on the board, in the order of the Rust ``AprilGridBoard::object_points``.
+    ///
+    /// Example:
+    ///     ```python
+    ///     H = np.array(det.quad.homography).reshape(3, 3).T
+    ///     corners = []
+    ///     for x, y in [(-1, -1), (1, -1), (1, 1), (-1, 1)]:
+    ///         u, v, w = H @ (x, y, 1.0)
+    ///         corners.append((u / w, v / w))
+    ///     ```
     ///
     /// Returns:
     ///     A new `DecodeTagsConfig`.
