@@ -160,8 +160,8 @@ Resize results across interpolation modes, `antialias` flag, and source→dest s
 ## JPEG read and resize on one thread (x86_64)
 
 Every library runs on one thread, and each table holds one operation with one filter.
-`benchmarks/test_library_agreement.py` checks that the outputs in a table agree: they have
-the same shape and are at most 1 level apart (2 for bicubic).
+`benchmarks/test_library_agreement.py` checks each output against the kornia-rs one: it has
+the same shape and differs by at most 1 level (2 for bicubic).
 
 | Field | Value |
 |-------|-------|

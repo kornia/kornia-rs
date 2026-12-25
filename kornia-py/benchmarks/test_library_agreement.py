@@ -1,4 +1,4 @@
-"""Check that the libraries timed against each other compute the same pixels.
+"""Check that the libraries timed against kornia-rs compute nearly the same pixels.
 
 Not collected by the default ``pytest`` run (``testpaths = ["tests"]``); run it
 from ``kornia-py/`` with ``pytest benchmarks/test_library_agreement.py``.
