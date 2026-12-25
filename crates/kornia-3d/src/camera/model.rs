@@ -160,6 +160,33 @@ pub enum ProjectPointsError {
 /// # Errors
 ///
 /// Returns [`ProjectPointsError::LengthMismatch`] if `points.len() != dst.len()`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::{project_points, PinholeCamera};
+/// use kornia_3d::pose::Pose3d;
+/// use kornia_algebra::Vec3F64;
+///
+/// let camera = PinholeCamera {
+///     fx: 500.0,
+///     fy: 500.0,
+///     cx: 320.0,
+///     cy: 240.0,
+///     k1: 0.0,
+///     k2: 0.0,
+///     p1: 0.0,
+///     p2: 0.0,
+/// };
+/// let points = [Vec3F64::new(0.0, 0.0, 2.0), Vec3F64::new(0.0, 0.0, -1.0)];
+/// let mut pixels = [None; 2];
+/// project_points(&camera, &Pose3d::IDENTITY, &points, &mut pixels).unwrap();
+///
+/// let center = pixels[0].unwrap();
+/// assert!((center.x - 320.0).abs() < 1e-12);
+/// assert!((center.y - 240.0).abs() < 1e-12);
+/// assert!(pixels[1].is_none());
+/// ```
 pub fn project_points<C: CameraModel + ?Sized>(
     camera: &C,
     pose: &Pose3d,
