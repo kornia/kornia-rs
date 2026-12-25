@@ -1,0 +1,1 @@
+`AprilTagDecoder::decode` no longer reads run slots that the current frame did not write. When the (decimated) image had no more rows than the thread pool has threads, or so few that some threads got no rows, connected components could join separate regions through runs left from an earlier frame, or read uninitialized memory and crash.

@@ -29,7 +29,7 @@ pub(crate) fn check_rle_width(width: usize, height: usize) -> Result<(), AprilTa
 }
 
 /// A single horizontal run of non-Skip pixels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 // parent at offset 0 so uf_find's hot load is immediate (no displacement).
 // size as u16 (max real component = 26600 px under decimate=2; saturating_add is safe for decimate=1).
 // #[repr(C)] locks this layout at 12B instead of 16B → 5 runs/cache-line vs 4.
@@ -56,9 +56,12 @@ struct Run {
 /// same core that wrote each thread's runs.
 pub(crate) struct RleCC {
     /// Flat runs buffer. Layout: [thread 0 region | thread 1 region | ...].
-    /// Each region has max_per_thread slots; only [base..base+count] are valid.
+    /// Each region has max_per_thread slots; only [base..base+count) hold runs of the
+    /// current frame. The rest are empty or left over from an earlier frame.
     runs: Vec<Run>,
-    /// row_start[y] = global index of first run in row y; row_start[height] = sentinel.
+    /// row_start[y] = global index of first run in row y; row_start[height] = end of the
+    /// last row. row_start[y + 1] ends row y only if both rows are in the same strip: the
+    /// next strip starts in another region, past slots without runs of this frame.
     row_start: Vec<u32>,
     /// Per-run resolved root values. Sized to total_capacity; holes stay unread.
     run_vals: Vec<u32>,
@@ -147,9 +150,14 @@ impl RleCC {
             let prev_start = self.row_start[y - 1] as usize;
             let a_end = (t - 1) * self.max_per_thread + self.thread_counts[t - 1] as usize;
             let cur_start = self.row_start[y] as usize;
-            let next_start = self.row_start[y + 1] as usize;
+            let b_end = if y + 1 == (y + strip_h).min(height) {
+                // Row y is all of strip t, so its runs end where the strip's do.
+                t * self.max_per_thread + self.thread_counts[t] as usize
+            } else {
+                self.row_start[y + 1] as usize
+            };
             let runs_ptr = RunsPtr(self.runs.as_mut_ptr());
-            merge_adjacent_rows(runs_ptr, prev_start, a_end, cur_start, next_start);
+            merge_adjacent_rows(runs_ptr, prev_start, a_end, cur_start, b_end);
         }
 
         fill_rep_cache_parallel(
@@ -187,16 +195,7 @@ impl RleCC {
         // Threads write at global offset (t * max_per_thread) with global run indices.
         // No scatter phase needed: runs are written in-place with correct global parents.
         if self.runs.len() < total_capacity {
-            let extra = total_capacity - self.runs.len();
-            self.runs.reserve(extra);
-            // SAFETY: all positions [0, total_capacity) are written before any read:
-            //   Phase A writes [base..base+count]; Phase B writes only within that range;
-            //   fill_rep_cache reads only global indices stored in row_start.
-            // `Run` is a plain POD; the reserved slots are fully overwritten before use.
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                self.runs.set_len(total_capacity);
-            }
+            self.runs.resize(total_capacity, Run::default());
         }
 
         let runs_ptr = RunsPtr(self.runs.as_mut_ptr());
@@ -279,7 +278,7 @@ impl RleCC {
                         }
                         // Write directly to global slot; parent is the global run index
                         // (self-pointing root). No rebase required later.
-                        // SAFETY: `run_idx < thread_end <= total_capacity == runs.len()`
+                        // SAFETY: `run_idx < thread_end <= total_capacity <= runs.len()`
                         // (checked just above), and slots [base, thread_end) are owned
                         // exclusively by this thread.
                         unsafe {
@@ -320,15 +319,11 @@ impl RleCC {
         for (t, (local_row_start, count)) in per_thread.into_iter().enumerate() {
             let y_start = t * strip_h;
             let strip_rows = (y_start + strip_h).min(height).saturating_sub(y_start);
-            // Guard empty strips: threads whose y_start ≥ height have strip_rows == 0,
-            // and `row_start[y_start..y_start]` would be an out-of-range slice.
+            // Threads whose y_start ≥ height have no rows and leave row_start alone.
             if strip_rows > 0 {
-                self.row_start[y_start..y_start + strip_rows]
-                    .copy_from_slice(&local_row_start[..strip_rows]);
-            }
-            // Last thread sets the sentinel for row_start[height].
-            if t == n_threads - 1 {
-                self.row_start[height] = local_row_start[strip_rows];
+                // The end entry is replaced by the next strip's start, if there is one, so
+                // the last strip with rows sets row_start[height].
+                self.row_start[y_start..=y_start + strip_rows].copy_from_slice(&local_row_start);
             }
             self.thread_counts.push(count);
         }
@@ -412,6 +407,7 @@ impl U32MutPtr {
 
 /// Merge two adjacent rows' run lists: connect overlapping same-color run pairs.
 /// `a_start..a_end` = runs for the upper row; `b_start..b_end` = lower row.
+/// Both ranges must be within the runs the current frame wrote.
 #[inline]
 fn merge_adjacent_rows(
     runs_ptr: RunsPtr,
@@ -668,6 +664,81 @@ mod tests {
             rle.process(&src, &mut rep_cache, 100)?;
             assert!(rep_cache[..width * height].iter().all(|&v| v == u32::MAX));
         }
+        Ok(())
+    }
+
+    /// Runs `src` after an all-white frame on `threads` threads: a strip that is empty in
+    /// `src` keeps a white run as wide as the image in its first slot.
+    fn process_after_white_frame(
+        src: &Image<Pixel, 1>,
+        threads: usize,
+    ) -> Result<(RleCC, Vec<u32>), Box<dyn std::error::Error>> {
+        let (width, height) = (src.width(), src.height());
+        let white = Image::from_size_val(src.size(), Pixel::White)?;
+        let mut rle = RleCC::new(height, width);
+        let mut rep_cache = Vec::new();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        pool.install(|| {
+            rle.process(&white, &mut rep_cache, 1)?;
+            rle.process(src, &mut rep_cache, 1)
+        })?;
+        Ok((rle, rep_cache))
+    }
+
+    /// Two separated white blocks in row `y`; every other pixel is skipped.
+    fn two_blocks_in_row(
+        y: usize,
+        height: usize,
+    ) -> Result<Image<Pixel, 1>, Box<dyn std::error::Error>> {
+        let width = 16;
+        let mut data = vec![Pixel::Skip; width * height];
+        data[y * width + 2..y * width + 5].fill(Pixel::White);
+        data[y * width + 9..y * width + 12].fill(Pixel::White);
+        Ok(Image::new(ImageSize { width, height }, data)?)
+    }
+
+    /// Renumbers component ids by first appearance: the ids are run indices, which depend
+    /// on the thread count, while the partition does not.
+    fn partition(rep_cache: &[u32]) -> Vec<Option<usize>> {
+        let mut ids = Vec::new();
+        rep_cache
+            .iter()
+            .map(|&id| {
+                (id != u32::MAX).then(|| {
+                    ids.iter().position(|&seen| seen == id).unwrap_or_else(|| {
+                        ids.push(id);
+                        ids.len() - 1
+                    })
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_one_row_strips_ignore_unwritten_runs() -> Result<(), Box<dyn std::error::Error>> {
+        // One row per thread: the row below the blocks is empty and ends its strip.
+        let src = two_blocks_in_row(0, 4)?;
+        let (_, expected) = process_after_white_frame(&src, 1)?;
+        let (_, actual) = process_after_white_frame(&src, 4)?;
+        assert_eq!(partition(&actual), partition(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_trailing_strips_ignore_unwritten_runs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Strips of 2 rows on 6 threads: strip 3 is the empty row 6, strips 4 and 5 have no rows.
+        let height = 7;
+        let src = two_blocks_in_row(5, height)?;
+        let (_, expected) = process_after_white_frame(&src, 1)?;
+        let (rle, actual) = process_after_white_frame(&src, 6)?;
+        assert_eq!(partition(&actual), partition(&expected));
+
+        // The sentinel ends the last strip that has rows, not the last thread's region.
+        let last_strip_end = 3 * rle.max_per_thread + rle.thread_counts[3] as usize;
+        assert_eq!(rle.row_start[height] as usize, last_strip_end);
         Ok(())
     }
 }
