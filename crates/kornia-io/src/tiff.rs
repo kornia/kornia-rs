@@ -3,7 +3,11 @@ use kornia_image::{
     color_spaces::{Gray16, Gray8, Grayf32, Rgb16, Rgb8, Rgbf32},
     Image, ImageLayout, ImageSize, PixelFormat,
 };
-use std::{fs, io::Cursor, path::Path};
+use std::{
+    fs,
+    io::{self, Cursor, Seek, SeekFrom, Write},
+    path::Path,
+};
 use tiff::{
     decoder::{DecodingBuffer, DecodingResult, DecodingSampleType},
     encoder::{colortype, TiffEncoder},
@@ -498,62 +502,119 @@ where
     Ok(())
 }
 
-/// Reserve approximate uncompressed-TIFF capacity in `buffer` (raw bytes plus
-/// ~1 KB header) so the inner `Cursor<&mut Vec<u8>>` doesn't trigger repeated
-/// `Vec` doublings during `TiffEncoder::write_image`.
-fn reserve_tiff<T: Sized>(buffer: &mut Vec<u8>, slice_len: usize) {
-    buffer.reserve(slice_len * std::mem::size_of::<T>() + 1024);
+/// Write target that appends a TIFF to a `Vec`.
+///
+/// TIFF offsets count from the start of the image, so position 0 of this stream is `base`,
+/// the length of the `Vec` before the image. Bytes before `base` cannot be reached.
+struct TiffAppender<'a> {
+    cursor: Cursor<&'a mut Vec<u8>>,
+    base: u64,
+}
+
+impl<'a> TiffAppender<'a> {
+    fn new(buffer: &'a mut Vec<u8>) -> Self {
+        let base = buffer.len() as u64;
+        let mut cursor = Cursor::new(buffer);
+        cursor.set_position(base);
+        Self { cursor, base }
+    }
+}
+
+impl Write for TiffAppender<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.cursor.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for TiffAppender<'_> {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let position = match target {
+            SeekFrom::Start(offset) => self.base.checked_add(offset),
+            SeekFrom::End(offset) => {
+                (self.cursor.get_ref().len() as u64).checked_add_signed(offset)
+            }
+            SeekFrom::Current(offset) => self.cursor.position().checked_add_signed(offset),
+        }
+        .filter(|&position| position >= self.base)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.cursor.set_position(position);
+        Ok(position - self.base)
+    }
+}
+
+/// Appends an image as a self-contained TIFF to `buffer`, which keeps its old contents on error.
+fn append_tiff<C, T>(
+    image_data: &[T],
+    image_size: ImageSize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), IoError>
+where
+    C: colortype::ColorType<Inner = T>,
+    [T]: tiff::encoder::TiffValue,
+{
+    let old_len = buffer.len();
+    // Pixels plus ~1 KB of header and tags, so that encoding does not reallocate.
+    buffer.reserve(std::mem::size_of_val(image_data) + 1024);
+    let result = write_tiff_into::<_, C, T>(TiffAppender::new(buffer), image_data, image_size);
+    if result.is_err() {
+        buffer.truncate(old_len);
+    }
+    result
 }
 
 /// Encodes an RGB u8 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_rgb8(image: &Image<u8, 3>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
-    reserve_tiff::<u8>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::RGB8, u8>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::RGB8, u8>(image.as_slice(), image.size(), buffer)
 }
 
 /// Encodes a grayscale u8 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_mono8(image: &Image<u8, 1>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
-    reserve_tiff::<u8>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::Gray8, u8>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::Gray8, u8>(image.as_slice(), image.size(), buffer)
 }
 
 /// Encodes an RGB u16 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_rgb16(image: &Image<u16, 3>, buffer: &mut Vec<u8>) -> Result<(), IoError> {
-    reserve_tiff::<u16>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::RGB16, u16>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::RGB16, u16>(image.as_slice(), image.size(), buffer)
 }
 
 /// Encodes a grayscale u16 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_mono16(
     image: &Image<u16, 1>,
     buffer: &mut Vec<u8>,
 ) -> Result<(), IoError> {
-    reserve_tiff::<u16>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::Gray16, u16>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::Gray16, u16>(image.as_slice(), image.size(), buffer)
 }
 
 /// Encodes a grayscale f32 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_mono32f(
     image: &Image<f32, 1>,
     buffer: &mut Vec<u8>,
 ) -> Result<(), IoError> {
-    reserve_tiff::<f32>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::Gray32Float, f32>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::Gray32Float, f32>(image.as_slice(), image.size(), buffer)
 }
 
 /// Encodes an RGB f32 image as TIFF bytes into `buffer` (appended).
+///
+/// `&buffer[old_len..]` is a complete TIFF. On error `buffer` keeps its old contents.
 pub fn encode_image_tiff_rgb32f(
     image: &Image<f32, 3>,
     buffer: &mut Vec<u8>,
 ) -> Result<(), IoError> {
-    reserve_tiff::<f32>(buffer, image.as_slice().len());
-    let mut cursor = std::io::Cursor::new(buffer);
-    write_tiff_into::<_, colortype::RGB32Float, f32>(&mut cursor, image.as_slice(), image.size())
+    append_tiff::<colortype::RGB32Float, f32>(image.as_slice(), image.size(), buffer)
 }
 
 #[cfg(test)]
@@ -855,6 +916,127 @@ mod tests {
         assert_eq!(image.rows(), layout.image_size.height);
         assert_eq!(image.num_channels(), layout.channels as usize);
 
+        Ok(())
+    }
+
+    // Odd, so that an offset or padding taken from the start of the buffer cannot fit by chance.
+    const PREFIX: [u8; 33] = [0xAA; 33];
+
+    const APPEND_SIZE: ImageSize = ImageSize {
+        width: 3,
+        height: 5,
+    };
+
+    // Encodes behind a prefix and expects the prefix intact and the rest to decode on its own.
+    macro_rules! check_append {
+        ($encode:ident, $decode:ident, $image:ident, $from_index:expr) => {{
+            let mut back = $image::from_size_val(APPEND_SIZE, Default::default())?;
+            let pixels = (0..back.as_slice().len()).map($from_index).collect();
+            let image = $image::from_size_vec(APPEND_SIZE, pixels)?;
+            let mut buffer = PREFIX.to_vec();
+            $encode(&image, &mut buffer)?;
+            assert_eq!(buffer[..PREFIX.len()], PREFIX, stringify!($encode));
+            $decode(&buffer[PREFIX.len()..], &mut back)?;
+            assert_eq!(back.as_slice(), image.as_slice(), stringify!($encode));
+        }};
+    }
+
+    #[test]
+    fn encode_tiff_appends_after_existing_bytes() -> Result<(), IoError> {
+        check_append!(encode_image_tiff_rgb8, decode_image_tiff_rgb8, Rgb8, |i| i
+            as u8);
+        check_append!(
+            encode_image_tiff_mono8,
+            decode_image_tiff_mono8,
+            Gray8,
+            |i| i as u8
+        );
+        check_append!(
+            encode_image_tiff_rgb16,
+            decode_image_tiff_rgb16,
+            Rgb16,
+            |i| i as u16 * 999
+        );
+        check_append!(
+            encode_image_tiff_mono16,
+            decode_image_tiff_mono16,
+            Gray16,
+            |i| i as u16 * 999
+        );
+        check_append!(
+            encode_image_tiff_rgb32f,
+            decode_image_tiff_rgb32f,
+            Rgbf32,
+            |i| i as f32 * 0.5
+        );
+        check_append!(
+            encode_image_tiff_mono32f,
+            decode_image_tiff_mono32f,
+            Grayf32,
+            |i| i as f32 * 0.5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_tiff_twice_keeps_both_images() -> Result<(), IoError> {
+        let first = Gray8::from_size_vec(APPEND_SIZE, (0..15).collect())?;
+        let second = Rgb8::from_size_vec(APPEND_SIZE, (100..145).collect())?;
+        let mut buffer = Vec::new();
+        encode_image_tiff_mono8(&first, &mut buffer)?;
+        let split = buffer.len();
+        encode_image_tiff_rgb8(&second, &mut buffer)?;
+
+        let mut first_back = Gray8::from_size_val(APPEND_SIZE, 0)?;
+        decode_image_tiff_mono8(&buffer[..split], &mut first_back)?;
+        assert_eq!(first_back.as_slice(), first.as_slice());
+        let mut second_back = Rgb8::from_size_val(APPEND_SIZE, 0)?;
+        decode_image_tiff_rgb8(&buffer[split..], &mut second_back)?;
+        assert_eq!(second_back.as_slice(), second.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_tiff_into_empty_buffer_matches_file() -> Result<(), IoError> {
+        let image = Rgb8::from_size_vec(APPEND_SIZE, (0..45).collect())?;
+        let tmp_dir = tempfile::tempdir()?;
+        let path = tmp_dir.path().join("rgb8.tiff");
+        write_image_tiff_rgb8(&path, &image)?;
+        let mut buffer = Vec::new();
+        encode_image_tiff_rgb8(&image, &mut buffer)?;
+        assert_eq!(buffer, read(&path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_tiff_error_keeps_buffer() -> Result<(), IoError> {
+        // An empty image is refused only after the TIFF header is written.
+        let size = ImageSize {
+            width: 0,
+            height: 5,
+        };
+        let image = Gray8::from_size_vec(size, Vec::new())?;
+        let mut buffer = PREFIX.to_vec();
+        assert!(matches!(
+            encode_image_tiff_mono8(&image, &mut buffer),
+            Err(IoError::TiffDecodingError(_))
+        ));
+        assert_eq!(buffer, PREFIX);
+        Ok(())
+    }
+
+    #[test]
+    fn tiff_appender_seeks_only_inside_the_image() -> Result<(), IoError> {
+        let mut buffer = PREFIX.to_vec();
+        let mut appender = TiffAppender::new(&mut buffer);
+        appender.write_all(&[1, 2, 3])?;
+        assert!(appender.seek(SeekFrom::End(-4)).is_err());
+        assert!(appender.seek(SeekFrom::Current(-4)).is_err());
+        assert_eq!(appender.stream_position()?, 3);
+        assert_eq!(appender.seek(SeekFrom::Start(1))?, 1);
+        appender.write_all(&[9])?;
+        assert_eq!(buffer[..PREFIX.len()], PREFIX);
+        assert_eq!(buffer[PREFIX.len()..], [1, 9, 3]);
         Ok(())
     }
 }
