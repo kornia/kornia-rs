@@ -7,7 +7,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::process::{Command, ExitCode};
-use std::{ffi::c_void, ptr::NonNull, slice};
+use std::{ffi::c_void, ptr::null_mut, ptr::NonNull, slice};
 type Pipe = ProtocolObject<dyn MTLComputePipelineState>;
 type Device = ProtocolObject<dyn MTLDevice>;
 type Buffer = ProtocolObject<dyn MTLBuffer>;
@@ -15,16 +15,15 @@ type Check<T = ()> = Result<T, String>;
 type Times = Vec<(f64, f64)>;
 const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
 const OFF: &str = "#pragma METAL fp contract(off)";
-
 fn check(ok: bool, why: &str) -> Check {
     ok.then_some(()).ok_or_else(|| why.into())
 }
-fn upload(d: &Device, bytes: &[u8]) -> Check<Retained<Buffer>> {
+fn upload_aligned(d: &Device, bytes: &[u8]) -> Check<Retained<Buffer>> {
     // SAFETY: Metal copies the initialized slice synchronously before returning.
     unsafe { d.newBufferWithBytes_length_options(NonNull::from(bytes).cast(), bytes.len(), SHARED) }
-        .ok_or_else(|| "buffer allocation failed".into())
+        .filter(|b| b.contents().cast::<u32>().is_aligned() && b.length() >= bytes.len())
+        .ok_or_else(|| "failed to allocate a word-aligned buffer of the requested size".into())
 }
-
 fn pipeline(d: &Device, name: &str, source: &str, pragma: &str) -> Check<Retained<Pipe>> {
     let opts = MTLCompileOptions::new();
     opts.setLanguageVersion(MTLLanguageVersion::Version3_2);
@@ -40,10 +39,9 @@ fn pipeline(d: &Device, name: &str, source: &str, pragma: &str) -> Check<Retaine
     d.newComputePipelineStateWithFunction_error(&f)
         .map_err(|e| e.to_string())
 }
-
 fn dispatch(p: &Pipe, buffers: &[(&Buffer, usize)], n: usize, lanes: usize) -> Check<(f64, f64)> {
     let count = u32::try_from(n).map_err(|_| "count exceeds uint")?;
-    let count = upload(&p.device(), &count.to_ne_bytes())?;
+    let count = upload_aligned(&p.device(), &count.to_ne_bytes())?;
     let q = p.device().newCommandQueue().ok_or("no queue")?;
     let cmd = q.commandBuffer().ok_or("no command buffer")?;
     let enc = cmd.computeCommandEncoder().ok_or("no encoder")?;
@@ -97,12 +95,8 @@ fn gray(d: &Device, times: &mut Times) -> Check {
         }
         let mut poison = expected.clone();
         poison[G..G + n].iter_mut().for_each(|x| *x ^= 0xff);
-        let src = upload(d, &rgb)?;
-        let dst = upload(d, &poison)?;
-        let aligned = |b: &Buffer| b.contents().cast::<u32>().is_aligned();
-        check(aligned(&src) && aligned(&dst), "unaligned gray buffers")?;
-        let fits = src.length() >= len && dst.length() >= expected.len();
-        check(fits, "gray bounds")?;
+        let src = upload_aligned(d, &rgb)?;
+        let dst = upload_aligned(d, &poison)?;
         times.push(dispatch(&p, &[(&src, 0), (&dst, G)], n, 4)?);
         // SAFETY: the completed command released the initialized shared output and both guards.
         let got: &[u8] =
@@ -224,8 +218,8 @@ fn fp(d: &Device, rows: &[Case], pragma: &str, times: &mut Times) -> Check<Vec<O
     let p = pipeline(d, "fp_probe", FP, pragma)?;
     // SAFETY: arrays of f32 contain no padding and the upload copies all bytes.
     let bytes = unsafe { slice::from_raw_parts(rows.as_ptr().cast(), std::mem::size_of_val(rows)) };
-    let src = upload(d, bytes)?;
-    let dst = upload(d, &vec![0xff; size_of::<Output>() * rows.len()])?;
+    let src = upload_aligned(d, bytes)?;
+    let dst = upload_aligned(d, &vec![0xff; size_of::<Output>() * rows.len()])?;
     times.push(dispatch(&p, &[(&src, 0), (&dst, 0)], rows.len(), 1)?);
     // SAFETY: one initialized, word-aligned Output per thread, copied after completion.
     Ok(unsafe { slice::from_raw_parts(dst.contents().cast().as_ptr(), rows.len()) }.to_vec())
@@ -286,8 +280,10 @@ fn no_copy(d: &Device, times: &mut Times) -> Check {
     println!("page size={page}");
     check(page >= 4096 && page.is_power_of_two(), "invalid page size")?;
     let len = 2 * page;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE_ANON: i32 = 0x1002;
     // SAFETY: Darwin PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, no file.
-    let raw = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x1002, -1, 0) };
+    let raw = unsafe { mmap(null_mut(), len, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
     if raw.addr() == usize::MAX {
         return Err(std::io::Error::last_os_error().to_string());
     }
