@@ -77,6 +77,9 @@ pub struct DecodeTagsConfig {
     /// `0.5` is the classic AprilTag midpoint. A lower value (default `0.33`) biases toward
     /// white, preserving thin bright quiet-zone margins around small or glary tags so their
     /// black border does not merge with adjacent dark regions. Clamped to `[0.0, 1.0]`.
+    ///
+    /// Tags that touch other dark shapes need an even lower value (see
+    /// [`Self::kalibr_april_grid`]), which finds fewer tags in low contrast.
     pub threshold_split: f32,
 }
 
@@ -130,6 +133,59 @@ impl DecodeTagsConfig {
     /// Creates a `DecodeTagsConfig` with all supported tag families.
     pub fn all() -> Result<Self, AprilTagError> {
         Self::new(TagFamilyKind::all())
+    }
+
+    /// Creates a `DecodeTagsConfig` for a printed Kalibr AprilGrid
+    /// ([`AprilGridBoard::from_kalibr`](board::AprilGridBoard::from_kalibr)).
+    ///
+    /// The board's tag36h11 tags have a black border two bits wide, where
+    /// [`TagFamilyKind::Tag36H11`] expects one, and small black squares touch their corners. In
+    /// the binary image the squares join the tags into one shape without tag outlines; a
+    /// [`threshold_split`](Self::threshold_split) of `0.15` keeps them apart.
+    ///
+    /// Tags with the usual one-bit border need [`TagFamilyKind::Tag36H11`]: this config finds
+    /// only some of them.
+    ///
+    /// Detections from this config have a family of their own: their
+    /// [`tag_family_kind`](decoder::Detection::tag_family_kind) is a [`TagFamilyKind::Custom`]
+    /// named `tag36_h11_kalibr`, not [`TagFamilyKind::Tag36H11`].
+    ///
+    /// # Corner order
+    ///
+    /// [`Quad::corners`](quad::Quad::corners) starts at the top-right corner *in the image*, so
+    /// its order changes as the board turns. The example takes the corners from the tag's own
+    /// frame, in the order of
+    /// [`AprilGridBoard::object_points`](board::AprilGridBoard::object_points).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag family cannot be built, like [`Self::new`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_apriltag::{AprilTagDecoder, DecodeTagsConfig};
+    /// use kornia_image::{Image, ImageSize};
+    ///
+    /// let image = Image::<u8, 1>::from_size_val(ImageSize { width: 640, height: 480 }, 255)?;
+    /// let config = DecodeTagsConfig::kalibr_april_grid()?;
+    /// let mut decoder = AprilTagDecoder::new(config, image.size())?;
+    /// for tag in decoder.decode(&image)? {
+    ///     // Top-left, top-right, bottom-right and bottom-left on the board.
+    ///     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    ///         .map(|(x, y)| tag.quad.homography_project(x, y));
+    ///     println!("{} {corners:?}", tag.id);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn kalibr_april_grid() -> Result<Self, AprilTagError> {
+        // On photographs of one board, the highest split that still finds 99% of the tags the
+        // best split finds. Higher ones join the squares to the tags; lower ones lose small tags.
+        const TOUCHING_SQUARES_SPLIT: f32 = 0.15;
+
+        let mut config = Self::new(vec![TagFamily::tag36_h11_kalibr()?.into()])?;
+        config.threshold_split = TOUCHING_SQUARES_SPLIT;
+        Ok(config)
     }
 
     /// Adds a tag family to the configuration.

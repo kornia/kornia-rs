@@ -24,6 +24,22 @@ impl TagFamily {
             sharpening_buffer: SharpeningBuffer::new(100),
         })
     }
+
+    /// The Tag36H11 family as printed on a Kalibr AprilGrid, with a black border two bits wide.
+    pub(crate) fn tag36_h11_kalibr() -> Result<Self, AprilTagError> {
+        const EXTRA_BORDER: usize = 1;
+
+        let mut family = Self::tag36_h11()?;
+        family.name = "tag36_h11_kalibr".to_string();
+        family.width_at_border += 2 * EXTRA_BORDER;
+        family.total_width += 2 * EXTRA_BORDER;
+        // Bit positions count from the outer corner of the black border.
+        for bit in family.bit_x.iter_mut().chain(&mut family.bit_y) {
+            *bit += EXTRA_BORDER as i8;
+        }
+        family.sharpening_buffer = SharpeningBuffer::new(family.total_width.pow(2));
+        Ok(family)
+    }
 }
 
 pub static CODE_DATA: [usize; 587] = [
