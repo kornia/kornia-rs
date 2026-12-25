@@ -304,6 +304,13 @@ pub struct Detection {
 impl Detection {
     /// Estimate the 6-DOF pose of this tag given camera intrinsics and tag size.
     ///
+    /// The pose maps the tag frame to the camera frame. The tag frame is fixed to the printed
+    /// tag: origin at the centre, and on an upright tag seen from the front, x to the right,
+    /// y down and z away from the viewer. The rotation therefore follows a tag that is turned.
+    ///
+    /// The image points come from `quad.homography`, not from `quad.corners`, so editing
+    /// `quad.corners` does not change the pose.
+    ///
     /// # Arguments
     ///
     /// * `camera` — pinhole camera intrinsics (fx, fy, cx, cy).
@@ -323,22 +330,16 @@ impl Detection {
     ) -> Result<kornia_3d::pose::PlanarPosePair, kornia_3d::pose::PlanarPoseError> {
         use kornia_algebra::{Vec2F64, Vec3F64};
         let s = tag_size / 2.0;
-        // `Quad::corners` are ordered [TR, BR, BL, TL] (image, y-down); the object
-        // points must be listed in that same order so each corner maps to the right
-        // tag coordinate. (Listing them as [(-s,-s),(s,-s),(s,s),(-s,s)] instead — as
-        // if the corners were BL,BR,TR,TL — recovers a pose rotated 90° in-plane.)
-        let object_pts = [
-            Vec3F64::new(s, -s, 0.0),  // TR
-            Vec3F64::new(s, s, 0.0),   // BR
-            Vec3F64::new(-s, s, 0.0),  // BL
-            Vec3F64::new(-s, -s, 0.0), // TL
-        ];
-        let image_pts = [
-            Vec2F64::new(self.quad.corners[0].x as f64, self.quad.corners[0].y as f64),
-            Vec2F64::new(self.quad.corners[1].x as f64, self.quad.corners[1].y as f64),
-            Vec2F64::new(self.quad.corners[2].x as f64, self.quad.corners[2].y as f64),
-            Vec2F64::new(self.quad.corners[3].x as f64, self.quad.corners[3].y as f64),
-        ];
+        // Take the image points from the homography, which the decoder turned to follow the
+        // tag. `Quad::corners` start at the top right of the image whichever way the tag is
+        // turned, so pairing them with fixed tag corners would lose the turn.
+        const TAG_CORNERS: [(f32, f32); 4] = [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)];
+        let object_pts =
+            TAG_CORNERS.map(|(x, y)| Vec3F64::new(f64::from(x) * s, f64::from(y) * s, 0.0));
+        let image_pts = TAG_CORNERS.map(|(x, y)| {
+            let p = self.quad.homography_project(x, y);
+            Vec2F64::new(f64::from(p.x), f64::from(p.y))
+        });
         kornia_3d::pose::estimate_planar_pose(&object_pts, &image_pts, camera, n_iters)
     }
 }

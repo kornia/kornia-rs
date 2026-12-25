@@ -250,6 +250,10 @@ impl PyApriltagDetection {
 
     /// Estimate the 6-DOF pose of this tag.
     ///
+    /// The tag frame is fixed to the printed tag: origin at the centre, and on an upright
+    /// tag seen from the front, x to the right, y down and z away from the viewer. The
+    /// corners come from ``quad.homography``, not from ``quad.corners``.
+    ///
     /// Args:
     ///     fx: Focal length x (pixels).
     ///     fy: Focal length y (pixels).
@@ -274,8 +278,7 @@ impl PyApriltagDetection {
         n_iters: usize,
     ) -> PyResult<(PyTagPose, Option<PyTagPose>)> {
         use kornia_3d::camera::PinholeCamera;
-        use kornia_3d::pose::estimate_planar_pose as estimate_tag_pose;
-        use kornia_algebra::{Vec2F64, Vec3F64};
+        use kornia_algebra::{Mat3F32, Vec2F32};
 
         let camera = PinholeCamera {
             fx,
@@ -287,22 +290,22 @@ impl PyApriltagDetection {
             p1: 0.0,
             p2: 0.0,
         };
-        let s = tag_size / 2.0;
-        // Match the detector's corner order [TR, BR, BL, TL] (see the Rust
-        // `Detection::estimate_pose`); a mismatched order rotates the pose 90° in-plane.
-        let object_pts = [
-            Vec3F64::new(s, -s, 0.0),  // TR
-            Vec3F64::new(s, s, 0.0),   // BR
-            Vec3F64::new(-s, s, 0.0),  // BL
-            Vec3F64::new(-s, -s, 0.0), // TL
-        ];
-        let image_pts = [
-            Vec2F64::new(self.quad.corners[0].0 as f64, self.quad.corners[0].1 as f64),
-            Vec2F64::new(self.quad.corners[1].0 as f64, self.quad.corners[1].1 as f64),
-            Vec2F64::new(self.quad.corners[2].0 as f64, self.quad.corners[2].1 as f64),
-            Vec2F64::new(self.quad.corners[3].0 as f64, self.quad.corners[3].1 as f64),
-        ];
-        let pair = estimate_tag_pose(&object_pts, &image_pts, &camera, n_iters)
+        // The Rust method pairs the tag corners with their image points.
+        let detection = Detection {
+            _family_idx: 0,
+            tag_family_kind: self.tag_family_kind.0.clone(),
+            id: self.id,
+            hamming: self.hamming,
+            decision_margin: self.decision_margin,
+            center: Vec2F32::new(self.center.0, self.center.1),
+            quad: Quad {
+                corners: self.quad.corners.map(|(x, y)| Vec2F32::new(x, y)),
+                reversed_border: self.quad.reversed_border,
+                homography: Mat3F32::from_cols_array(&self.quad.homography),
+            },
+        };
+        let pair = detection
+            .estimate_pose(&camera, tag_size, n_iters)
             .map_err(crate::pyutils::value_err)?;
 
         let to_py = |tp: &kornia_3d::pose::PlanarPose| -> PyTagPose {

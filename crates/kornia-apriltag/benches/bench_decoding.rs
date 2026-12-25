@@ -1,5 +1,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
+use kornia_3d::camera::PinholeCamera;
 use kornia_apriltag::{
+    decoder::Detection,
     family::TagFamilyKind,
     segmentation::{find_connected_components, find_gradient_clusters_cached},
     threshold::{adaptive_threshold, TileMinMax},
@@ -62,10 +64,25 @@ fn bench_decoding(c: &mut Criterion) {
         });
     });
 
+    bench_estimate_pose(c, &kornia_detector.decode(&gray_img).unwrap()[0]);
     bench_cached_clusters(c, &gray_img);
 
     #[cfg(not(windows))]
     bench_references(c, &img, &gray_img);
+}
+
+/// Measures the pose of one tag of the photograph, with an assumed focal length.
+fn bench_estimate_pose(c: &mut Criterion, detection: &Detection) {
+    let camera = PinholeCamera {
+        fx: 800.0,
+        fy: 800.0,
+        cx: 399.5,
+        cy: 266.5,
+        ..PinholeCamera::IDENTITY
+    };
+    c.bench_function("estimate_pose", |b| {
+        b.iter(|| std::hint::black_box(detection).estimate_pose(&camera, 0.162, 50));
+    });
 }
 
 /// Measures the public `find_gradient_clusters_cached`, which the decoder does not use, on the
