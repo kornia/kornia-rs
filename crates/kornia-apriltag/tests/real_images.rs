@@ -5,8 +5,9 @@
 //!
 //! The annotations are not exhaustive: the photos hold more real tags than are listed. A detection
 //! that matches no annotation fails the test but may be genuine, so inspect the photo before
-//! treating it as a false detection. Add an annotation only if the tag is real and has none yet: a
-//! second one for the same tag would hide an error in its detected corners.
+//! treating it as a false detection. Add an annotation only if the tag is real, is not already
+//! annotated, and its detected ID is correct: a second annotation for the same tag would hide an
+//! error in its detected corners, and a wrong ID would become the expected one.
 
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -145,7 +146,9 @@ fn unmatched_message(photo: &str, det: &Detection, annotations: &[Annotation]) -
          an annotation for it. Detected:"
     } else {
         "If the tag is already annotated, its detected ID or corners are wrong: do not add a \
-         second annotation. If it is real and not annotated yet, add this line to the .txt file:"
+         second annotation. If it is real and not annotated yet, first verify its ID against the \
+         photo, because the ID may be wrong even when the corners are right. Only if the ID is \
+         correct, add this line to the .txt file:"
     };
     format!(
         "detected tag ID {} matches no annotation in tests/data/{photo}.txt. {nearest_text}\n\

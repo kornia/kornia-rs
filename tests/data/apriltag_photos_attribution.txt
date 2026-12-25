@@ -29,8 +29,9 @@ in pixels.
 
 - Lines above the "#" line are copied unchanged from the source, under the licence below.
 - Lines below the "#" line are not from the source. They were added in kornia-rs for tags that are
-  visible in the photo but missing from the source. Their corners were measured with
-  kornia-apriltag and checked against the photo.
+  visible in the photo but missing from the source. Their corners are estimates measured with
+  kornia-apriltag; not every coordinate was verified by eye. One corner of the tag on line 16 of
+  apriltags_tag36h11.txt lies outside the photo (x = 802.6, photo width 799).
 
 Licence of the annotations copied from the source:
 
