@@ -3,10 +3,9 @@ use std::cmp::PartialOrd;
 
 use kornia_image::{Image, ImageError};
 
-use crate::color::kernel_common::par_strip_dispatch;
+use crate::color::kernel_common::{par_strip_dispatch, par_strip_dispatch_nm};
 use crate::filter::box_sum::map_box_means;
 use crate::histogram::compute_histogram;
-use crate::parallel;
 
 /// Number of levels of a `u8` pixel.
 const NUM_LEVELS: usize = 256;
@@ -173,32 +172,14 @@ pub fn threshold_binary<T, const C: usize>(
 where
     T: Copy + Send + Sync + PartialOrd + Zero,
 {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
-
-    let kernel = move |src: &[T], dst: &mut [T], _: usize| {
-        // Locals, so that a write to `dst` cannot change them. The loop then
-        // compiles to SIMD instructions.
-        let (threshold, max_value, zero) = (threshold, max_value, T::zero());
-        for (dst_value, &src_value) in dst.iter_mut().zip(src) {
-            *dst_value = if src_value > threshold {
-                max_value
-            } else {
-                zero
-            };
+    let rule = move |value| {
+        if value > threshold {
+            max_value
+        } else {
+            T::zero()
         }
     };
-    let (src, dst) = (src.as_slice(), dst.as_slice_mut());
-    // The rule is per value, so split by value and not by pixel.
-    par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
-
-    Ok(())
+    map_values(src, dst, rule)
 }
 
 /// Apply an inverse binary threshold to an image.
@@ -239,25 +220,14 @@ pub fn threshold_binary_inverse<T, const C: usize>(
 where
     T: Copy + Send + Sync + PartialOrd + Zero,
 {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
-
-    // run the thresholding operation in parallel
-    parallel::par_iter_rows_val(src, dst, |src_pixel, dst_pixel| {
-        *dst_pixel = if *src_pixel > threshold {
+    let rule = move |value| {
+        if value > threshold {
             T::zero()
         } else {
             max_value
-        };
-    });
-
-    Ok(())
+        }
+    };
+    map_values(src, dst, rule)
 }
 
 /// Apply a truncated threshold to an image.
@@ -295,25 +265,14 @@ pub fn threshold_truncate<T, const C: usize>(
 where
     T: Copy + Send + Sync + PartialOrd + Zero,
 {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
-
-    // run the thresholding operation in parallel
-    parallel::par_iter_rows_val(src, dst, |src_pixel, dst_pixel| {
-        *dst_pixel = if *src_pixel > threshold {
+    let rule = move |value| {
+        if value > threshold {
             threshold
         } else {
-            *src_pixel
-        };
-    });
-
-    Ok(())
+            value
+        }
+    };
+    map_values(src, dst, rule)
 }
 
 /// Apply a threshold to an image, setting values below the threshold to zero.
@@ -351,25 +310,14 @@ pub fn threshold_to_zero<T, const C: usize>(
 where
     T: Copy + Send + Sync + PartialOrd + Zero,
 {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
-
-    // run the thresholding operation in parallel
-    parallel::par_iter_rows_val(src, dst, |src_pixel, dst_pixel| {
-        *dst_pixel = if *src_pixel > threshold {
-            *src_pixel
+    let rule = move |value| {
+        if value > threshold {
+            value
         } else {
             T::zero()
-        };
-    });
-
-    Ok(())
+        }
+    };
+    map_values(src, dst, rule)
 }
 
 /// Apply a threshold to an image, setting values above the threshold to zero.
@@ -407,25 +355,14 @@ pub fn threshold_to_zero_inverse<T, const C: usize>(
 where
     T: Copy + Send + Sync + PartialOrd + Zero,
 {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            src.cols(),
-            src.rows(),
-            dst.cols(),
-            dst.rows(),
-        ));
-    }
-
-    // run the thresholding operation in parallel
-    parallel::par_iter_rows_val(src, dst, |src_pixel, dst_pixel| {
-        *dst_pixel = if *src_pixel > threshold {
+    let rule = move |value| {
+        if value > threshold {
             T::zero()
         } else {
-            *src_pixel
-        };
-    });
-
-    Ok(())
+            value
+        }
+    };
+    map_values(src, dst, rule)
 }
 
 /// Apply a range threshold to an image.
@@ -487,17 +424,44 @@ where
         ));
     }
 
-    // parallelize the operation by rows
-    parallel::par_iter_rows(src, dst, |src_pixel, dst_pixel| {
-        let mut is_in_range = true;
-        src_pixel
-            .iter()
-            .zip(lower_bound.iter().zip(upper_bound.iter()))
-            .for_each(|(src_val, (lower, upper))| {
-                is_in_range &= src_val >= lower && src_val <= upper;
-            });
-        dst_pixel[0] = if is_in_range { 255 } else { 0 };
-    });
+    let kernel = |src: &[T], dst: &mut [u8], _: usize| {
+        for (dst_value, pixel) in dst.iter_mut().zip(src.as_chunks::<C>().0) {
+            let mut is_in_range = true;
+            for ((value, lower), upper) in pixel.iter().zip(lower_bound).zip(upper_bound) {
+                is_in_range &= (value >= lower) & (value <= upper);
+            }
+            *dst_value = if is_in_range { 255 } else { 0 };
+        }
+    };
+    let npixels = dst.as_slice().len();
+    par_strip_dispatch_nm(src.as_slice(), dst.as_slice_mut(), npixels, C, 1, 1, kernel);
+
+    Ok(())
+}
+
+/// Write `map(value)` to `dst` for every value of `src`.
+///
+/// Images below `PAR_THRESHOLD` values stay on the calling thread.
+/// Call `T::zero()` inside `map` and do not capture it: on x86-64, a captured
+/// zero made the `u8` loop of `threshold_binary_inverse` about 1.7 times slower.
+fn map_values<T, const C: usize>(
+    src: &Image<T, C>,
+    dst: &mut Image<T, C>,
+    map: impl Fn(T) -> T + Copy + Send + Sync,
+) -> Result<(), ImageError>
+where
+    T: Copy + Send + Sync,
+{
+    crate::color::kernel_common::check_size(src, dst)?;
+
+    let kernel = move |src: &[T], dst: &mut [T], _: usize| {
+        for (dst_value, &value) in dst.iter_mut().zip(src) {
+            *dst_value = map(value);
+        }
+    };
+    let (src, dst) = (src.as_slice(), dst.as_slice_mut());
+    // The rule is per value, so split by value and not by pixel.
+    par_strip_dispatch(src, dst, src.len(), 1, 1, kernel);
 
     Ok(())
 }

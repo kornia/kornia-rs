@@ -1,6 +1,9 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kornia_image::Image;
-use kornia_imgproc::threshold::{threshold_otsu, AdaptiveThresholdMean};
+use kornia_imgproc::threshold::{
+    in_range, threshold_binary, threshold_binary_inverse, threshold_otsu, threshold_to_zero,
+    threshold_to_zero_inverse, threshold_truncate, AdaptiveThresholdMean,
+};
 use opencv::{core, imgproc, prelude::*};
 use std::hint::black_box;
 
@@ -147,5 +150,119 @@ fn bench_otsu(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_adaptive_mean, bench_otsu);
+/// Pixels that change level at every value.
+fn mixed_pixels<T: From<u8>>(width: usize, height: usize, channels: usize) -> Vec<T> {
+    (0..width * height * channels)
+        .map(|i| T::from(((i * 73 + i / width * 11) % 256) as u8))
+        .collect()
+}
+
+/// Compare the fixed-level thresholds and `in_range` in kornia and OpenCV for
+/// one pixel type. Both outputs must match before timing.
+macro_rules! bench_fixed_level {
+    ($group:expr, $ty:ty, $width:expr, $height:expr) => {{
+        let (width, height) = ($width, $height);
+        let (level, max_value) = (127 as $ty, 255 as $ty);
+        let name = |op: &str| format!("{op}/{}/{width}x{height}", stringify!($ty));
+
+        let src =
+            Image::<$ty, 1>::new([width, height].into(), mixed_pixels(width, height, 1)).unwrap();
+        let mut dst = Image::<$ty, 1>::from_size_val(src.size(), 0 as $ty).unwrap();
+        let cv_flat = core::Mat::from_slice(src.as_slice()).unwrap();
+        let cv_src = cv_flat.reshape(1, height as i32).unwrap();
+        let mut cv_dst = core::Mat::default();
+
+        type Threshold = fn(&Image<$ty, 1>, &mut Image<$ty, 1>, $ty, $ty);
+        let family: [(&str, Threshold, i32); 5] = [
+            (
+                "binary",
+                |s, d, t, m| threshold_binary(s, d, t, m).unwrap(),
+                imgproc::THRESH_BINARY,
+            ),
+            (
+                "binary_inverse",
+                |s, d, t, m| threshold_binary_inverse(s, d, t, m).unwrap(),
+                imgproc::THRESH_BINARY_INV,
+            ),
+            (
+                "truncate",
+                |s, d, t, _| threshold_truncate(s, d, t).unwrap(),
+                imgproc::THRESH_TRUNC,
+            ),
+            (
+                "to_zero",
+                |s, d, t, _| threshold_to_zero(s, d, t).unwrap(),
+                imgproc::THRESH_TOZERO,
+            ),
+            (
+                "to_zero_inverse",
+                |s, d, t, _| threshold_to_zero_inverse(s, d, t).unwrap(),
+                imgproc::THRESH_TOZERO_INV,
+            ),
+        ];
+        for (op, threshold, cv_type) in family {
+            let cv_threshold = |cv_dst: &mut core::Mat| {
+                let (level, max_value) = (level as f64, max_value as f64);
+                imgproc::threshold(black_box(&cv_src), cv_dst, level, max_value, cv_type).unwrap()
+            };
+            threshold(&src, &mut dst, level, max_value);
+            cv_threshold(&mut cv_dst);
+            assert!(
+                dst.as_slice() == cv_dst.data_typed::<$ty>().unwrap(),
+                "{op}"
+            );
+
+            $group.bench_function(BenchmarkId::new("kornia", name(op)), |b| {
+                b.iter(|| threshold(black_box(&src), &mut dst, level, max_value))
+            });
+            $group.bench_function(BenchmarkId::new("opencv", name(op)), |b| {
+                b.iter(|| cv_threshold(&mut cv_dst))
+            });
+        }
+
+        bench_fixed_level!(@in_range $group, $ty, width, height, name, 1);
+        bench_fixed_level!(@in_range $group, $ty, width, height, name, 3);
+    }};
+    (@in_range $group:expr, $ty:ty, $width:ident, $height:ident, $name:ident, $channels:literal) => {{
+        let pixels = mixed_pixels($width, $height, $channels);
+        let src = Image::<$ty, $channels>::new([$width, $height].into(), pixels).unwrap();
+        let mut dst = Image::<u8, 1>::from_size_val(src.size(), 0).unwrap();
+        let (lower, upper) = ([60 as $ty; $channels], [200 as $ty; $channels]);
+        let cv_flat = core::Mat::from_slice(src.as_slice()).unwrap();
+        let cv_src = cv_flat.reshape($channels, $height as i32).unwrap();
+        let (cv_lower, cv_upper) = (core::Scalar::all(60.0), core::Scalar::all(200.0));
+        let mut cv_dst = core::Mat::default();
+        let op = concat!("in_range_c", $channels);
+
+        in_range(&src, &mut dst, &lower, &upper).unwrap();
+        core::in_range(&cv_src, &cv_lower, &cv_upper, &mut cv_dst).unwrap();
+        assert!(dst.as_slice() == cv_dst.data_bytes().unwrap(), "{op}");
+
+        $group.bench_function(BenchmarkId::new("kornia", $name(op)), |b| {
+            b.iter(|| in_range(black_box(&src), &mut dst, &lower, &upper).unwrap())
+        });
+        $group.bench_function(BenchmarkId::new("opencv", $name(op)), |b| {
+            b.iter(|| {
+                core::in_range(black_box(&cv_src), &cv_lower, &cv_upper, &mut cv_dst).unwrap()
+            })
+        });
+    }};
+}
+
+/// Set `RAYON_NUM_THREADS=1` so that kornia also uses one thread above
+/// 1,048,576 values.
+fn bench_fixed_levels(c: &mut Criterion) {
+    core::set_num_threads(1).unwrap();
+    core::set_use_opencl(false).unwrap();
+
+    let mut group = c.benchmark_group("fixed_level");
+    for (width, height) in [(640, 480), (1920, 1080)] {
+        group.throughput(Throughput::Elements((width * height) as u64));
+        bench_fixed_level!(group, u8, width, height);
+        bench_fixed_level!(group, f32, width, height);
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_adaptive_mean, bench_otsu, bench_fixed_levels);
 criterion_main!(benches);
