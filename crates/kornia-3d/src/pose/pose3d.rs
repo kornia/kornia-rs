@@ -12,6 +12,10 @@ const YAW_GIMBAL_LOCK_TOL: f64 = 1e-12;
 ///
 /// The transform follows:
 /// `p_cam = R_cw * p_world + t_cw`.
+///
+/// With the `serde` feature, a pose is stored as `translation: [x, y, z]` and
+/// `rotation: [x, y, z, w]` (a quaternion). On load, a quaternion whose length is
+/// within `1e-3` of 1 is normalized; otherwise it is rejected.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose3d {
     /// Rotation from world frame to camera frame.

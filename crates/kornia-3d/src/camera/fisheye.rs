@@ -26,6 +26,7 @@ pub fn project_point_fisheye(
 ///   u = fx * theta_d * (x/r) + cx
 ///   v = fy * theta_d * (y/r) + cy
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FisheyeCamera {
     /// Focal length in x (pixels).
     pub fx: f64,
