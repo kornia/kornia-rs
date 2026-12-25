@@ -169,8 +169,9 @@ def check_warp() -> bool:
     """Compare kornia-rs CUDA warp-affine output with the OpenCV reference.
 
     Bicubic and Lanczos use different kernels from the OpenCV reference and
-    are report-only. The bicubic identity case retains its 3e-4 tolerance;
-    bilinear and nearest cases use their configured thresholds.
+    are report-only, except the bicubic identity case, which keeps its 3e-4
+    tolerance. Rotated bilinear cases are report-only too, because the border
+    handling differs. Identity bilinear and all nearest cases have a threshold.
     """
     print("\n=== warp-affine vs cv2 ===")
     all_ok = True
