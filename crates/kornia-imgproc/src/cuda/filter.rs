@@ -427,7 +427,8 @@ fn launch_sep_u8q8_pass(
 /// u8 Q8 separable blur: H pass into a u8 scratch, V pass into `dst`.
 /// Byte-exact with `separable_blur_u8_striped` (replicate borders,
 /// `(acc + 128) >> 8` per pass, u8 intermediate). Taps are the
-/// `quantize_kernel_256` weights, uploaded by the adapter.
+/// `quantize_kernel_256` weights, uploaded by the adapter; a 1-tap kernel
+/// stands for the Q8 unit `[256]` and leaves its axis unchanged.
 #[allow(clippy::too_many_arguments)] // mirrors the kernel's parameter surface
 pub fn launch_separable_blur_u8q8(
     ctx: &Arc<CudaContext>,
@@ -447,12 +448,29 @@ pub fn launch_separable_blur_u8q8(
         src, dst, scratch, kx, kx_len, ky, ky_len, cols, rows, channels,
     )?;
 
-    launch_sep_u8q8_pass(
-        ctx, stream, src, scratch, kx, kx_len, cols, rows, channels, true,
-    )?;
-    launch_sep_u8q8_pass(
-        ctx, stream, scratch, dst, ky, ky_len, cols, rows, channels, false,
-    )
+    // A 1-tap kernel is the identity, as on the CPU: its pass is skipped.
+    match (kx_len, ky_len) {
+        (1, 1) => {
+            let n = cols as usize * rows as usize * channels as usize;
+            stream
+                .memcpy_dtod(&src.slice(0..n), &mut dst.slice_mut(0..n))
+                .map_err(|e| CudaFilterError::Cuda(e.to_string()))
+        }
+        (1, _) => launch_sep_u8q8_pass(
+            ctx, stream, src, dst, ky, ky_len, cols, rows, channels, false,
+        ),
+        (_, 1) => launch_sep_u8q8_pass(
+            ctx, stream, src, dst, kx, kx_len, cols, rows, channels, true,
+        ),
+        _ => {
+            launch_sep_u8q8_pass(
+                ctx, stream, src, scratch, kx, kx_len, cols, rows, channels, true,
+            )?;
+            launch_sep_u8q8_pass(
+                ctx, stream, scratch, dst, ky, ky_len, cols, rows, channels, false,
+            )
+        }
+    }
 }
 
 /// u8 3×3 binomial blur (`[1,2,1]/4` per axis via nested halving-adds,

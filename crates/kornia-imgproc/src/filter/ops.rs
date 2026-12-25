@@ -757,6 +757,10 @@ fn resolve_gaussian_params(
 /// sigmas just outside that range, whose kernels also differ, the output steps
 /// by up to 4 levels (about 1 on average for uniformly random pixels).
 ///
+/// A Gaussian whose side taps all round to 0 in Q8 (k = 1, or sigma below
+/// about 0.283 at any k, which includes sigma 0 at k = 3: it resolves to
+/// 0.25) leaves its axis unchanged.
+///
 /// * `src` - Source u8 image.
 /// * `dst` - Destination u8 image (same size as src).
 /// * `kernel_size` - Kernel size (width, height). Must be odd and positive.
@@ -791,7 +795,7 @@ pub fn gaussian_blur_u8<const C: usize>(
         BlurU8Path::GeneralQ8 => {
             let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(kx, sx));
             let iky = quantize_kernel_256(&kernels::gaussian_kernel_1d(ky, sy));
-            super::cuda::separable_blur_u8_cuda(src, dst, &ikx, &iky, stream)
+            super::cuda::separable_blur_u8_cuda(src, dst, q8_taps(&ikx), q8_taps(&iky), stream)
         }
     });
 
@@ -807,6 +811,7 @@ pub fn gaussian_blur_u8<const C: usize>(
 
     let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(kx, sx));
     let iky = quantize_kernel_256(&kernels::gaussian_kernel_1d(ky, sy));
+    let (ikx, iky) = (q8_taps(&ikx), q8_taps(&iky));
 
     // Symmetric 7-tap fast path. The Gaussian kernel is always symmetric, so
     // k[i] == k[6-i] and we can pair-sum `s[-i] + s[+i]` before multiplying,
@@ -814,7 +819,7 @@ pub fn gaussian_blur_u8<const C: usize>(
     // dependency chain on each accumulator. Triggered by ORB's pre-BRIEF
     // blur (7,7) sigma=2; no sigma gate — the symmetry optimization is
     // quality-neutral vs the general path for any symmetric 7-tap kernel.
-    if kx == 7 && ky == 7 {
+    if ikx.len() == 7 && iky.len() == 7 {
         #[cfg(target_arch = "aarch64")]
         {
             gaussian_blur_7x7_sym_u8::<C>(
@@ -822,8 +827,8 @@ pub fn gaussian_blur_u8<const C: usize>(
                 dst.as_slice_mut(),
                 src.rows(),
                 src.cols(),
-                &ikx,
-                &iky,
+                ikx,
+                iky,
             );
             return Ok(());
         }
@@ -834,8 +839,8 @@ pub fn gaussian_blur_u8<const C: usize>(
                 dst.as_slice_mut(),
                 src.rows(),
                 src.cols(),
-                &ikx,
-                &iky,
+                ikx,
+                iky,
             );
             return Ok(());
         }
@@ -845,14 +850,14 @@ pub fn gaussian_blur_u8<const C: usize>(
     // not take. The same bytes as the general path below, which has no x86
     // SIMD (see `gaussian_blur_u8_lib` in `bench_filters`).
     #[cfg(target_arch = "x86_64")]
-    if kx == 3 && ky == 3 && crate::simd::cpu_features().has_avx2 {
+    if ikx.len() == 3 && iky.len() == 3 && crate::simd::cpu_features().has_avx2 {
         gaussian_blur_3x3_sym_u8_avx2::<C>(
             src.as_slice(),
             dst.as_slice_mut(),
             src.rows(),
             src.cols(),
-            &ikx,
-            &iky,
+            ikx,
+            iky,
         );
         return Ok(());
     }
@@ -869,10 +874,10 @@ pub fn gaussian_blur_u8<const C: usize>(
         src.rows(),
         src.cols(),
         C,
-        &ikx,
-        kx / 2,
-        &iky,
-        ky / 2,
+        ikx,
+        ikx.len() / 2,
+        iky,
+        iky.len() / 2,
     );
 
     Ok(())
@@ -899,7 +904,10 @@ pub(crate) fn gaussian_kernel_7_q8(sigma: f32) -> [u8; 7] {
 /// caller's row buffers: the same bytes as [`gaussian_blur_u8`] with
 /// `kernel_size = (7, 7)` and the sigma `kx`/`ky` came from
 /// ([`gaussian_kernel_7_q8`]), without allocating once `ring` and `padded`
-/// have grown to the largest plane.
+/// have grown to the largest plane. The exception is a sigma below about
+/// 0.283, whose side taps are all 0: [`gaussian_blur_u8`] then copies the
+/// axis (see [`q8_taps`]) while this still scales by 255/256. Its caller,
+/// ORB, uses sigma 2.0.
 ///
 /// Returns `false`, leaving `dst` untouched, when this CPU has no 7x7 SIMD
 /// path (x86-64 without AVX2); the caller then uses [`gaussian_blur_u8`].
@@ -968,6 +976,27 @@ fn quantize_kernel_256_into(kernel: &[f32], ik: &mut [u8]) {
     }
 }
 
+/// The taps the Q8 passes run for `ik`, a [`quantize_kernel_256`] kernel.
+///
+/// When every side tap rounds to 0, the centre needs all 256 of the weight,
+/// which a u8 cannot hold (the quantizer leaves 255, so each pass would scale
+/// by 255/256). Such a unit kernel is cut to its centre tap: the Q8 passes run
+/// a 1-tap kernel as the identity. Kernels with a non-zero side tap are
+/// returned as they are.
+///
+/// A Gaussian so wide that every tap rounds to 0 (largest weight below 1/512:
+/// sigma from about 204.3 with `kernel_size` 0, k = 1635) quantizes to the
+/// same `[0, .., 255, .., 0]` and so becomes a copy too, rather than the
+/// 255/256 scaling it had; quantizing such kernels is left to #1908.
+fn q8_taps(ik: &[u8]) -> &[u8] {
+    let half = ik.len() / 2;
+    if ik[..half].iter().chain(&ik[half + 1..]).all(|&w| w == 0) {
+        &ik[half..=half]
+    } else {
+        ik
+    }
+}
+
 /// Q8 weights of the `N`-tap Gaussian for `sigma`, on the stack: the same
 /// bytes as `quantize_kernel_256(&kernels::gaussian_kernel_1d(N, sigma))`.
 fn gaussian_kernel_q8<const N: usize>(sigma: f32) -> [u8; N] {
@@ -1004,6 +1033,11 @@ fn hpass_u8_row(
     let ksize_x = kernel_x.len();
     let src_r = src_row_abs.max(0).min(rows as isize - 1) as usize;
     let row_src = &src[src_r * stride..(src_r + 1) * stride];
+    if ksize_x == 1 {
+        // A 1-tap kernel is the identity (see `q8_taps`).
+        dst_row.copy_from_slice(row_src);
+        return;
+    }
     let first_px = &row_src[0..channels];
     let last_px = &row_src[(cols - 1) * channels..cols * channels];
     for i in 0..half_x {
@@ -1066,6 +1100,9 @@ fn hpass_u8_row(
 /// `vmull_u8 / vmlal_u8` path — 32 u8 per iter, half the memory traffic
 /// of a u16 ring. The intermediate truncation costs ≤2 LSB of precision
 /// vs the full Q16 path; acceptable for image filtering.
+///
+/// A 1-tap kernel stands for the Q8 unit `[256]` (see [`q8_taps`]) and leaves
+/// its axis unchanged.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn separable_blur_u8_striped(
     src: &[u8],
@@ -1078,6 +1115,16 @@ fn separable_blur_u8_striped(
     kernel_y: &[u8],
     half_y: usize,
 ) {
+    if kernel_y.len() == 1 {
+        // A 1-tap `kernel_y` is the identity: the H-pass alone, no ring, and
+        // with a 1-tap `kernel_x` too, a copy.
+        if kernel_x.len() == 1 {
+            dst.copy_from_slice(src);
+        } else {
+            hpass_u8_rows(src, dst, rows, cols, channels, kernel_x, half_x);
+        }
+        return;
+    }
     let stride = cols * channels;
     let ksize_y = kernel_y.len();
     let padded_stride = (cols + 2 * half_x) * channels;
@@ -1310,6 +1357,45 @@ fn separable_blur_u8_striped(
                     }
                 }
             }
+        },
+    );
+}
+
+/// [`separable_blur_u8_striped`] with a 1-tap `kernel_y`: the H-pass alone,
+/// from each source row straight into its `dst` row.
+fn hpass_u8_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    channels: usize,
+    kernel_x: &[u8],
+    half_x: usize,
+) {
+    let stride = cols * channels;
+    #[cfg(target_arch = "aarch64")]
+    let kvecs_x: Vec<_> = kernel_x
+        .iter()
+        // SAFETY: NEON is architectural on aarch64; register-only op.
+        .map(|&w| unsafe { std::arch::aarch64::vdup_n_u8(w) })
+        .collect();
+    dst.par_chunks_mut(stride).enumerate().for_each_init(
+        || vec![0u8; (cols + 2 * half_x) * channels],
+        |padded, (r, dst_row)| {
+            hpass_u8_row(
+                src,
+                r as isize,
+                rows,
+                cols,
+                channels,
+                stride,
+                half_x,
+                kernel_x,
+                #[cfg(target_arch = "aarch64")]
+                &kvecs_x,
+                padded,
+                dst_row,
+            )
         },
     );
 }
@@ -2908,6 +2994,130 @@ mod tests {
 #[cfg(test)]
 mod gaussian_u8_regression_tests {
     use kornia_image::{Image, ImageError, ImageSize};
+
+    /// A `size` image of `C`-channel noise from a fixed LCG.
+    fn noise<const C: usize>(size: ImageSize) -> Result<Image<u8, C>, ImageError> {
+        let mut s = 0x2545_f491_u32;
+        let px = (0..size.width * size.height * C)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 24) as u8
+            })
+            .collect();
+        Image::new(size, px)
+    }
+
+    /// One Q8 pass of `k` along x (`horizontal`) or y, replicate border.
+    fn q8_pass_1d<const C: usize>(src: &Image<u8, C>, k: &[u8], horizontal: bool) -> Vec<u8> {
+        let (cols, rows, half) = (src.cols() as isize, src.rows() as isize, k.len() / 2);
+        let mut out = vec![0u8; src.as_slice().len()];
+        for (i, o) in out.iter_mut().enumerate() {
+            let (px, ch) = (i / C, i % C);
+            let (r, c) = ((px / src.cols()) as isize, (px % src.cols()) as isize);
+            let acc: u32 = k
+                .iter()
+                .enumerate()
+                .map(|(t, &w)| {
+                    let d = t as isize - half as isize;
+                    let (r, c) = if horizontal {
+                        (r, (c + d).clamp(0, cols - 1))
+                    } else {
+                        ((r + d).clamp(0, rows - 1), c)
+                    };
+                    src.as_slice()[(r * cols + c) as usize * C + ch] as u32 * w as u32
+                })
+                .sum();
+            *o = ((acc + 128) >> 8) as u8;
+        }
+        out
+    }
+
+    fn unit_tap_cases<const C: usize>(size: ImageSize) -> Result<(), ImageError> {
+        use super::{kernels, quantize_kernel_256, resolve_gaussian_params};
+        let flat = Image::<u8, C>::from_size_val(size, 255)?;
+        let src = noise::<C>(size)?;
+        // (kernel_size, sigma, x unit, y unit). Sigma 0 at k = 3 resolves to
+        // 0.25; kernel_size (0, 0) with sigma 0.1 resolves to k = 1.
+        for (k, sigma, unit_x, unit_y) in [
+            ((3, 3), (0.0, 0.0), true, true),
+            ((3, 3), (0.1, 0.1), true, true),
+            ((3, 3), (0.25, 0.25), true, true),
+            ((1, 1), (0.0, 0.0), true, true),
+            ((0, 0), (0.1, 0.1), true, true),
+            ((7, 7), (0.1, 0.1), true, true),
+            ((3, 3), (0.1, 0.85), true, false),
+            ((3, 3), (1.0, 0.2), false, true),
+            ((3, 5), (0.1, 1.0), true, false),
+            ((5, 3), (1.0, 0.1), false, true),
+            ((7, 7), (0.1, 2.0), true, false),
+            ((1, 7), (0.0, 0.0), true, false),
+        ] {
+            let ((kx, ky), (sx, sy)) = resolve_gaussian_params(k, sigma)?;
+            let ikx = quantize_kernel_256(&kernels::gaussian_kernel_1d(kx, sx));
+            let iky = quantize_kernel_256(&kernels::gaussian_kernel_1d(ky, sy));
+            // A unit axis is one whose side taps all round to 0.
+            let unit = |ik: &[u8]| ik.iter().filter(|&&w| w != 0).count() == 1;
+            assert_eq!(
+                (unit(&ikx), unit(&iky)),
+                (unit_x, unit_y),
+                "k {k:?} sigma {sigma:?}"
+            );
+
+            let mut dst = Image::<u8, C>::from_size_val(size, 0)?;
+            super::gaussian_blur_u8(&flat, &mut dst, k, sigma)?;
+            assert!(
+                dst.as_slice().iter().all(|&v| v == 255),
+                "flat 255, C {C}, k {k:?} sigma {sigma:?}"
+            );
+
+            super::gaussian_blur_u8(&src, &mut dst, k, sigma)?;
+            let want = match (unit_x, unit_y) {
+                (true, true) => src.as_slice().to_vec(),
+                (true, false) => q8_pass_1d(&src, &iky, false),
+                (false, true) => q8_pass_1d(&src, &ikx, true),
+                (false, false) => unreachable!(),
+            };
+            assert!(
+                dst.as_slice() == want.as_slice(),
+                "noise, C {C}, k {k:?} sigma {sigma:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Regression (#1672): a Gaussian whose side taps all round to 0 in Q8
+    /// (k = 1, or k = 3 with sigma below about 0.28, sigma 0 included) is the
+    /// identity along its axis. A flat 255 image used to come out as 253.
+    /// Now it stays 255, a unit kernel along both axes copies the image, and
+    /// one along a single axis gives the other axis's 1-D Q8 blur.
+    #[test]
+    fn gaussian_blur_u8_unit_tap_is_identity() -> Result<(), ImageError> {
+        for (width, height) in [(64, 48), (513, 301)] {
+            let size = ImageSize { width, height };
+            unit_tap_cases::<1>(size)?;
+            unit_tap_cases::<3>(size)?;
+        }
+        Ok(())
+    }
+
+    /// A 1-wide box is the identity along its axis too (same Q8 unit kernel).
+    #[test]
+    fn box_blur_u8_width_one_is_identity() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 67,
+            height: 45,
+        };
+        let src = noise::<3>(size)?;
+        let mut dst = Image::<u8, 3>::from_size_val(size, 0)?;
+        super::box_blur_u8(&src, &mut dst, (1, 1))?;
+        assert_eq!(dst.as_slice(), src.as_slice());
+        let flat = Image::<u8, 3>::from_size_val(size, 255)?;
+        for k in [(1, 3), (5, 1)] {
+            super::box_blur_u8(&flat, &mut dst, k)?;
+            assert!(dst.as_slice().iter().all(|&v| v == 255), "k {k:?}");
+        }
+        Ok(())
+    }
 
     /// Regression: kernels of 33+ taps indexed past a fixed `[_; 32]` tap
     /// table (panic); empty images panicked on `step_by(0)`.

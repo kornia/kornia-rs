@@ -343,4 +343,55 @@ mod tests {
             );
         }
     }
+
+    /// #1672: a Gaussian whose side taps all round to 0 in Q8 is the identity
+    /// along its axis on the device too. Device and CPU give the same bytes,
+    /// a flat 255 image stays 255, and a unit kernel along both axes (or a
+    /// 1x1 box) copies the image.
+    #[test]
+    fn u8_unit_tap_blurs_device_identity() {
+        let stream = default_stream();
+        let size = sized(67, 43);
+        let noise = Image::<u8, 3>::new(size, pattern_u8(67 * 43 * 3)).unwrap();
+        let flat = Image::<u8, 3>::from_size_val(size, 255).unwrap();
+        type OpFn = fn(&Image<u8, 3>, &mut Image<u8, 3>) -> Result<(), kornia_image::ImageError>;
+        // (name, op, unit along both axes)
+        let cases: &[(&str, OpFn, bool)] = &[
+            (
+                "k3 sigma 0",
+                |s, d| gaussian_blur_u8(s, d, (3, 3), (0.0, 0.0)),
+                true,
+            ),
+            (
+                "k1",
+                |s, d| gaussian_blur_u8(s, d, (1, 1), (0.0, 0.0)),
+                true,
+            ),
+            (
+                "x unit",
+                |s, d| gaussian_blur_u8(s, d, (3, 5), (0.1, 1.0)),
+                false,
+            ),
+            (
+                "y unit",
+                |s, d| gaussian_blur_u8(s, d, (5, 3), (1.0, 0.1)),
+                false,
+            ),
+            ("box 1x1", |s, d| box_blur_u8(s, d, (1, 1)), true),
+            ("box 1x3", |s, d| box_blur_u8(s, d, (1, 3)), false),
+        ];
+        for (name, op, copies) in cases {
+            for (img, is_flat) in [(&noise, false), (&flat, true)] {
+                let mut cpu = Image::<u8, 3>::from_size_val(size, 0).unwrap();
+                op(img, &mut cpu).unwrap();
+                let mut d_dst = Image::<u8, 3>::zeros_cuda(size, &stream).unwrap();
+                op(&img.to_cuda(&stream).unwrap(), &mut d_dst).unwrap();
+                let device = d_dst.to_host_owned().unwrap();
+                assert_eq!(device.as_slice(), cpu.as_slice(), "{name} flat {is_flat}");
+                if *copies || is_flat {
+                    assert_eq!(device.as_slice(), img.as_slice(), "{name} flat {is_flat}");
+                }
+            }
+        }
+    }
 }
