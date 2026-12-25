@@ -85,7 +85,8 @@ pub fn read_points3d_txt(path: impl AsRef<Path>) -> Result<Vec<ColmapPoint3d>, C
 /// Lines that are empty or start with `#` are skipped between images, as
 /// COLMAP's own reader does; the line after each image line is its POINTS2D
 /// line, which may be empty. NAME is the rest of the image line, so it may
-/// contain spaces.
+/// contain spaces. An image line that is the last line of the file is a
+/// [`ColmapError::ParseError`]; COLMAP's reader drops such an image silently.
 ///
 /// # Arguments
 ///
@@ -362,6 +363,7 @@ mod tests {
             IMAGES.to_string(),
             // the empty POINTS2D line of image 2 is kept; the blank line after it is skipped
             format!("{IMAGES_HEADER}\n# extra\n{IMAGES}\n"),
+            format!("{IMAGES_HEADER}{IMAGES}").replace('\n', "\r\n"),
         ] {
             let images = read_images_txt(write(&dir, "images.txt", &text))?;
             let names = images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>();
