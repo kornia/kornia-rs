@@ -155,6 +155,15 @@ impl Pair {
     }
 }
 
+/// The largest absolute residual, or infinity if one is not finite (`f64::max`
+/// alone drops NaN).
+pub(super) fn residual_size(r: [f64; 3]) -> f64 {
+    match r.iter().all(|v| v.is_finite()) {
+        true => r.iter().fold(0.0f64, |m, v| m.max(v.abs())),
+        false => f64::INFINITY,
+    }
+}
+
 /// At most `steps` steps of Newton's method on the three quadrics from `l`:
 /// the depths if they then hold to [`SOLVED_TOL`], `None` for a start on a
 /// wrong branch or one that is not finite.
@@ -169,12 +178,7 @@ pub(super) fn polish(
             f13.value(l[0], l[2]),
             f23.value(l[1], l[2]),
         ];
-        // `f64::max` drops NaN, so a residual that is not finite counts as infinite.
-        let size = match r.iter().all(|v| v.is_finite()) {
-            true => r.iter().fold(0.0f64, |m, v| m.max(v.abs())),
-            false => f64::INFINITY,
-        };
-        (r, size)
+        (r, residual_size(r))
     };
     let scale = 1.0 + l.iter().map(|v| v * v).sum::<f64>();
     // False for NaN depths and for depths whose squares overflow.
@@ -186,6 +190,9 @@ pub(super) fn polish(
         let (r, size) = worst(&l);
         if size <= 4.0 * f64::EPSILON * scale {
             break;
+        }
+        if size == f64::INFINITY {
+            return None;
         }
         let (a0, a1) = f12.gradient(l[0], l[1]);
         let (b0, b2) = f13.gradient(l[0], l[2]);
@@ -331,11 +338,12 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
         .map(|k| (octic[degree - k] / lead).abs().powf(1.0 / k as f64))
         .fold(0.0, f64::max);
     let (octic, hi) = (&octic[..=degree], (2.0 * bound).min(MAX_DEPTH));
-    let derivative: [f64; 8] =
+    // The derivative has at most `MAX_SOLUTIONS` coefficients.
+    let derivative: [f64; MAX_SOLUTIONS] =
         std::array::from_fn(|k| (k + 1) as f64 * octic.get(k + 1).unwrap_or(&0.0));
     let derivative = &derivative[..degree];
     let mut critical = [0.0; MAX_SOLUTIONS - 1];
-    let critical_count = roots_in::<8>(derivative, 0.0, hi, &mut critical);
+    let critical_count = roots_in::<MAX_SOLUTIONS>(derivative, 0.0, hi, &mut critical);
     let critical = &critical[..critical_count];
     let mut roots = [0.0; 2 * MAX_SOLUTIONS - 1];
     let simple = roots_between(octic, derivative, 0.0, hi, critical, &mut roots);

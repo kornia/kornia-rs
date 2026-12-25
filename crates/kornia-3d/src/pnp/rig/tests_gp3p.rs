@@ -1,6 +1,6 @@
 //! Tests of [`gp3p`] and [`ransac_gp3p`] on synthetic rigs.
 
-use super::gp3p::{polish, Pair};
+use super::gp3p::{polish, residual_size, Pair};
 use super::*;
 use crate::pnp::p3p::solve_p3p_multi;
 use kornia_algebra::{Mat3AF32, Vec2F32, SO3F64};
@@ -727,5 +727,21 @@ fn polish_rejects_depths_that_are_not_finite() {
         [f64::NAN, 3.0, 4.0],
     ] {
         assert_eq!(polish(start, &pairs, 40), None, "{start:?}");
+    }
+}
+
+/// A residual that is NaN or infinite has infinite size: `f64::max` alone
+/// would fold NaN to the other residuals' size and let a NaN iterate pass.
+#[test]
+fn residual_size_counts_non_finite_residuals_as_infinite() {
+    assert_eq!(residual_size([1.0, -3.0, 2.0]), 3.0);
+    assert_eq!(residual_size([0.0; 3]), 0.0);
+    for r in [
+        [f64::NAN, 0.0, 0.0],
+        [0.0, 1.0, f64::NAN],
+        [f64::INFINITY, 0.0, 0.0],
+        [0.0, f64::NEG_INFINITY, 1.0],
+    ] {
+        assert_eq!(residual_size(r), f64::INFINITY, "{r:?}");
     }
 }
