@@ -148,6 +148,11 @@ impl Quad {
 
     /// Updates the homography matrix for the quad based on its current corner positions.
     ///
+    /// The fit maps `(-1, -1)` to `corners[0]`, the top-right corner in the image, whichever way
+    /// the tag is turned. On the quad of a [`Detection`](crate::decoder::Detection) it therefore
+    /// replaces the decoded orientation, and `Detection::estimate_pose` then returns a rotation
+    /// that does not follow the tag.
+    ///
     /// # Returns
     /// `true` if the homography was updated, or `false` if the fit fails or the
     /// result is non-finite in `f32`. On failure the previous homography is preserved.
