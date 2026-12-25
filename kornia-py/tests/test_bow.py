@@ -175,19 +175,21 @@ def test_index_levels(vocab):
         trained.transform_with_direct_index(descriptors(255), level=3)
 
 
-def test_level_exists_on_another_branch(tmp_path):
-    path = tmp_path / f"unbalanced-{get_ident()}.txt"
-    # The left path ends at level 2, while the right reaches level 3.
-    nodes = [(0, 0, 0), (0, 0, 255), (1, 1, 0), (2, 0, 255), (4, 1, 255)]
-    path.write_text("10 3 0 0\n" + "".join(
-        f"{parent} {leaf} " + f"{byte} " * 32 + "1\n" for parent, leaf, byte in nodes
-    ))
-    vocab = OrbVocabulary.from_orb_slam3(str(path))
-    assert not vocab.transform_with_direct_index(descriptors(0), level=3)[1]
-    _, index = vocab.transform_with_direct_index(descriptors(0, 255), level=3)
-    assert index.values() == [[1]]
+def test_level_exists_on_another_branch():
+    # Binary block 10 is reachable via 0 -> 10 and 0 -> 1 -> 10. Its children are leaves.
+    blocks = [bytes(40) + b"\x01" + bytes(40)] * 30
+    blocks[0] = bytes(36) + bytes([1, 0, 0, 0, 0, 1])  # Slot 9 selects the shortcut.
+    blocks[1] = bytes(41) + bytes([10])
+    blocks[10] = bytes(41) + bytes([20])
+    vocab = OrbVocabulary._from_bytes(bytes([10, 0, 30]) + b"".join(blocks) + bytes(1))
+    assert not vocab.transform_with_direct_index(descriptors(255), level=4)[1]
+    _, index = vocab.transform_with_direct_index(descriptors(255, 0), level=4)
+    assert dict(index) == {200: [1]}
     with pytest.raises(ValueError, match="level"):
-        vocab.transform_with_direct_index(descriptors(0), level=4)
+        vocab.transform_with_direct_index(descriptors(255), level=5)
+    blocks[1] = bytes(41) + bytes([1])  # A cycle on the other path is bounded by the block count.
+    cyclic = OrbVocabulary._from_bytes(bytes([10, 0, 30]) + b"".join(blocks) + bytes(1))
+    assert not cyclic.transform_with_direct_index(descriptors(255), level=30)[1]
 
 
 def test_pickle_validation(vocab, tmp_path):

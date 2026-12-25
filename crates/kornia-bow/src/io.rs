@@ -23,10 +23,7 @@ impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
         self.write_to(BufWriter::new(File::create(path)?))
     }
 
-    /// Encodes this vocabulary in the same format as [`Self::save`].
-    ///
-    /// # Returns
-    /// The complete binary vocabulary, including the branching factor and metric.
+    /// Returns the full binary vocabulary in the format written by [`Self::save`].
     ///
     /// # Errors
     /// Returns [`BowError::Bincode`] if encoding fails.
@@ -88,13 +85,7 @@ impl<const B: usize, M: DistanceMetric> Vocabulary<B, M> {
         Self::read_from(BufReader::new(file), file_len)
     }
 
-    /// Decodes a single binary vocabulary using the checks in [`Self::load`].
-    ///
-    /// # Arguments
-    /// * `bytes` - The entire contents of a .bow file or [`Self::to_bytes`] output.
-    ///
-    /// # Returns
-    /// The decoded vocabulary.
+    /// Decodes one complete .bow file or [`Self::to_bytes`] result using [`Self::load`]'s checks.
     ///
     /// # Errors
     /// Returns the same decode and validation errors as [`Self::load`], or

@@ -151,28 +151,35 @@ fn extract_level(value: &Bound<'_, PyAny>) -> PyResult<usize> {
     })
 }
 
-// An empty index can also mean every query took a shorter branch.
-// Only walk the tree in that case. A binary vocabulary can contain cycles.
+// A query may miss a deeper branch. Cache subtree heights because binary
+// vocabularies can reach the same block at different depths.
 fn has_level(tree: &Tree, level: usize) -> bool {
     if level > tree.blocks.len() {
         return false;
     }
-    let mut seen = vec![false; tree.blocks.len()];
-    let mut stack = vec![(tree.root_idx as usize, 1)];
-    while let Some((i, depth)) = stack.pop() {
-        if seen[i] {
-            continue;
-        }
-        seen[i] = true;
-        if depth >= level {
-            return true;
-        }
+    const VISITING: usize = usize::MAX;
+    let mut heights = vec![0; tree.blocks.len()];
+    let mut stack = vec![tree.root_idx as usize];
+    while let Some(&i) = stack.last() {
         if let BlockContent::Internal(node) = &tree.blocks[i].content {
             let base = node.children_base_idx as usize;
-            stack.extend((base..base + orb::ORB_BRANCHING).map(|j| (j, depth + 1)));
+            let children = &heights[base..base + orb::ORB_BRANCHING];
+            // A reachable cycle extends to the core traversal cap checked above.
+            if children.contains(&VISITING) {
+                return true;
+            }
+            if let Some(j) = children.iter().position(|&h| h == 0) {
+                heights[i] = VISITING;
+                stack.push(base + j);
+                continue;
+            }
+            heights[i] = 1 + children.iter().max().copied().unwrap_or(0);
+        } else {
+            heights[i] = 1;
         }
+        stack.pop();
     }
-    false
+    heights[tree.root_idx as usize] >= level
 }
 
 // Both core types already store sorted pairs for binary search.
