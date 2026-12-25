@@ -18,11 +18,15 @@
 //! by them is `u + v λ3` with `u` and `v` linear in `λ2`. Its product over the
 //! two roots `λ3` is `u² − p₁₃ u v + q₁₃ v²`, which `f12` reduces to `α + β λ2`;
 //! the product of that over the two roots `λ2`, `α² − p₁₂ α β + q₁₂ β²`, is the
-//! octic in `λ1`. Each positive root, with the positive roots of the two
-//! quadratics, gives depths that Newton's method on the three quadrics polishes
-//! and checks. The pose maps the world triangle onto the rig one.
+//! octic in `λ1`. Each positive root, and each critical point where the octic
+//! nearly vanishes (a double root whose sign change rounding can hide), gives
+//! with the positive roots of the two quadratics depths that Newton's method on
+//! the three quadrics polishes and checks. The pose maps the world triangle onto
+//! the rig one.
 
 use super::{ray_residual_sq, spread_enough, PrefixSampler, RayMatch, RigPnPResult};
+use crate::ba_affine::centroid_and_rms;
+use crate::camera::{roots_between, roots_in};
 use crate::pnp::PnPError;
 use crate::pose::{quadratic_roots, Pose3d, ROOT_EPS};
 use crate::ransac::{run, Estimator, RansacConfig, ThresholdConsensus};
@@ -41,8 +45,16 @@ const SOLVED_TOL: f64 = 1e-9;
 /// Relative difference of depths below which two solutions are one. Two
 /// solutions near a double root can be 1e-6 apart and both exact.
 const SAME_TOL: f64 = 1e-9;
-/// Newton steps on the three quadrics at most.
+/// Largest value of the octic at a critical point, relative to `Σ |cₖ xᵏ|`,
+/// for the point to be tried as a double root whose sign change rounding hid.
+/// The coefficients carry rounding from their construction, well above the
+/// error of evaluating them; [`polish`] rejects the points that are no root.
+const DOUBLE_ROOT_TOL: f64 = 1e-10;
+/// Newton steps on the three quadrics at most, from a root of the octic.
 const POLISH_STEPS: usize = 4;
+/// Newton steps at most from a double-root candidate, where the Jacobian is
+/// nearly singular and Newton's method converges only linearly.
+const DOUBLE_ROOT_POLISH_STEPS: usize = 40;
 
 /// A polynomial in `λ1` of degree at most 8, from the constant term up. Every
 /// product below stays within degree 8, so `*` drops nothing.
@@ -57,7 +69,7 @@ impl Poly {
     }
 
     fn at(&self, x: f64) -> f64 {
-        horner(&self.0, x)
+        self.0.iter().rev().fold(0.0, |acc, &k| acc * x + k)
     }
 }
 
@@ -93,70 +105,6 @@ impl Mul<f64> for Poly {
     fn mul(self, rhs: f64) -> Self {
         Self(self.0.map(|c| c * rhs))
     }
-}
-
-fn horner(c: &[f64], x: f64) -> f64 {
-    c.iter().rev().fold(0.0, |acc, &k| acc * x + k)
-}
-
-/// The roots of `c` (degree at most 8) in `(lo, hi]`, written to `out`, and
-/// their count. There is at most one per monotonic piece: between consecutive
-/// roots of the derivative a sign change brackets one root, found by Newton's
-/// method kept inside the bracket.
-fn real_roots(c: &[f64], lo: f64, hi: f64, out: &mut [f64]) -> usize {
-    let degree = c.len() - 1;
-    if degree == 0 {
-        return 0;
-    }
-    let mut derivative = [0.0; 8];
-    for k in 1..=degree {
-        derivative[k - 1] = k as f64 * c[k];
-    }
-    let derivative = &derivative[..degree];
-    let mut ends = [lo; 10];
-    let critical = real_roots(derivative, lo, hi, &mut ends[1..]);
-    ends[critical + 1] = hi;
-    let mut count = 0;
-    for piece in ends[..critical + 2].windows(2) {
-        let (mut a, mut b) = (piece[0], piece[1]);
-        let (fa, fb) = (horner(c, a), horner(c, b));
-        if fb == 0.0 {
-            out[count] = b;
-            count += 1;
-        }
-        // False for NaN; a root at `a` belongs to the piece before.
-        let bracketed = fa * fb < 0.0;
-        if !bracketed {
-            continue;
-        }
-        let rising = fb > 0.0;
-        let mut x = 0.5 * (a + b);
-        for _ in 0..100 {
-            let fx = horner(c, x);
-            if fx == 0.0 {
-                break;
-            }
-            if (fx > 0.0) == rising {
-                b = x;
-            } else {
-                a = x;
-            }
-            let newton = x - fx / horner(derivative, x);
-            let next = if newton > a && newton < b {
-                newton
-            } else {
-                0.5 * (a + b)
-            };
-            let done = (next - x).abs() <= 4.0 * f64::EPSILON * x.abs();
-            x = next;
-            if done {
-                break;
-            }
-        }
-        out[count] = x;
-        count += 1;
-    }
-    count
 }
 
 /// `f_ij` as `λi² + λj² − 2 c λi λj + 2 a λi − 2 b λj + e`.
@@ -201,9 +149,10 @@ impl Pair {
     }
 }
 
-/// Newton's method on the three quadrics from `l`: the depths if they then
-/// hold to [`SOLVED_TOL`], `None` for a start on a wrong branch.
-fn polish(mut l: [f64; 3], [f12, f13, f23]: &[Pair; 3]) -> Option<[f64; 3]> {
+/// At most `steps` steps of Newton's method on the three quadrics from `l`:
+/// the depths if they then hold to [`SOLVED_TOL`], `None` for a start on a
+/// wrong branch.
+fn polish(mut l: [f64; 3], [f12, f13, f23]: &[Pair; 3], steps: usize) -> Option<[f64; 3]> {
     let worst = |l: &[f64; 3]| {
         let r = [
             f12.value(l[0], l[1]),
@@ -218,7 +167,7 @@ fn polish(mut l: [f64; 3], [f12, f13, f23]: &[Pair; 3]) -> Option<[f64; 3]> {
     if !near {
         return None;
     }
-    for _ in 0..POLISH_STEPS {
+    for _ in 0..steps {
         let (r, size) = worst(&l);
         if size <= 4.0 * f64::EPSILON * scale {
             break;
@@ -241,7 +190,9 @@ fn polish(mut l: [f64; 3], [f12, f13, f23]: &[Pair; 3]) -> Option<[f64; 3]> {
 }
 
 /// The rotation and translation taking the triangle `from` onto the congruent
-/// triangle `to`, from the orthonormal frame each one spans.
+/// triangle `to`, from the orthonormal frame each one spans: exact for
+/// congruent triangles, where the SVD of the rank-2 cross-covariance of three
+/// point pairs loses digits.
 fn align(from: &[Vec3F64; 3], to: &[Vec3F64; 3]) -> Option<(Mat3F64, Vec3F64)> {
     let frame = |t: &[Vec3F64; 3]| {
         let normal = (t[1] - t[0]).cross(t[2] - t[0]);
@@ -256,16 +207,6 @@ fn align(from: &[Vec3F64; 3], to: &[Vec3F64; 3]) -> Option<(Mat3F64, Vec3F64)> {
     Some((r, centroid(to) - r * centroid(from)))
 }
 
-fn centroid_and_spread(points: [Vec3F64; 3]) -> (Vec3F64, f64) {
-    let centre = (points[0] + points[1] + points[2]) / 3.0;
-    let var = points
-        .iter()
-        .map(|p| (*p - centre).dot(*p - centre))
-        .sum::<f64>()
-        / 3.0;
-    (centre, var.sqrt())
-}
-
 /// World-to-rig poses from three matches whose rays may come from different
 /// cameras: generalized P3P.
 ///
@@ -273,7 +214,8 @@ fn centroid_and_spread(points: [Vec3F64; 3]) -> (Vec3F64, f64) {
 /// the first depth; see the module docs) and maps the world triangle onto the
 /// three rig-frame points. The world points and ray origins are centred and
 /// scaled by the world points' spread first, so the result does not depend on
-/// units. With one shared origin it returns the poses of P3P.
+/// units. With one shared origin it returns the poses of P3P (near a double
+/// root, possibly both of two nearly equal poses).
 ///
 /// # Arguments
 ///
@@ -328,8 +270,8 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
     {
         return;
     }
-    let (centre, size) = centroid_and_spread(matches.map(|m| m.point_world));
-    let (origin_centre, _) = centroid_and_spread(matches.map(|m| m.ray.origin));
+    let (centre, size) = centroid_and_rms(&matches.map(|m| m.point_world));
+    let (origin_centre, _) = centroid_and_rms(&matches.map(|m| m.ray.origin));
     if !spread_enough(size)
         || matches
             .iter()
@@ -373,23 +315,43 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
     let bound = (1..=degree)
         .map(|k| (octic[degree - k] / lead).abs().powf(1.0 / k as f64))
         .fold(0.0, f64::max);
-    let mut roots = [0.0; 8];
-    let count = real_roots(
-        &octic[..=degree],
-        0.0,
-        (2.0 * bound).min(MAX_DEPTH),
-        &mut roots,
-    );
+    let (octic, hi) = (&octic[..=degree], (2.0 * bound).min(MAX_DEPTH));
+    let derivative: [f64; 8] =
+        std::array::from_fn(|k| (k + 1) as f64 * octic.get(k + 1).unwrap_or(&0.0));
+    let derivative = &derivative[..degree];
+    let mut critical = [0.0; MAX_SOLUTIONS - 1];
+    let critical_count = roots_in(derivative, 0.0, hi, &mut critical);
+    let critical = &critical[..critical_count];
+    let mut roots = [0.0; 2 * MAX_SOLUTIONS - 1];
+    let simple = roots_between(octic, derivative, 0.0, hi, critical, &mut roots);
+    let mut count = simple;
+    // Rounding can hide the sign change of a double root: also try each
+    // critical point where the octic nearly vanishes.
+    for &x in critical {
+        let (value, size) = octic
+            .iter()
+            .rev()
+            .fold((0.0f64, 0.0f64), |(v, s), &k| (v * x + k, s * x + k.abs()));
+        if value.abs() <= DOUBLE_ROOT_TOL * size {
+            roots[count] = x;
+            count += 1;
+        }
+    }
 
     let (mut found, mut solutions) = ([[0.0; 3]; MAX_SOLUTIONS], 0);
-    for &l1 in &roots[..count] {
+    for (i, &l1) in roots[..count].iter().enumerate() {
+        let steps = if i < simple {
+            POLISH_STEPS
+        } else {
+            DOUBLE_ROOT_POLISH_STEPS
+        };
         let positive = |p: &Poly, q: &Poly| {
             let (r, n) = quadratic_roots(1.0, p.at(l1), q.at(l1), ROOT_EPS);
             r.into_iter().take(n).filter(|&v| v > 0.0)
         };
         for l2 in positive(&p12, &q12) {
             for l3 in positive(&p13, &q13) {
-                let Some(l) = polish([l1, l2, l3], &pairs) else {
+                let Some(l) = polish([l1, l2, l3], &pairs, steps) else {
                     continue;
                 };
                 let same =

@@ -15,6 +15,7 @@
 
 use super::ap3p::solve_ap3p_multi;
 use super::PnPError;
+use crate::ba_affine::centroid_and_rms;
 use crate::camera::Ray;
 use crate::pose::Pose3d;
 use crate::ransac::{run, Estimator, RansacConfig, Sampler, ThresholdConsensus};
@@ -94,16 +95,7 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
         *pixel = Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32);
     }
     // kornia's AP3P is f32: centre and scale the points so its rounding is relative.
-    let centre = matches
-        .iter()
-        .fold(Vec3F64::ZERO, |acc, m| acc + m.point_world)
-        / 3.0;
-    let scale = (matches
-        .iter()
-        .map(|m| (m.point_world - centre).dot(m.point_world - centre))
-        .sum::<f64>()
-        / 3.0)
-        .sqrt();
+    let (centre, scale) = centroid_and_rms(&matches.map(|m| m.point_world));
     if !spread_enough(scale) {
         return Vec::new();
     }

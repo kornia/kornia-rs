@@ -123,7 +123,7 @@ fn invalid(message: impl Into<String>) -> AffineBaError {
 }
 
 /// Centroid and root-mean-square distance from it.
-fn centroid_and_rms(points: &[Vec3F64]) -> (Vec3F64, f64) {
+pub(crate) fn centroid_and_rms(points: &[Vec3F64]) -> (Vec3F64, f64) {
     let center = points.iter().copied().fold(Vec3F64::ZERO, |a, b| a + b) / points.len() as f64;
     let squared = points
         .iter()

@@ -433,3 +433,275 @@ fn ransac_gp3p_rejects_bad_arguments() {
     ));
     assert!(ransac_gp3p(&matches, 1.0, 0, 0).unwrap().is_none());
 }
+
+/// A fixed triple over three cameras of a rig, and the three poses with every
+/// point in front of its ray that an independent implementation of generalized
+/// P3P returns for it (its fourth real solution puts a point behind its ray).
+#[test]
+fn gp3p_matches_reference_poses() {
+    let origins = [
+        Vec3F64::new(0.0639263292699825, 0.14638566710841516, 0.02835156589171844),
+        Vec3F64::new(
+            0.16035835063904316,
+            0.05199308851209292,
+            -0.31237525378225744,
+        ),
+        Vec3F64::new(
+            -0.17774996401861912,
+            0.07969380774874142,
+            -0.12181212824244948,
+        ),
+    ];
+    let directions = [
+        Vec3F64::new(
+            -0.009124687866274121,
+            0.4842371055768849,
+            0.8748892305051331,
+        ),
+        Vec3F64::new(-0.3102495047508474, 0.03090013205997821, 0.9501528438312069),
+        Vec3F64::new(-0.4654407053906931, -0.5037869724246572, 0.7277112313140506),
+    ];
+    let world = [
+        Vec3F64::new(-0.6439808655437005, -2.9368788732085958, -0.600041541191418),
+        Vec3F64::new(-0.7516035198194719, -3.170226500623658, 2.1995253511776913),
+        Vec3F64::new(-0.4384312420335198, -0.466199525727503, 3.65982804041259),
+    ];
+    // Rotation rows, then translation.
+    let reference: [([f64; 9], [f64; 3]); 3] = [
+        (
+            [
+                -0.785245991025294,
+                0.2349002632729179,
+                -0.5728966747093391,
+                0.45550864038505745,
+                -0.4075632429437306,
+                -0.7914569359957285,
+                -0.4194050692507911,
+                -0.88244777143778,
+                0.213038303061293,
+            ],
+            [-0.1379650613781341, 1.0137194090539041, 1.35214182538213],
+        ),
+        (
+            [
+                -0.8225557363427445,
+                0.014492529063926396,
+                -0.5684998040553548,
+                0.38514888102245104,
+                -0.7213052388274395,
+                -0.575655358602041,
+                -0.41840458895284527,
+                -0.692465680767951,
+                0.587731980499427,
+            ],
+            [-0.793606157343512, -0.5165064015918654, 0.8835337962759744],
+        ),
+        (
+            [
+                0.7740470552098565,
+                -0.5911055409208262,
+                -0.2268157750546615,
+                -0.5049760679511485,
+                -0.3603002400334079,
+                -0.7843359661704069,
+                0.3819035573512592,
+                0.7216494831457761,
+                -0.5773834915875993,
+            ],
+            [-1.348037948366928, 0.32660920529293125, 5.722517654790076],
+        ),
+    ];
+    let matches: [RayMatch; 3] = std::array::from_fn(|i| RayMatch {
+        ray: Ray {
+            origin: origins[i],
+            direction: directions[i],
+        },
+        axis: directions[i],
+        point_world: world[i],
+        pixel_scale: FX,
+    });
+    let poses = gp3p(&matches);
+    assert_eq!(poses.len(), 3, "{poses:?}");
+    for (rows, t) in reference {
+        let target = Pose3d::new(Mat3F64::from_rows_array(&rows), Vec3F64::from_array(t));
+        // The third reference pose is itself 1.4e-9 m off its rays (ours 1e-15 m).
+        let (turn, shift) = closest(&poses, &target);
+        assert!(turn < 1e-8 && shift < 1e-8, "{turn} rad, {shift} m");
+    }
+}
+
+/// Two triples of one camera whose true first depth is a near-double root of
+/// the octic: rounding hides its sign change, so it is found from the critical
+/// point between the two roots.
+#[test]
+fn gp3p_finds_a_near_double_root() {
+    let v = Vec3F64::new;
+    let cases = [
+        (
+            [
+                v(0.7127954984596861, 0.5941585605097728, -0.37269046452594184),
+                v(
+                    -0.6608002703184697,
+                    0.7470124670972026,
+                    -0.07290663034586355,
+                ),
+                v(0.2350863248312099, 0.2982414776222543, 0.925087261237041),
+            ],
+            v(
+                -0.01620546061676765,
+                -0.6364359527135757,
+                -0.34617390486052135,
+            ),
+            v(
+                -0.0114597861893732,
+                0.015550829162047775,
+                0.003825682180281445,
+            ),
+            [
+                v(0.6375096475907538, 0.11436190963412818, 0.761907345320642),
+                v(0.5532059792407322, 0.3225480046391751, 0.768066357312693),
+                v(0.5774753525090185, 0.25169671525640536, 0.7766408312558131),
+            ],
+            [
+                v(1.2455761547690416, -1.1590621478050909, 4.192465323736883),
+                v(1.48838897953359, -0.28163971029893875, 4.3577142661661545),
+                v(1.3749658159816667, -0.5679522057632947, 4.331380882736774),
+            ],
+        ),
+        (
+            [
+                v(0.1651878776613529, 0.3437333655064254, -0.9244243281693552),
+                v(
+                    -0.7533324128999663,
+                    -0.5609804730869361,
+                    -0.34320720343470523,
+                ),
+                v(-0.636555764052178, 0.7530924792167178, 0.1662783118724892),
+            ],
+            v(
+                -0.4773215023619065,
+                -0.036496470048755884,
+                -0.5506534792003447,
+            ),
+            v(
+                -0.0003896034129973253,
+                0.0005934665659805507,
+                -0.0008143251364312661,
+            ),
+            [
+                v(
+                    -0.5149722372614872,
+                    -0.023182491933231127,
+                    0.8568933229508003,
+                ),
+                v(-0.33892302569391664, 0.1277492560186002, 0.9321004829100643),
+                v(
+                    -0.43708234889925246,
+                    0.04889786497315008,
+                    0.8980913200124917,
+                ),
+            ],
+            [
+                v(-4.012586984200178, -0.13471188049740057, 1.6553141543359569),
+                v(-3.9437166815288127, -1.118787188567317, 1.7006424928138826),
+                v(-3.977125727991937, -0.5945086404568556, 1.6827077710488736),
+            ],
+        ),
+    ];
+    for (k, ([c0, c1, c2], t, origin, directions, world)) in cases.into_iter().enumerate() {
+        let truth = Pose3d::new(Mat3F64::from_cols(c0, c1, c2), t);
+        let matches: [RayMatch; 3] = std::array::from_fn(|i| RayMatch {
+            ray: Ray {
+                origin,
+                direction: directions[i],
+            },
+            axis: directions[i],
+            point_world: world[i],
+            pixel_scale: FX,
+        });
+        let poses = gp3p(&matches);
+        assert!(poses.iter().all(|pose| puts_points_on_rays(pose, &matches)));
+        let (turn, shift) = closest(&poses, &truth);
+        println!("near-double root case {k}: {turn:.1e} rad, {shift:.1e} m");
+        assert!(
+            turn < 1e-5 && shift < 1e-5,
+            "case {k}: {turn} rad, {shift} m"
+        );
+    }
+}
+
+/// Every positive solution that Newton's method finds on the three distance
+/// quadrics from many starts, over rigs with baselines up to 3 m, is a pose of
+/// [`gp3p`].
+#[test]
+fn gp3p_returns_every_solution() {
+    let mut rng = ChaCha12Rng::seed_from_u64(23);
+    let (mut solutions, mut poses) = (0, 0);
+    for trial in 0..60 {
+        let mut rig = random_rig(&mut rng, 3);
+        if trial % 2 == 1 {
+            for camera in &mut rig {
+                camera.translation = unit(&mut rng) * rng.random_range(0.5..3.0);
+            }
+        }
+        let truth = random_pose(&mut rng);
+        let matches: [RayMatch; 3] =
+            std::array::from_fn(|c| observe(&truth, &rig[c], point_in_view(&mut rng)));
+        let (o, d, x) = (
+            matches.map(|m| m.ray.origin),
+            matches.map(|m| m.ray.direction),
+            matches.map(|m| m.point_world),
+        );
+        let pairs = [(0, 1), (0, 2), (1, 2)];
+        let residual = |l: [f64; 3]| {
+            pairs.map(|(i, j)| {
+                let gap = o[i] + d[i] * l[i] - o[j] - d[j] * l[j];
+                gap.dot(gap) - (x[i] - x[j]).dot(x[i] - x[j])
+            })
+        };
+        let mut found: Vec<[f64; 3]> = Vec::new();
+        for _ in 0..150 {
+            let mut l: [f64; 3] = std::array::from_fn(|_| rng.random_range(0.1..15.0));
+            for _ in 0..60 {
+                let r = residual(l);
+                let mut rows = [Vec3F64::ZERO; 3];
+                for (row, &(i, j)) in rows.iter_mut().zip(&pairs) {
+                    let gap = o[i] + d[i] * l[i] - o[j] - d[j] * l[j];
+                    let mut g = [0.0; 3];
+                    g[i] = 2.0 * gap.dot(d[i]);
+                    g[j] = -2.0 * gap.dot(d[j]);
+                    *row = Vec3F64::from_array(g);
+                }
+                let jacobian = Mat3F64::from_cols(rows[0], rows[1], rows[2]).transpose();
+                if jacobian.determinant().abs() < 1e-12 {
+                    break;
+                }
+                let step = jacobian.inverse() * Vec3F64::from_array(r);
+                l = [l[0] - step.x, l[1] - step.y, l[2] - step.z];
+            }
+            let converged = residual(l).iter().all(|v| v.abs() < 1e-10);
+            let new = !found
+                .iter()
+                .any(|s| (0..3).all(|k| (s[k] - l[k]).abs() < 1e-6 * (1.0 + l[k])));
+            if converged && l.iter().all(|&v| v > 0.0) && new {
+                found.push(l);
+            }
+        }
+        let ours = gp3p(&matches);
+        let depths: Vec<[f64; 3]> = ours
+            .iter()
+            .map(|pose| std::array::from_fn(|k| (pose.transform_point(&x[k]) - o[k]).dot(d[k])))
+            .collect();
+        for s in &found {
+            assert!(
+                depths
+                    .iter()
+                    .any(|g| (0..3).all(|k| (g[k] - s[k]).abs() < 1e-6 * (1.0 + s[k]))),
+                "trial {trial}: depths {s:?} missing from {depths:?}"
+            );
+        }
+        solutions += found.len();
+        poses += ours.len();
+    }
+    println!("gp3p completeness: {solutions} multi-start solutions, all among {poses} poses");
+}
