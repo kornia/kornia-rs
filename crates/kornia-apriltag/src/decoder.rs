@@ -308,6 +308,9 @@ impl Detection {
     /// tag: origin at the centre, and on an upright tag seen from the front, x to the right,
     /// y down and z away from the viewer. The rotation therefore follows a tag that is turned.
     ///
+    /// The image points come from `quad.homography`, not from `quad.corners`, so editing
+    /// `quad.corners` does not change the pose.
+    ///
     /// # Arguments
     ///
     /// * `camera` — pinhole camera intrinsics (fx, fy, cx, cy).
