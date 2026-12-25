@@ -12,6 +12,7 @@ mod augmentations;
 mod ba;
 mod ba_affine;
 mod blur;
+mod bow;
 mod brightness;
 mod camera;
 mod canny;
@@ -576,6 +577,11 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_submodule(&features_mod)?;
 
+    let bow_mod = PyModule::new(py, "bow")?;
+    bow_mod.add_class::<bow::OrbVocabulary>()?;
+    bow_mod.add_class::<bow::BoW>()?;
+    m.add_submodule(&bow_mod)?;
+
     // Augmentations submodule
     let aug_mod = PyModule::new(py, "augmentations")?;
     aug_mod.add_class::<augmentations::PyColorJitter>()?;
@@ -698,6 +704,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),
         ("kornia_rs.features", &features_mod),
+        ("kornia_rs.bow", &bow_mod),
         ("kornia_rs.cpu", &cpu_mod),
         ("kornia_rs.segmentation", &seg_mod),
         ("kornia_rs.depth", &depth_mod),
