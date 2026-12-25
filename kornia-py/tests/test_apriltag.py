@@ -1,3 +1,4 @@
+import functools
 from pathlib import Path
 
 import kornia_rs as K
@@ -165,3 +166,48 @@ def test_estimate_pose():
 
     # The first pose should have a valid (non-negative, finite) error
     assert result[0].error >= 0
+
+
+@functools.lru_cache(maxsize=None)
+def _draw_turned_tag(turn, tilt):
+    """Draw the tag as a camera sees it; return the image and the tag's rotation.
+
+    The tag is turned clockwise in the image by `turn` degrees and then tilted by
+    `tilt` degrees about the camera's x axis. It is 0.1 m wide, 0.45 m away and on the
+    axis of a camera with a focal length of 500 px and its centre at (100, 100).
+    """
+    # 60x60 px, white outside the black border, which covers pixels 10 to 50.
+    tag = K.io.decode_image_png_u8(TAG36H11_TAG.read_bytes(), (60, 60), "mono")[..., 0]
+    a, b = np.radians([turn, tilt])
+    turned = [[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]]
+    tilted = [[1, 0, 0], [0, np.cos(b), -np.sin(b)], [0, np.sin(b), np.cos(b)]]
+    rotation = np.array(tilted) @ np.array(turned)
+
+    # Follow the ray of 4x4 samples in each pixel to the plane of the tag.
+    ray = ((np.arange(800) + 0.5) / 4 - 100) / 500
+    rays = np.stack(np.broadcast_arrays(ray, ray[:, None], 1.0))
+    camera_from_tag = np.column_stack([rotation[:, :2], [0, 0, 0.45]])
+    x, y, w = np.tensordot(np.linalg.inv(camera_from_tag), rays, axes=1)
+    col, row = (np.floor(p / w / 0.1 * 40 + 30).clip(0, 59).astype(int) for p in (x, y))
+    img = tag[row, col].reshape(200, 4, 200, 4).mean(axis=(1, 3))
+    return np.round(img).astype(np.uint8)[..., None], rotation
+
+
+@pytest.mark.skipif(
+    not TAG36H11_TAG.exists(),
+    reason="apriltag-imgs tag36h11 fixture not vendored in this checkout",
+)
+@pytest.mark.parametrize("tilt", [0, 40])
+@pytest.mark.parametrize("turn", [0, 60, 90, 180, 270])
+def test_estimate_pose_follows_a_turned_tag(turn, tilt):
+    img, rotation = _draw_turned_tag(turn, tilt)
+    config = K.apriltag.DecodeTagsConfig([TagFamilyKind("tag36_h11")])
+    decoder = K.apriltag.AprilTagDecoder(config, K.image.ImageSize(200, 200))
+    (detection,) = decoder.decode(img)
+    assert detection.id == 5
+
+    pose, _ = detection.estimate_pose(fx=500, fy=500, cx=100, cy=100, tag_size=0.1)
+    difference = np.reshape(pose.rotation, (3, 3)).T @ rotation
+    angle = np.degrees(np.arccos(np.clip((np.trace(difference) - 1) / 2, -1, 1)))
+    assert angle < 0.5
+    np.testing.assert_allclose(pose.translation, [0, 0, 0.45], atol=5e-4)

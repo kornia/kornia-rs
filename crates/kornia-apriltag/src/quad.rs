@@ -108,12 +108,15 @@ pub struct Quad {
     /// The four corners of the quadrilateral, in image coordinates.
     ///
     /// Order: `[Top-right, Bottom-right, Bottom-left, Top-left]` — clockwise in
-    /// image coordinates (y-down) starting from the top-right. `Detection::estimate_pose`
-    /// relies on this order.
+    /// image coordinates (y-down) starting from the top-right, whichever way the tag is
+    /// turned. For the image of a given corner of the tag, use [`Quad::homography_project`].
     pub corners: [kornia_algebra::Vec2F32; 4],
     /// Indicates whether the border is reversed (black border inside white border).
     pub reversed_border: bool,
     /// The 3x3 homography matrix mapping tag coordinates to image coordinates.
+    ///
+    /// In a [`Detection`](crate::decoder::Detection) it follows the decoded orientation:
+    /// `(-1, -1)` is the top-left corner of the upright tag and `(1, 1)` its bottom-right one.
     pub homography: Mat3F32,
 }
 
