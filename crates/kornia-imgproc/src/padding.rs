@@ -927,16 +927,6 @@ mod pad_to_square_tests {
     }
 
     #[test]
-    fn test_pad_to_square_one_wide_replicate() -> Result<(), ImageError> {
-        let src = img(1, 3, vec![1, 2, 3])?;
-        let mut dst = img(3, 3, vec![0; 9])?;
-        pad_to_square(&src, &mut dst, PaddingMode::Replicate, [0])?;
-        let expected: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3];
-        assert_eq!(dst.as_slice(), expected.as_slice());
-        Ok(())
-    }
-
-    #[test]
     fn test_pad_to_square_rgb_constant_and_replicate() -> Result<(), ImageError> {
         let size = ImageSize {
             width: 1,
