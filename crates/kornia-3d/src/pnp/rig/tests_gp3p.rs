@@ -1,0 +1,435 @@
+//! Tests of [`gp3p`] and [`ransac_gp3p`] on synthetic rigs.
+
+use super::*;
+use crate::pnp::p3p::solve_p3p_multi;
+use kornia_algebra::{Mat3AF32, Vec2F32, SO3F64};
+use rand::{rngs::ChaCha12Rng, RngExt, SeedableRng};
+use std::f64::consts::PI;
+
+const FX: f64 = 500.0;
+
+fn unit(rng: &mut ChaCha12Rng) -> Vec3F64 {
+    loop {
+        let v = Vec3F64::new(
+            rng.random_range(-1.0..1.0),
+            rng.random_range(-1.0..1.0),
+            rng.random_range(-1.0..1.0),
+        );
+        if (0.01..=1.0).contains(&v.length()) {
+            return v.normalize();
+        }
+    }
+}
+
+fn rotation(rng: &mut ChaCha12Rng) -> Mat3F64 {
+    SO3F64::exp(unit(rng) * rng.random_range(0.0..PI)).matrix()
+}
+
+/// A random world-to-rig pose.
+fn random_pose(rng: &mut ChaCha12Rng) -> Pose3d {
+    let translation = unit(rng) * rng.random_range(0.0..5.0);
+    Pose3d::new(rotation(rng), translation)
+}
+
+/// `T_rig_camera` of `n` cameras turned anywhere, 5 to 50 cm from the rig origin.
+fn random_rig(rng: &mut ChaCha12Rng, n: usize) -> Vec<Pose3d> {
+    (0..n)
+        .map(|_| {
+            let centre = unit(rng) * rng.random_range(0.05..0.5);
+            Pose3d::new(rotation(rng), centre)
+        })
+        .collect()
+}
+
+/// A camera-frame point in a 77° field of view, 1 to 10 m away.
+fn point_in_view(rng: &mut ChaCha12Rng) -> Vec3F64 {
+    let depth = rng.random_range(1.0..10.0);
+    Vec3F64::new(
+        rng.random_range(-0.8..0.8),
+        rng.random_range(-0.8..0.8),
+        1.0,
+    ) * depth
+}
+
+/// The match of a point at `p_camera` in the camera `T_rig_camera` of a rig at `truth`.
+fn observe(truth: &Pose3d, rig_from_camera: &Pose3d, p_camera: Vec3F64) -> RayMatch {
+    RayMatch {
+        ray: Ray {
+            origin: rig_from_camera.translation,
+            direction: rig_from_camera.rotation * p_camera.normalize(),
+        },
+        axis: rig_from_camera.rotation * Vec3F64::new(0.0, 0.0, 1.0),
+        point_world: truth
+            .inverse()
+            .transform_point(&rig_from_camera.transform_point(&p_camera)),
+        pixel_scale: FX,
+    }
+}
+
+fn pose_error(a: &Pose3d, b: &Pose3d) -> (f64, f64) {
+    let turn = SO3F64::from_matrix(&(a.rotation * b.rotation.transpose()))
+        .log()
+        .length();
+    (turn, (a.translation - b.translation).length())
+}
+
+fn closest(poses: &[Pose3d], target: &Pose3d) -> (f64, f64) {
+    poses
+        .iter()
+        .map(|p| pose_error(p, target))
+        .min_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)))
+        .unwrap_or((f64::INFINITY, f64::INFINITY))
+}
+
+/// Whether `pose` is a rotation with every world point on its ray, in front of
+/// the origin: what every pose of [`gp3p`] must satisfy, consistent data or not.
+fn puts_points_on_rays(pose: &Pose3d, matches: &[RayMatch; 3]) -> bool {
+    let r = pose.rotation;
+    let rotation = (r * r.transpose() - Mat3F64::IDENTITY)
+        .to_cols_array()
+        .iter()
+        .all(|v| v.abs() < 1e-9)
+        && (r.determinant() - 1.0).abs() < 1e-9;
+    rotation
+        && matches.iter().all(|m| {
+            let p = pose.transform_point(&m.point_world) - m.ray.origin;
+            let d = m.ray.direction.normalize();
+            let along = p.dot(d);
+            along > 0.0 && (p - d * along).length() <= 1e-6 * (1.0 + p.length())
+        })
+}
+
+/// Noise-free triples over rigs of 2 to 4 cameras, each ray from a random
+/// camera: one of the poses is the true one, every pose fits the three rays.
+#[test]
+fn gp3p_recovers_the_pose_on_random_rigs() {
+    let mut rng = ChaCha12Rng::seed_from_u64(1477);
+    let trials = 1000;
+    let (mut found, mut max_turn, mut max_shift, mut most_poses) = (0, 0.0f64, 0.0f64, 0);
+    let mut cross_camera = 0;
+    for trial in 0..trials {
+        let cameras = rng.random_range(2..=4);
+        let rig = random_rig(&mut rng, cameras);
+        let truth = random_pose(&mut rng);
+        let cameras: [usize; 3] = std::array::from_fn(|_| rng.random_range(0..rig.len()));
+        cross_camera += usize::from(cameras[0] != cameras[1] || cameras[0] != cameras[2]);
+        let matches = cameras.map(|c| observe(&truth, &rig[c], point_in_view(&mut rng)));
+        let poses = gp3p(&matches);
+        assert!(
+            poses.iter().all(|pose| puts_points_on_rays(pose, &matches)),
+            "trial {trial}: {poses:?}"
+        );
+        let (turn, shift) = closest(&poses, &truth);
+        found += usize::from(turn < 1e-9 && shift < 1e-9);
+        max_turn = max_turn.max(turn);
+        max_shift = max_shift.max(shift);
+        most_poses = most_poses.max(poses.len());
+    }
+    println!(
+        "gp3p random rigs: {found}/{trials} within 1e-9 ({cross_camera} across cameras), \
+         max error {max_turn:.2e} rad, {max_shift:.2e} m, at most {most_poses} poses"
+    );
+    assert!(most_poses <= 8);
+    assert!(
+        max_turn < 1e-8 && max_shift < 1e-8,
+        "{max_turn} rad, {max_shift} m"
+    );
+    assert!(found >= trials * 99 / 100, "{found} of {trials}");
+}
+
+/// Three rays of one off-centre camera: the poses are those of the lifted AP3P
+/// and of P3P in the camera (both in `f32`, hence the tolerance). Near a double
+/// root gP3P can also return the second of two solutions about 1e-6 apart,
+/// which the `f32` solvers return as one.
+#[test]
+fn gp3p_agrees_with_p3p_on_one_camera() {
+    let mut rng = ChaCha12Rng::seed_from_u64(3);
+    let trials = 300;
+    let (mut same_count, mut max_error) = (0, 0.0f64);
+    for trial in 0..trials {
+        let camera = random_rig(&mut rng, 1)[0];
+        let truth = random_pose(&mut rng);
+        let p_camera: [Vec3F64; 3] = std::array::from_fn(|_| point_in_view(&mut rng));
+        let matches = p_camera.map(|p| observe(&truth, &camera, p));
+        let ours = gp3p(&matches);
+        let (turn, shift) = closest(&ours, &truth);
+        assert!(
+            turn < 1e-9 && shift < 1e-9,
+            "trial {trial}: {turn} rad, {shift} m"
+        );
+
+        let world = matches.map(|m| m.point_world.as_vec3af32());
+        let image = p_camera.map(|p| Vec2F32::new((p.x / p.z) as f32, (p.y / p.z) as f32));
+        let p3p: Vec<Pose3d> = solve_p3p_multi(&world, &image, &Mat3AF32::IDENTITY)
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let (r, t) = (Mat3F64::from(s.rotation), Vec3F64::from(s.translation));
+                // Rig from camera after world to camera.
+                Pose3d::new(
+                    camera.rotation * r,
+                    camera.rotation * t + camera.translation,
+                )
+            })
+            .collect();
+        for other in p3p.iter().chain(&ap3p_lifted(&matches)) {
+            let (turn, shift) = closest(&ours, other);
+            max_error = max_error.max(turn).max(shift);
+            assert!(
+                turn < 1e-3 && shift < 1e-3,
+                "trial {trial}: {turn} rad, {shift} m"
+            );
+        }
+        same_count += usize::from(ours.len() == p3p.len());
+    }
+    println!(
+        "gp3p on one camera: as many poses as P3P in {same_count}/{trials}, \
+         max distance to a P3P or lifted AP3P pose {max_error:.2e}"
+    );
+    assert!(same_count >= trials * 98 / 100, "{same_count} of {trials}");
+}
+
+/// Two rays of one camera and one of another, in millimetres instead of
+/// metres: the result does not depend on units.
+#[test]
+fn gp3p_does_not_depend_on_units() {
+    let mut rng = ChaCha12Rng::seed_from_u64(5);
+    let rig = random_rig(&mut rng, 2);
+    let truth = random_pose(&mut rng);
+    let metres = [0, 0, 1].map(|c| observe(&truth, &rig[c], point_in_view(&mut rng)));
+    let millimetres = metres.map(|mut m| {
+        m.ray.origin *= 1000.0;
+        m.point_world *= 1000.0;
+        m
+    });
+    let truth_mm = Pose3d::new(truth.rotation, truth.translation * 1000.0);
+    let (turn, shift) = closest(&gp3p(&millimetres), &truth_mm);
+    assert!(turn < 1e-9 && shift < 1e-6, "{turn} rad, {shift} mm");
+}
+
+/// Rays of the cameras of `rig`, the first `parallel` of them turned like camera 0
+/// and looking along one direction.
+fn parallel_rays(truth: &Pose3d, rig: &[Pose3d], parallel: usize) -> [RayMatch; 3] {
+    std::array::from_fn(|c| {
+        let p = Vec3F64::new(0.1, -0.2, 1.0) * (3.0 + c as f64);
+        if c < parallel {
+            observe(truth, &Pose3d::new(rig[0].rotation, rig[c].translation), p)
+        } else {
+            observe(truth, &rig[c], Vec3F64::new(0.3, 0.1, 1.0) * 4.0)
+        }
+    })
+}
+
+/// Degenerate or broken input gives no pose, or only poses that fit, never a
+/// panic or a NaN.
+#[test]
+fn gp3p_degenerate_input_gives_no_pose() {
+    let mut rng = ChaCha12Rng::seed_from_u64(7);
+    let rig = random_rig(&mut rng, 3);
+    let truth = random_pose(&mut rng);
+    let good: [RayMatch; 3] =
+        std::array::from_fn(|c| observe(&truth, &rig[c], point_in_view(&mut rng)));
+    let edit = |k: usize, f: &dyn Fn(&mut RayMatch)| {
+        let mut m = good;
+        f(&mut m[k]);
+        m
+    };
+    let collinear = edit(2, &|m| {
+        m.point_world = good[0].point_world * 2.0 - good[1].point_world;
+    });
+    let coincident = edit(2, &|m| m.point_world = good[0].point_world);
+    let cases = [
+        ("collinear points", collinear),
+        ("coincident points", coincident),
+        ("one match three times", [good[0]; 3]),
+        (
+            "zero direction",
+            edit(1, &|m| m.ray.direction = Vec3F64::ZERO),
+        ),
+        ("NaN point", edit(0, &|m| m.point_world.y = f64::NAN)),
+        (
+            "infinite origin",
+            edit(2, &|m| m.ray.origin.x = f64::INFINITY),
+        ),
+        ("NaN direction", edit(1, &|m| m.ray.direction.z = f64::NAN)),
+        ("overflowing point", edit(0, &|m| m.point_world.x = 1e300)),
+        // Any shift along the rays keeps the points on them.
+        ("three parallel rays", parallel_rays(&truth, &rig, 3)),
+    ];
+    for (label, matches) in cases {
+        assert!(gp3p(&matches).is_empty(), "{label}");
+    }
+    // Two rays on one line, or two parallel rays, still fix the pose.
+    let p = point_in_view(&mut rng);
+    let same_ray = [
+        observe(&truth, &rig[0], p),
+        observe(&truth, &rig[0], p * 1.7),
+        observe(&truth, &rig[1], point_in_view(&mut rng)),
+    ];
+    let two_parallel = parallel_rays(&truth, &rig, 2);
+    for (label, matches) in [("same ray", same_ray), ("two parallel rays", two_parallel)] {
+        let poses = gp3p(&matches);
+        assert!(poses.iter().all(|pose| puts_points_on_rays(pose, &matches)));
+        let (turn, shift) = closest(&poses, &truth);
+        assert!(
+            turn < 1e-8 && shift < 1e-8,
+            "{label}: {turn} rad, {shift} m"
+        );
+    }
+}
+
+/// Unrelated rays and points: whatever comes back is a solution.
+#[test]
+fn gp3p_poses_on_random_input_are_solutions() {
+    let mut rng = ChaCha12Rng::seed_from_u64(11);
+    let mut poses = 0;
+    for _ in 0..20_000 {
+        let matches: [RayMatch; 3] = std::array::from_fn(|_| RayMatch {
+            ray: Ray {
+                origin: unit(&mut rng) * rng.random_range(0.0..1.0),
+                direction: unit(&mut rng),
+            },
+            axis: Vec3F64::new(0.0, 0.0, 1.0),
+            point_world: unit(&mut rng) * rng.random_range(0.0..5.0),
+            pixel_scale: FX,
+        });
+        let found = gp3p(&matches);
+        assert!(found.len() <= 8);
+        assert!(
+            found.iter().all(|pose| puts_points_on_rays(pose, &matches)),
+            "{matches:?}: {found:?}"
+        );
+        poses += found.len();
+    }
+    println!("gp3p on random input: {poses} poses over 20000 triples, all solutions");
+}
+
+/// A sample of the standard normal distribution.
+fn gaussian(rng: &mut ChaCha12Rng) -> f64 {
+    let radius = (-2.0 * rng.random_range(f64::MIN_POSITIVE..1.0).ln()).sqrt();
+    radius * rng.random_range(-PI..PI).cos()
+}
+
+/// `n` matches spread over the cameras of `rig`, `noise_px` of pixel noise on
+/// the inliers; the outliers (every match `i` with `outlier(i)`) look in a
+/// random direction at least 20 px off the truth.
+fn rig_scene(
+    rng: &mut ChaCha12Rng,
+    rig: &[Pose3d],
+    truth: &Pose3d,
+    n: usize,
+    noise_px: f64,
+    outlier: impl Fn(usize) -> bool,
+) -> Vec<RayMatch> {
+    (0..n)
+        .map(|i| {
+            let camera = &rig[i % rig.len()];
+            let p = point_in_view(rng);
+            let mut m = observe(truth, camera, p);
+            let observed = if outlier(i) {
+                loop {
+                    let q = point_in_view(rng);
+                    let o = RayMatch {
+                        ray: Ray {
+                            direction: camera.rotation * q.normalize(),
+                            ..m.ray
+                        },
+                        ..m
+                    };
+                    if ray_residual_sq(truth, &o) > 400.0 {
+                        break q;
+                    }
+                }
+            } else {
+                let z = p.z;
+                p + Vec3F64::new(gaussian(rng), gaussian(rng), 0.0) * (noise_px * z / FX)
+            };
+            m.ray.direction = camera.rotation * observed.normalize();
+            m
+        })
+        .collect()
+}
+
+/// 200 matches over three cameras, 40 % outliers, 1 px noise: the pose and
+/// the inliers come back on every seed.
+#[test]
+fn ransac_gp3p_finds_the_pose_among_outliers_and_noise() {
+    let mut rng = ChaCha12Rng::seed_from_u64(13);
+    let (mut worst_turn, mut worst_shift, mut worst_recall, mut false_inliers) =
+        (0.0f64, 0.0f64, 1.0f64, 0);
+    let seeds = 20;
+    for seed in 0..seeds {
+        let rig = random_rig(&mut rng, 3);
+        let truth = random_pose(&mut rng);
+        let outlier = |i: usize| i % 5 < 2;
+        let matches = rig_scene(&mut rng, &rig, &truth, 200, 1.0, outlier);
+        let result = ransac_gp3p(&matches, 4.0, 1000, seed).unwrap().unwrap();
+        let (turn, shift) = pose_error(&result.pose_world_to_rig, &truth);
+        worst_turn = worst_turn.max(turn);
+        worst_shift = worst_shift.max(shift);
+        let kept = (0..200)
+            .filter(|&i| !outlier(i) && result.inliers[i])
+            .count();
+        worst_recall = worst_recall.min(kept as f64 / 120.0);
+        false_inliers += (0..200)
+            .filter(|&i| outlier(i) && result.inliers[i])
+            .count();
+    }
+    println!(
+        "ransac_gp3p, 200 matches, 40 % outliers, 1 px noise, {seeds} seeds: worst error \
+         {:.3}° and {:.1} mm, worst inlier recall {:.1} %, {false_inliers} outliers kept",
+        worst_turn.to_degrees(),
+        worst_shift * 1e3,
+        worst_recall * 100.0
+    );
+    assert!(worst_turn.to_degrees() < 0.5 && worst_shift < 0.05);
+    assert!(worst_recall > 0.85);
+    assert_eq!(false_inliers, 0);
+}
+
+/// Noise-free with half the matches wrong: the exact pose and inlier mask, the
+/// same on every run with one seed.
+#[test]
+fn ransac_gp3p_is_exact_and_deterministic_without_noise() {
+    let mut rng = ChaCha12Rng::seed_from_u64(17);
+    let rig = random_rig(&mut rng, 4);
+    let truth = random_pose(&mut rng);
+    let matches = rig_scene(&mut rng, &rig, &truth, 60, 0.0, |i| i % 2 == 1);
+    let result = ransac_gp3p(&matches, 1.0, 1000, 5).unwrap().unwrap();
+    let (turn, shift) = pose_error(&result.pose_world_to_rig, &truth);
+    assert!(turn < 1e-9 && shift < 1e-9, "{turn} rad, {shift} m");
+    for (i, &inlier) in result.inliers.iter().enumerate() {
+        assert_eq!(inlier, i % 2 == 0, "match {i}");
+    }
+    let again = ransac_gp3p(&matches, 1.0, 1000, 5).unwrap().unwrap();
+    assert_eq!(again.inliers, result.inliers);
+    assert_eq!(
+        again.pose_world_to_rig.translation,
+        result.pose_world_to_rig.translation
+    );
+}
+
+#[test]
+fn ransac_gp3p_rejects_bad_arguments() {
+    let mut rng = ChaCha12Rng::seed_from_u64(19);
+    let rig = random_rig(&mut rng, 2);
+    let truth = random_pose(&mut rng);
+    let matches = rig_scene(&mut rng, &rig, &truth, 6, 0.0, |_| false);
+    for threshold in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(
+                ransac_gp3p(&matches, threshold, 10, 0),
+                Err(PnPError::InvalidInput(_))
+            ),
+            "{threshold}"
+        );
+    }
+    assert!(matches!(
+        ransac_gp3p(&matches[..2], 1.0, 10, 0),
+        Err(PnPError::InsufficientCorrespondences {
+            required: 3,
+            actual: 2
+        })
+    ));
+    assert!(ransac_gp3p(&matches, 1.0, 0, 0).unwrap().is_none());
+}
