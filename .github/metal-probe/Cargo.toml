@@ -1,0 +1,16 @@
+[package]
+name = "metal-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation", "MTLBuffer", "MTLCommandBuffer",
+    "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder",
+    "MTLComputePipeline", "MTLDevice", "MTLLibrary", "MTLResource", "MTLTypes",
+] }
