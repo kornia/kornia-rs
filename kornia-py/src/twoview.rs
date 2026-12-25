@@ -541,7 +541,11 @@ impl PyNoopRefiner {
 ///     homography_min_inliers: required inliers to accept H. Default 15.
 ///         The H arm refits its inliers, as in Rust.
 ///     homography_inlier_ratio: prefer H when
-///         `H_inliers > ratio * epipolar_inliers`. Default 0.8.
+///         `H_inliers > ratio * epipolar_inliers`. Below that, H can still win
+///         if there is an epipolar pose, it explains less than 95 % of the
+///         epipolar inliers, and H's pose explains more matches. A non-finite
+///         ratio, such as `float("inf")`, turns H off, and with it the test for
+///         a camera that only turns. Default 0.8.
 ///     min_parallax_deg: triangulation-time parallax floor. Default 1.0.
 ///     seed: RNG seed for the **homography RANSAC arm only**. Default 0;
 ///         `None` draws a random one. The epipolar
@@ -645,7 +649,10 @@ impl PyTwoViewEstimator {
     ///     points.
     ///
     /// Raises:
-    ///     ValueError: bad shapes, non-contiguous arrays, or RANSAC failure.
+    ///     ValueError: bad shapes, non-contiguous arrays, RANSAC failure, an
+    ///         ambiguous pose, or a camera that only turned ("The camera only
+    ///         turned or moved too little …"; not tested when H is off or not
+    ///         found).
     #[pyo3(signature = (pts1, pts2, k1, k2 = None))]
     fn estimate(
         &self,
@@ -678,7 +685,11 @@ impl PyTwoViewEstimator {
 ///     min_inliers_f / min_inliers_h: required inliers to accept each model.
 ///         Default 15 each. Both arms run LO-RANSAC, as in Rust.
 ///     homography_inlier_ratio: prefer H when
-///         `H_inliers > homography_inlier_ratio * F_inliers`. Default 0.8.
+///         `H_inliers > homography_inlier_ratio * F_inliers`. Below that, H can
+///         still win if F has a pose, it explains less than 95 % of F's inliers,
+///         and H's pose explains more matches. A non-finite ratio, such as
+///         `float("inf")`, turns H off, and with it the test for a camera that
+///         only turns. Default 0.8.
 ///     min_parallax_deg: minimum parallax for triangulation. Default 1.0.
 ///     seed: RNG seed. Default 0; `None` draws a random one.
 ///     solver: epipolar solver — `"fundamental_7pt"` (default; fewest draws),
@@ -698,7 +709,9 @@ impl PyTwoViewEstimator {
 ///     `TwoViewPose` with rotation, unit translation direction, inlier mask,
 ///     triangulated inlier 3D points, and the selected model matrix.
 ///
-/// Raises ValueError on bad shapes, unknown `solver`/`refine` value, or RANSAC failure.
+/// Raises ValueError on bad shapes, unknown `solver`/`refine` value, RANSAC
+/// failure, an ambiguous pose, or a camera that only turned ("The camera only
+/// turned or moved too little …"; not tested when H is off or not found).
 #[pyfunction(name = "two_view_estimate")]
 #[pyo3(
     text_signature = "(pts1, pts2, k1, k2=None, ransac_threshold=0.5, max_iterations=1000, min_inliers_f=15, min_inliers_h=15, homography_inlier_ratio=0.8, min_parallax_deg=1.0, seed=0, solver='fundamental_7pt', refine='lm', *, homography_threshold=1.0, homography_max_iterations=2000, confidence=0.999999)"
