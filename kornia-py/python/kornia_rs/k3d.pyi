@@ -116,6 +116,35 @@ class Camera:
 
     def unproject(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
 
+class StereoMatches:
+    @property
+    def u_right(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def depth(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def right_idx(self) -> npt.NDArray[np.int32]: ...
+
+
+class StereoMatcher:
+    def __init__(
+        self,
+        fx: float,
+        baseline: float,
+        *,
+        max_hamming: int = 75,
+        row_band: float = 2.0,
+        min_disparity: float = 0.0,
+        max_disparity: Optional[float] = None,
+    ) -> None: ...
+    def match(
+        self,
+        left_xy: npt.NDArray[np.float32],
+        left_desc: npt.NDArray[np.uint8],
+        right_xy: npt.NDArray[np.float32],
+        right_desc: npt.NDArray[np.uint8],
+    ) -> StereoMatches: ...
+
+
 class AffineBaResult:
     @property
     def cameras(self) -> npt.NDArray[np.float64]: ...

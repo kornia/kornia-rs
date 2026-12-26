@@ -49,6 +49,7 @@ mod resize;
 mod sampling;
 mod segmentation;
 mod sift;
+mod stereo_matcher;
 mod tsdf;
 mod twoview;
 mod warp;
@@ -636,6 +637,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &k3d_mod
     )?)?;
     k3d_mod.add_function(wrap_pyfunction!(pgo::pose_graph_optimize_py, &k3d_mod)?)?;
+    k3d_mod.add_class::<stereo_matcher::PyStereoMatches>()?;
+    k3d_mod.add_class::<stereo_matcher::PyStereoMatcher>()?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;
