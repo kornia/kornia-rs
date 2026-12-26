@@ -23,10 +23,10 @@
 //! allocator/device type parameter; instead [`TensorStorage`](storage::TensorStorage) carries:
 //!
 //! - an `owner: Box<dyn `[`MemoryResource`](resource::MemoryResource)`>` — the single source of
-//!   truth that frees the buffer on `Drop` and reports its [`MemoryDomain`](resource::MemoryDomain):
+//!   truth that frees the buffer on `Drop` and reports its [`Backend`] and [`MemoryDomain`]:
 //!   - [`Host`](resource::MemoryDomain::Host) — kornia- or foreign-owned CPU memory,
-//!   - [`Device { id }`](resource::MemoryDomain::Device) — CUDA device memory,
-//!   - [`Unified { id }`](resource::MemoryDomain::Unified) — CUDA managed/unified memory;
+//!   - [`Device { id }`](resource::MemoryDomain::Device) — device-only memory,
+//!   - [`Unified { id }`](resource::MemoryDomain::Unified) — memory accessible to both host and device.
 //! - an [`AllocHandle`] (`Arc<dyn `[`TensorAllocator`]`>`) — a cheap, reference-counted runtime
 //!   handle propagated to derived tensors (`cast`, `map`, `as_contiguous`, …). It is an **advisory
 //!   tag**: host buffers are currently allocated through the global allocator (via `Vec`), so the
@@ -225,7 +225,7 @@ pub use crate::ops::{
     apply_binary, apply_binary_inplace, apply_unary, apply_unary_inplace, reduce, BinaryOp,
     OpsError, ReduceOp, UnaryOp,
 };
-pub use crate::resource::{ForeignResource, HostResource, MemoryDomain, MemoryResource};
+pub use crate::resource::{Backend, ForeignResource, HostResource, MemoryDomain, MemoryResource};
 // Keep backward-compatible re-export: `use kornia_tensor::storage::MemoryDomain` still resolves
 // because storage.rs now re-exports from resource.
 pub(crate) use crate::tensor::get_strides_from_shape;

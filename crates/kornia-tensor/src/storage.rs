@@ -4,9 +4,7 @@ use core::{alloc::Layout, marker::PhantomData, ptr::NonNull};
 use crate::allocator::AllocHandle;
 use crate::resource::{ForeignResource, HostResource, MemoryResource};
 
-// MemoryDomain is now defined in `resource` and re-exported from there.
-// This re-export keeps all `storage::MemoryDomain` use-sites working unchanged.
-pub use crate::resource::MemoryDomain;
+pub use crate::resource::{Backend, MemoryDomain};
 
 /// Low-level memory buffer for tensor data.
 ///
@@ -86,6 +84,19 @@ impl<T> TensorStorage<T> {
     #[inline]
     pub fn domain(&self) -> MemoryDomain {
         self.owner.domain()
+    }
+
+    /// Returns the backend reported by the resource that owns this storage.
+    ///
+    /// ```rust
+    /// use kornia_tensor::{host_alloc, storage::TensorStorage, Backend};
+    ///
+    /// let storage = TensorStorage::from_vec(vec![1u8, 2], host_alloc());
+    /// assert_eq!(storage.backend(), Backend::Host);
+    /// ```
+    #[inline]
+    pub fn backend(&self) -> Backend {
+        self.owner.backend()
     }
 
     /// Returns the device id for this storage (0 for host; CUDA device id for Device/Unified).
@@ -519,7 +530,7 @@ impl<T: Clone> Clone for TensorStorage<T> {
 #[cfg(test)]
 mod tests {
 
-    use super::TensorStorage;
+    use super::{Backend, TensorStorage};
     use crate::allocator::{host_alloc, TensorAllocatorError};
     use crate::resource::{ForeignResource, HostResource, MemoryDomain, MemoryResource};
     use crate::TensorAllocator;
@@ -573,6 +584,13 @@ mod tests {
             alloc: host_alloc(),
             _marker: PhantomData,
         }
+    }
+
+    #[test]
+    fn storage_reports_resource_backend() {
+        let host = TensorStorage::from_vec(vec![1u8], host_alloc());
+        assert_eq!(host.backend(), Backend::Host);
+        assert_eq!(make_device_storage().backend(), Backend::Cuda);
     }
 
     #[test]
