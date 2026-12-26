@@ -17,7 +17,8 @@ pub enum CalibError {
     #[error("apriltag pose estimation failed: {0}")]
     TagPose(#[from] PlanarPoseError),
 
-    /// The bundle adjustment solve failed.
+    /// The bundle adjustment solve failed, or [`crate::reconstruct`] got an input that it cannot
+    /// solve with.
     #[error("bundle adjustment failed: {0}")]
     BundleAdjust(String),
 
