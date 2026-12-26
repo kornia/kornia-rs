@@ -1277,8 +1277,13 @@ fn sparse_llt_solve(
 /// Poses and landmarks are recentered on a scene reference point in `f64`
 /// before the `f32` solve. Camera-frame depths keep their original units.
 ///
-/// Respects the `fixed_pose` and `fixed_point` flags on each observation, and honours
-/// `BaParams::robust` (IRLS: residual and Jacobian rows are scaled by √ρ'(s), while the
+/// A pose or point is held fixed when every observation of it sets `fixed_pose` or `fixed_point`.
+/// If one observation leaves it free, it is optimised against all of its observations.
+/// [`crate::ba::bundle_adjust`] instead lets each flagged observation use the initial value of the
+/// pose or point, so give all observations of one pose or point the same flag. With every pose
+/// fixed, only the points and any free intrinsics are refined.
+///
+/// Honours `BaParams::robust` (IRLS: residual and Jacobian rows are scaled by √ρ'(s), while the
 /// accept test compares the true robust cost ½ρ(s)), plus `max_iterations`,
 /// `initial_lambda` and `cost_tolerance`.
 ///
@@ -1319,7 +1324,8 @@ fn sparse_llt_solve(
 ///
 /// # Errors
 ///
-/// Returns [`SchurBaError::NoFreeVariables`] if every pose and point is fixed,
+/// Returns [`SchurBaError::NoFreeVariables`] if every pose and point is fixed and no intrinsic is
+/// being refined, or if no observation has valid indices,
 /// [`SchurBaError::CholeskyFailed`] if the reduced camera system stays non-factorable after the
 /// damping has been escalated past its limit, and [`SchurBaError::Ba`] for setup errors raised
 /// by the shared bundle-adjustment layer.
@@ -1470,10 +1476,12 @@ fn bundle_adjust_schur_impl(
     // Index map: which poses / points are touched by any free observation.
     let mut pose_is_free = vec![false; p_total];
     let mut point_is_free = vec![false; n_total];
+    let mut any_observation = false;
     for obs in observations {
         if obs.pose_idx >= p_total || obs.point_idx >= n_total {
             continue;
         }
+        any_observation = true;
         if !obs.fixed_pose {
             pose_is_free[obs.pose_idx] = true;
         }
@@ -1506,7 +1514,8 @@ fn bundle_adjust_schur_impl(
     let n_free_poses = pose_local.iter().filter(|&&x| x >= 0).count();
     let n_free_points = point_local.iter().filter(|&&x| x >= 0).count();
 
-    if n_free_poses == 0 {
+    // Shared intrinsics are free variables only when some observation constrains them.
+    if n_free_poses == 0 && n_free_points == 0 && (q == 0 || !any_observation) {
         return Err(SchurBaError::NoFreeVariables);
     }
 
@@ -2173,6 +2182,7 @@ fn bundle_adjust_schur_impl(
         }
 
         // ── Build M (6Pf × 6Pf) + m (6Pf) ───────────────────────────────
+        // `dim` is 0 when every pose is fixed; points and intrinsics still take their steps below.
         let dim = n_free_poses * 6;
         // 117 MB at P = 637, allocated and zeroed EVERY LM iteration. The sparse path never touches
         // it, so it is a 0×0 stub there; `Mat` has no null state, and the branches below never index
