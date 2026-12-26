@@ -271,13 +271,13 @@ fn build_robust_loss(params: &LMRefineParams) -> Result<Option<Arc<dyn RobustLos
     let loss: Arc<dyn RobustLoss> = match params.robust {
         RobustKernelKind::Identity => unreachable!("handled above"),
         RobustKernelKind::Huber => Arc::new(HuberLoss::new(delta).map_err(|e| {
-            PnPError::SvdFailed(format!("Invalid Huber robust loss parameters: {e}"))
+            PnPError::InvalidInput(format!("Invalid Huber robust loss parameters: {e}"))
         })?),
         RobustKernelKind::Cauchy => Arc::new(CauchyLoss::new(delta).map_err(|e| {
-            PnPError::SvdFailed(format!("Invalid Cauchy robust loss parameters: {e}"))
+            PnPError::InvalidInput(format!("Invalid Cauchy robust loss parameters: {e}"))
         })?),
         RobustKernelKind::Tukey => {
-            return Err(PnPError::SvdFailed(
+            return Err(PnPError::InvalidInput(
                 "Tukey robust kernel is not supported for LM pose refinement".to_string(),
             ));
         }
@@ -425,10 +425,11 @@ fn median(values: &mut [f32]) -> f32 {
 /// # Errors
 ///
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
-/// [`PnPError::InsufficientCorrespondences`] for fewer than 3 points, [`PnPError::InvalidInput`]
-/// if a world point or the initial pose is not finite or most points sit on the initial camera,
-/// and [`PnPError::SvdFailed`] if the robust loss is invalid or not supported, or the
-/// optimization fails.
+/// or [`PnPError::InsufficientCorrespondences`] for fewer than 3 points.
+/// Returns [`PnPError::InvalidInput`] if a world point or the initial pose is not finite
+/// or most points sit on the initial camera. With a finite `robust_scale_sq`, this error
+/// also covers Tukey and non-positive scales for Huber or Cauchy.
+/// Returns [`PnPError::SvdFailed`] if the optimization fails.
 pub fn refine_pose_lm(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
@@ -840,6 +841,40 @@ mod tests {
             result,
             Err(PnPError::InsufficientCorrespondences { .. })
         ));
+    }
+
+    #[test]
+    fn invalid_robust_loss_is_invalid_input() {
+        let image = [
+            Vec2F32::ZERO,
+            Vec2F32::new(1.0, 0.0),
+            Vec2F32::new(0.0, 1.0),
+        ];
+        let world = image.map(|p| Vec3AF32::new(p.x, p.y, 1.0));
+        for (robust, robust_scale_sq) in [
+            (RobustKernelKind::Tukey, 1.0),
+            (RobustKernelKind::Huber, 0.0),
+            (RobustKernelKind::Cauchy, -1.0),
+        ] {
+            let params = LMRefineParams {
+                robust,
+                robust_scale_sq,
+                ..LMRefineParams::default()
+            };
+            let result = refine_pose_lm(
+                &world,
+                &image,
+                &Mat3AF32::IDENTITY,
+                &Mat3AF32::IDENTITY,
+                &Vec3AF32::ZERO,
+                None,
+                &params,
+            );
+            assert!(
+                matches!(result, Err(PnPError::InvalidInput(_))),
+                "{params:?}: {result:?}"
+            );
+        }
     }
 
     /// Point `i` (0..27) of the 3×3×3 grid filling [-1, 1]³.

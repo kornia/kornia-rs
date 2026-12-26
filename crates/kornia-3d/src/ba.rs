@@ -1480,6 +1480,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tukey_falls_back_to_cauchy() -> Result<(), BaError> {
+        let poses = [
+            Pose3d::IDENTITY,
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.5, 0.0, 0.0)),
+        ];
+        let points = [Vec3F64::new(0.0, 0.0, 5.0)];
+        // The second view is 30 px off vertically, well beyond the 2 px loss scale.
+        let observations = [
+            BaObservation {
+                fixed_pose: true,
+                pixel: [320.0, 240.0],
+                ..BaObservation::default()
+            },
+            BaObservation {
+                pose_idx: 1,
+                fixed_pose: true,
+                pixel: [400.0, 270.0],
+                ..BaObservation::default()
+            },
+        ];
+        let solve = |robust| {
+            let params = BaParams {
+                robust,
+                robust_scale_sq: 4.0,
+                ..BaParams::default()
+            };
+            bundle_adjust(&poses, &points, &observations, &test_camera(), &params)
+        };
+        let cauchy = solve(RobustKernelKind::Cauchy)?;
+        let tukey = solve(RobustKernelKind::Tukey)?;
+        let l2 = solve(RobustKernelKind::Identity)?;
+        assert!(cauchy.points[0].y.abs() < l2.points[0].y.abs());
+        assert_eq!(tukey.points, cauchy.points);
+        assert_eq!(tukey.final_cost, cauchy.final_cost);
+        Ok(())
+    }
+
     /// Pose-only BA with 1 px noise and default parameters: rounding of the cost at the optimum
     /// must not be mistaken for uphill steps, which would run the solve to `max_iterations`.
     #[test]
