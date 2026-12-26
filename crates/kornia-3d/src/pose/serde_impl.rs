@@ -23,6 +23,10 @@ impl Serialize for Pose3d {
             return Err(ser::Error::custom("rotation is not a rotation matrix"));
         }
         let t = self.translation;
+        if ![t.x, t.y, t.z].iter().all(|v| v.is_finite()) {
+            return Err(ser::Error::custom("translation is not finite"));
+        }
+
         PoseRepr {
             translation: [t.x, t.y, t.z],
             rotation: SO3F64::from_matrix(&self.rotation).to_array(),

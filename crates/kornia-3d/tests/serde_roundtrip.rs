@@ -71,3 +71,33 @@ fn pose_rejects_bad_quaternion() {
         assert!(serde_json::from_str::<Pose3d>(&text).is_err());
     }
 }
+
+#[test]
+fn pose_quaternion_order_is_xyzw() {
+    // 90 degrees about z maps the x axis onto the y axis.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let text = format!(r#"{{"translation":[0,0,0],"rotation":[0,0,{h},{h}]}}"#);
+    let pose: Pose3d = serde_json::from_str(&text).unwrap();
+    let rotated = pose.rotation * Vec3F64::new(1.0, 0.0, 0.0);
+    assert!((rotated - Vec3F64::new(0.0, 1.0, 0.0)).length() < 1e-12);
+
+    // Unequal components, so saving in a different order would be caught.
+    let w = 0.86_f64.sqrt();
+    let rotation = Mat3F64::from_quat(QuatF64::from_xyzw(0.1, 0.2, 0.3, w));
+    let pose = Pose3d::new(rotation, Vec3F64::ZERO);
+    let back: Pose3d = serde_json::from_str(&serde_json::to_string(&pose).unwrap()).unwrap();
+    assert_close(&pose, &back);
+}
+
+#[test]
+fn pose_rejects_invalid_values_on_save() {
+    let nan = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(f64::NAN, 0.0, 0.0));
+    assert!(serde_json::to_string(&nan).is_err());
+    let mut scaled = Pose3d::IDENTITY;
+    scaled.rotation = Mat3F64::from_cols(
+        Vec3F64::new(2.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 2.0, 0.0),
+        Vec3F64::new(0.0, 0.0, 2.0),
+    );
+    assert!(serde_json::to_string(&scaled).is_err());
+}
