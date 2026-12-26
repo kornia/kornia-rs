@@ -65,6 +65,8 @@ pub mod median;
 /// Flying-pixel mask and removal kernels (bit-identical to the CPU `depth`
 /// ops).
 pub(crate) mod depth;
+/// Horizontal-flip kernels (byte-exact vs the CPU path).
+pub(crate) mod flip;
 /// Label-boundary erosion kernels (identical to the CPU
 /// `morphology::erode_label_boundaries`).
 pub(crate) mod label_boundaries;

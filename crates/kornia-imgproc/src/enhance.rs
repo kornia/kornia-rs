@@ -72,6 +72,11 @@ where
 /// `'static` bound permits runtime pixel type selection. Host images still
 /// support any floating-point type satisfying the bounds.
 ///
+/// With CUDA, `f32` images in unified memory now run on the GPU. The call
+/// returns before the GPU finishes. Synchronize the CUDA context before the
+/// CPU reads `dst` or reuses `src`. Other pixel types in unified memory
+/// now return an error.
+///
 /// # Arguments
 ///
 /// * `src` - The input image.
