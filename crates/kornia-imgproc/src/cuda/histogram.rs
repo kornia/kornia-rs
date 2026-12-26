@@ -118,6 +118,12 @@ static APPLY_LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
 /// Accumulate the u8 histogram of `src` into `hist` (`num_bins` u32 bins,
 /// zeroed by the caller). Counts are exactly equal to the CPU's
 /// `compute_histogram` (same binning expression, commutative adds).
+///
+/// # Errors
+///
+/// Returns an error if `num_bins` is not in `[1, 256]`, a slice is too small,
+/// `n` is above 4,294,705,152 (the kernel's `u32` pixel index would wrap), or
+/// the launch fails.
 pub fn launch_histogram_u8(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -132,13 +138,19 @@ pub fn launch_histogram_u8(
             "num_bins must be in [1, 256]".into(),
         ));
     }
-    CudaHistogramError::check_slice("src", src.len(), n)?;
-    CudaHistogramError::check_slice("hist", hist.len(), num_bins as usize)?;
     let n_u32 = u32::try_from(n).map_err(|_| CudaHistogramError::Cuda("n exceeds u32".into()))?;
-    let kernel =
-        CudaHistogramError::get_kernel(&HISTOGRAM_KERNEL, ctx, HISTOGRAM_SRC, "histogram_u8")?;
     // Grid-stride: enough blocks to fill the device, capped for tiny inputs.
     let blocks = n_u32.div_ceil(256).clamp(1, 1024);
+    // The kernel steps its u32 index past `n` by up to one stride.
+    if n_u32.checked_add(blocks * 256 - 1).is_none() {
+        return Err(CudaHistogramError::Cuda(format!(
+            "n = {n} is too large for the u32 pixel index"
+        )));
+    }
+    CudaHistogramError::check_slice("src", src.len(), n)?;
+    CudaHistogramError::check_slice("hist", hist.len(), num_bins as usize)?;
+    let kernel =
+        CudaHistogramError::get_kernel(&HISTOGRAM_KERNEL, ctx, HISTOGRAM_SRC, "histogram_u8")?;
     let cfg = cudarc::driver::LaunchConfig {
         block_dim: (256, 1, 1),
         grid_dim: (blocks, 1, 1),
@@ -215,4 +227,38 @@ pub fn launch_apply_lut_u8(
         .arg(&n_u32)
         .launch_cfg(cfg)
         .map_err(|e| CudaHistogramError::Cuda(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::color::test_utils::default_stream;
+
+    /// The largest `n` whose index cannot wrap passes the limit and fails on the
+    /// short `src`; one more pixel is rejected by the limit. Nothing launches.
+    #[test]
+    fn histogram_u8_rejects_n_that_wraps_the_index() {
+        const MAX_N: usize = (1 << 32) - 1024 * 256;
+        let stream = default_stream();
+        let ctx = stream.context();
+        let src = stream.alloc_zeros::<u8>(1).unwrap();
+        let mut hist = stream.alloc_zeros::<u32>(256).unwrap();
+        let mut launch = |n| launch_histogram_u8(ctx, &stream, &src, &mut hist, n, 256, 1.0);
+
+        let at_limit = launch(MAX_N);
+        assert!(
+            matches!(
+                at_limit,
+                Err(CudaHistogramError::SliceTooSmall { what: "src", .. })
+            ),
+            "{at_limit:?}"
+        );
+        for n in [MAX_N + 1, u32::MAX as usize] {
+            let result = launch(n);
+            assert!(
+                matches!(result, Err(CudaHistogramError::Cuda(_))),
+                "n={n}: {result:?}"
+            );
+        }
+    }
 }
