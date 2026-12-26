@@ -50,3 +50,6 @@ pub use planar::{estimate_planar_pose, PlanarPose, PlanarPoseError, PlanarPosePa
 
 mod essential_5pt;
 pub use essential_5pt::essential_5pt;
+
+#[cfg(feature = "serde")]
+mod serde_impl;

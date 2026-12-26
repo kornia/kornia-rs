@@ -40,6 +40,6 @@ ci = [
 ]
 cuda = ["kornia-3d/cuda", "kornia-vlm/cuda"]
 gstreamer = ["kornia-io/gstreamer"]
-serde = ["kornia-tensor/serde"]
+serde = ["kornia-tensor/serde", "kornia-3d/serde"]
 turbojpeg = ["kornia-io/turbojpeg"]
 v4l = ["kornia-io/v4l"]

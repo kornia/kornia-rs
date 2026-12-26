@@ -72,6 +72,7 @@ pub struct Ray {
 
 /// A camera whose model is chosen at runtime.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Camera {
     /// Pinhole with Brown-Conrady distortion.
     Pinhole(PinholeCamera),

@@ -37,6 +37,7 @@ use kornia_algebra::{Vec2F64, Vec3F64};
 /// assert!((back - ray.normalize()).length() < 1e-9);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Fisheye624Camera {
     /// Focal length (pixels), shared by both axes.
     pub f: f64,

@@ -31,6 +31,8 @@
 *   **Serial builds:** the default `rayon` feature runs the parallel kernels (and faer) on the rayon pool; with `default-features = false` they run on the calling thread with the same results and rayon leaves the dependency tree.
 *   **Voxel Grids and Outlier Filters:** `voxel::VoxelGrid` is a sparse hash voxel grid with 6/18/26-neighbour iteration; `voxel::VoxelView` groups a cloud by voxel without copying it and reduces it to one point per voxel (`first` / `nearest` as a zero-copy `pointcloud::PointCloudView`, `centroids` as a new cloud) in a deterministic key order, `voxel::voxel_downsample` is the one-call owned form; `voxel::remove_sparse_voxels` drops points in voxels with few occupied neighbours. `PointCloud::select` gives a `PointCloudView` of the points at given indices. `pointcloud::filter` has radius and statistical outlier removal, which drop non-finite points (as PCL does), with a reusable `OutlierFilter` scratch for repeated calls. With the `cuda` feature, `voxel::CudaVoxelFilter` downsamples and counts voxel neighbours on the device with results identical to the CPU, in the same order; it needs a GPU of compute capability 7.0 (sm_70) or newer and reports `VoxelError::UnsupportedComputeCapability` on older ones, where the host `VoxelDownsampler` is the fallback. `voxel::VoxelPointMap` is the scan-to-map local map of KISS-ICP-style lidar odometry: capped, spaced points per voxel, distance eviction and a pruned 27-voxel nearest-point query.
 
+Enable the `serde` feature to serialize camera models and `Pose3d`.
+
 ### Affine cameras
 
 `camera::AffineCamera` stores a float64 2×4 world-to-pixel matrix, with

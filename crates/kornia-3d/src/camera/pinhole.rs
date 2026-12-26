@@ -49,6 +49,7 @@ pub(crate) fn polynomial_distortion_jacobian(
 
 /// Pinhole camera with Brown-Conrady radial-tangential distortion.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PinholeCamera {
     /// Focal length in x (pixels).
     pub fx: f64,
