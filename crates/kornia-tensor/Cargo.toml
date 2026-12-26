@@ -44,6 +44,28 @@ optional = true
 criterion = { workspace = true }
 serde_json = { workspace = true }
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "NSError",
+  "NSString",
+  "std"
+], optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+  "MTLBuffer",
+  "MTLCommandBuffer",
+  "MTLCommandEncoder",
+  "MTLCommandQueue",
+  "MTLComputeCommandEncoder",
+  "MTLComputePipeline",
+  "MTLDevice",
+  "MTLLibrary",
+  "MTLResource",
+  "MTLTypes",
+  "block2",
+  "std",
+], optional = true }
+
 [features]
 default = ["rayon", "std"]
 bincode = ["dep:bincode", "std"]
@@ -52,6 +74,7 @@ bincode = ["dep:bincode", "std"]
 # Verify absence: `cargo tree -p kornia-tensor -e features | grep -i cudarc`
 cuda = ["dep:cudarc", "std"]
 dlpack = ["dep:dlpack-rs", "std"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "std"]
 # Data-parallel tensor ops on the rayon pool; implies `std`.
 rayon = ["dep:rayon", "std"]
 serde = ["dep:serde", "std"]
