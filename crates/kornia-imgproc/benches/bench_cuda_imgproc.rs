@@ -1,9 +1,9 @@
 //! GPU image-processing benchmark with H2D / kernel / D2H transfer breakdown.
 //!
 //! Covers resize (f32, u8), warp (affine, perspective, u8), remap (f32, u8),
-//! filters (Gaussian blur, Sobel), morphology (erode, dilate), and color
-//! conversion at 1920×1080 and 3840×2160, and `pyrup_u8`, comparing GPU
-//! round-trip timing against the kornia CPU baseline.
+//! filters (Gaussian blur, Sobel), morphology (erode, dilate, open, close),
+//! and color conversion at 1920×1080 and 3840×2160, and `pyrup_u8`, comparing
+//! GPU round-trip timing against the kornia CPU baseline.
 //!
 //! # Timing methodology
 //!
@@ -60,8 +60,9 @@ use kornia_imgproc::{
     filter::{box_blur_u8, gaussian_blur, gaussian_blur_u8, kernels::gaussian_kernel_1d, sobel},
     interpolation::{remap, remap_u8, InterpolationMode},
     morphology::{
-        dilate, erode,
+        close, dilate, erode,
         kernels::{Kernel, KernelShape},
+        open,
     },
     padding::PaddingMode,
     resize::{bilinear_axis_lut, nearest_axis_lut, resize},
@@ -520,6 +521,27 @@ fn cpu_dilate_ms(w: u32, h: u32) -> f64 {
     let t = Instant::now();
     for _ in 0..ITERS {
         dilate(&src, &mut dst, &kernel, PaddingMode::Constant, [0, 0, 0]).expect("dilate");
+        std::hint::black_box(dst.as_slice());
+    }
+    t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
+}
+
+type MorphFn = fn(
+    &Image<u8, NC>,
+    &mut Image<u8, NC>,
+    &Kernel,
+    PaddingMode,
+    [u8; NC],
+) -> Result<(), ImageError>;
+
+fn cpu_open_close_ms(src: &Image<u8, NC>, kernel: &Kernel, op: MorphFn) -> f64 {
+    let mut dst = Image::<u8, NC>::from_size_val(src.size(), 0).expect("dst");
+    for _ in 0..5 {
+        op(src, &mut dst, kernel, PaddingMode::Replicate, [0; NC]).expect("warmup");
+    }
+    let t = Instant::now();
+    for _ in 0..ITERS {
+        op(src, &mut dst, kernel, PaddingMode::Replicate, [0; NC]).expect("open/close");
         std::hint::black_box(dst.as_slice());
     }
     t.elapsed().as_secs_f64() * 1e3 / ITERS as f64
@@ -1525,6 +1547,53 @@ fn main() {
             cpu_dilate,
             &seg_dilate,
         );
+    }
+
+    // ── morphology (open, close u8) ───────────────────────────────────────────
+    //
+    // The public functions on device images, so the kernel column covers both
+    // passes and the temporary image each call allocates. `bench_segments`
+    // still times the transfers, on buffers of the same size.
+
+    for &(sw, sh) in &[(1920u32, 1080u32), (3840, 2160)] {
+        let size = ImageSize {
+            width: sw as usize,
+            height: sh as usize,
+        };
+        let n = size.width * size.height * NC;
+        let src_host: Vec<u8> = (0..n).map(|i| (i % 256) as u8).collect();
+        let mut dst_host = vec![0u8; n];
+        let mut src_dev = stream.clone_htod(&src_host).expect("H→D src");
+        let mut dst_dev = stream.alloc_zeros::<u8>(n).expect("alloc dst");
+
+        let src_img = Image::<u8, NC>::new(size, src_host.clone()).expect("src");
+        let src_dev_img = src_img.to_cuda(&stream).expect("H→D src image");
+        let mut dst_dev_img = Image::<u8, NC>::zeros_cuda(size, &stream).expect("alloc dst image");
+        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+
+        let ops: [(&str, MorphFn); 2] = [("open (3x3, u8)", open), ("close (3x3, u8)", close)];
+        for (name, op) in ops {
+            let cpu_ms = cpu_open_close_ms(&src_img, &kernel, op);
+            let seg = bench_segments(
+                &ctx,
+                &stream,
+                &src_host,
+                &mut dst_host,
+                &mut src_dev,
+                &mut dst_dev,
+                |_, _| {
+                    op(
+                        &src_dev_img,
+                        &mut dst_dev_img,
+                        &kernel,
+                        PaddingMode::Replicate,
+                        [0; NC],
+                    )
+                    .expect("open/close");
+                },
+            );
+            print_row(name, "n/a", &format!("{sw}×{sh}"), cpu_ms, &seg);
+        }
     }
 
     // ── color (gray_from_rgb) ─────────────────────────────────────────────────

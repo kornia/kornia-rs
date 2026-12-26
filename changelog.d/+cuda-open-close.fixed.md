@@ -1,0 +1,1 @@
+`morphology::open` and `morphology::close` now run on u8 CUDA images with 1 to 4 channels, with output byte-identical to the CPU. They returned `MixedResidency` before, because their temporary image was always allocated on the host.

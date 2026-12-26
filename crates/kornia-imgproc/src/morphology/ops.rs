@@ -222,6 +222,9 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// Removes small objects and smooths object boundaries.
 ///
+/// The intermediate result is a temporary image allocated on every call: host
+/// memory for host images, device memory on the source's stream for CUDA images.
+///
 /// # Arguments
 ///
 /// * `src` - The source image.
@@ -232,7 +235,17 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// Ok(()) on success.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::MixedResidency`] if one image is on the host and the other on
+///   a CUDA device.
+/// * [`ImageError::DeviceMismatch`] if the images are on different CUDA devices.
+/// * [`ImageError::Cuda`] if CUDA images are not `u8`, have more than 4 channels
+///   or an empty side, if the structuring element is too large for the device
+///   kernel, or if the driver fails.
 pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -240,6 +253,19 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    // See `dilate` — same device routing; the temporary below is host memory.
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return super::cuda::open_close_device(
+            src,
+            dst,
+            kernel,
+            padding_mode,
+            constant_value,
+            crate::cuda::morphology::MorphOp::Erode,
+        );
+    }
+
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     erode(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     dilate(&temp_img, dst, kernel, padding_mode, constant_value)?;
@@ -250,6 +276,9 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// Fills small holes and smooths object boundaries.
 ///
+/// The intermediate result is a temporary image allocated on every call: host
+/// memory for host images, device memory on the source's stream for CUDA images.
+///
 /// # Arguments
 ///
 /// * `src` - The source image.
@@ -260,7 +289,17 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// Ok(()) on success.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::MixedResidency`] if one image is on the host and the other on
+///   a CUDA device.
+/// * [`ImageError::DeviceMismatch`] if the images are on different CUDA devices.
+/// * [`ImageError::Cuda`] if CUDA images are not `u8`, have more than 4 channels
+///   or an empty side, if the structuring element is too large for the device
+///   kernel, or if the driver fails.
 pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -268,6 +307,19 @@ pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    // See `dilate` — same device routing; the temporary below is host memory.
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return super::cuda::open_close_device(
+            src,
+            dst,
+            kernel,
+            padding_mode,
+            constant_value,
+            crate::cuda::morphology::MorphOp::Dilate,
+        );
+    }
+
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     dilate(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     erode(&temp_img, dst, kernel, padding_mode, constant_value)?;
