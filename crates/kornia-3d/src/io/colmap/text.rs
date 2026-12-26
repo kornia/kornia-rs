@@ -235,6 +235,14 @@ fn parse_image_line(line1: &str, line2: &str) -> Result<ColmapImage, ColmapError
     } else {
         line2.split_whitespace().collect::<Vec<_>>()
     };
+    // Each observation is X, Y, POINT3D_ID: a leftover value means the line
+    // is not a POINTS2D line, e.g. the next image line when one is missing.
+    if parts2.len() % 3 != 0 {
+        return Err(ColmapError::ParseError(format!(
+            "Invalid number of POINTS2D values: {}",
+            parts2.len()
+        )));
+    }
 
     // check if the number of parts is correct (indexed up to parts1[9] below)
     if parts1.len() < 10 {
@@ -407,6 +415,26 @@ mod tests {
                 assert_eq!(images[1].points2d, [(1.0, 2.0, 7)], "{text:?}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_image_line_rejects_partial_points2d() {
+        let line1 = "1 1 0 0 0 0 0 0 1 a.png";
+        // two values, and an image line in the POINTS2D position (10 values)
+        for line2 in ["1.0 2.0", "2 1 0 0 0 0 0 0 1 b.png", "1.0 2.0 3 4.0"] {
+            let res = parse_image_line(line1, line2);
+            assert!(matches!(res, Err(ColmapError::ParseError(_))), "{line2:?}");
+        }
+    }
+
+    #[test]
+    fn test_read_images_txt_missing_points_line_is_an_error() -> Result<(), ColmapError> {
+        // Image 1 lacks its POINTS2D line, so image 2's line takes its place.
+        let dir = tempfile::tempdir()?;
+        let text = "1 1 0 0 0 0 0 0 1 a.png\n2 1 0 0 0 0 0 0 1 b.png\n1.0 2.0 7\n";
+        let res = read_images_txt(write(&dir, "images.txt", text));
+        assert!(matches!(res, Err(ColmapError::ParseError(_))));
         Ok(())
     }
 
