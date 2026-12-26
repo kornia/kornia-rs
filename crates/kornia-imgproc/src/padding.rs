@@ -35,16 +35,15 @@ impl PaddingMode {
         if len == 1 {
             return 0;
         }
-        let len = len as isize;
-        let mut i = i;
-        while i < 0 || i >= len {
-            if i < 0 {
-                i = -i - 1;
-            } else if i >= len {
-                i = 2 * len - i - 1;
-            }
+        // The edge is repeated, so -1 maps to 0. Avoid negating isize::MIN.
+        let x = i.unsigned_abs() - usize::from(i < 0);
+        if x < len {
+            return x;
         }
-        i as usize
+        // Here len <= x <= isize::MAX, so the period fits in usize.
+        let period = 2 * len;
+        let x = x % period;
+        x.min(period - 1 - x)
     }
 
     #[inline]
@@ -52,16 +51,13 @@ impl PaddingMode {
         if len == 1 {
             return 0;
         }
-        let len = len as isize;
-        let mut i = i;
-        while i < 0 || i >= len {
-            if i < 0 {
-                i = -i;
-            } else if i >= len {
-                i = 2 * len - i - 2;
-            }
+        let x = i.unsigned_abs();
+        if x < len {
+            return x;
         }
-        i as usize
+        let period = 2 * (len - 1);
+        let x = x % period;
+        x.min(period - x)
     }
 
     #[inline]
@@ -172,25 +168,25 @@ impl PaddingMode {
                 });
         }
 
-        new_data.par_chunks_mut(chunk_elems).for_each(|dst_chunk| {
-            dst_chunk.chunks_exact_mut(row_stride).for_each(|row| {
-                // left
-                for x in 0..left {
+        // Map only the side borders, once for all rows. Bound scratch space even for wide borders.
+        const BATCH: usize = 1024;
+        let mut columns = (0..left).chain(new_width - right..new_width);
+        for start in (0..left + right).step_by(BATCH) {
+            let count = (left + right - start).min(BATCH);
+            crate::scratch::with_scratch::<(usize, usize), BATCH, _>(count, |offsets| {
+                for (pair, x) in offsets.iter_mut().zip(&mut columns) {
                     let src_x = self.map_index(x as isize - left as isize, old_width);
-                    let src_idx = (left + src_x) * C;
-                    let dst_idx = x * C;
-                    row.copy_within(src_idx..src_idx + C, dst_idx);
+                    *pair = ((left + src_x) * C, x * C);
                 }
-
-                // right
-                for x in (new_width - right)..new_width {
-                    let src_x = self.map_index(x as isize - left as isize, old_width);
-                    let src_idx = (left + src_x) * C;
-                    let dst_idx = x * C;
-                    row.copy_within(src_idx..src_idx + C, dst_idx);
-                }
+                new_data.par_chunks_mut(chunk_elems).for_each(|dst_chunk| {
+                    for row in dst_chunk.chunks_exact_mut(row_stride) {
+                        for &(src, dst) in offsets.iter() {
+                            row.copy_within(src..src + C, dst);
+                        }
+                    }
+                });
             });
-        });
+        }
     }
 }
 
@@ -324,17 +320,13 @@ where
     }
 
     let new_data = dst.as_slice_mut();
-    match padding_mode {
-        PaddingMode::Constant => {
-            new_data
-                .chunks_exact_mut(C)
-                .for_each(|chunk| chunk.copy_from_slice(&constant_value));
-            if src_empty {
-                return Ok(());
-            }
-        }
-        _ => {
-            new_data.fill(T::default());
+    // Other modes overwrite the entire border after the center is copied.
+    if matches!(padding_mode, PaddingMode::Constant) {
+        new_data
+            .chunks_exact_mut(C)
+            .for_each(|chunk| chunk.copy_from_slice(&constant_value));
+        if src_empty {
+            return Ok(());
         }
     }
 
@@ -456,6 +448,85 @@ where
 mod tests {
     use super::*;
     use kornia_image::{Image, ImageError, ImageSize};
+
+    #[test]
+    fn reflection_matches_repeated_folding() {
+        for len in 1isize..=8 {
+            for i in -50..=50 {
+                for (mode, edge) in [(PaddingMode::Reflect, 1), (PaddingMode::Reflect101, 0)] {
+                    // Keep the old one-reflection-at-a-time mapping as the oracle.
+                    let mut j = i;
+                    if len == 1 {
+                        j = 0;
+                    }
+                    while j < 0 || j >= len {
+                        j = if j < 0 {
+                            -j - edge
+                        } else {
+                            2 * (len - 1) + edge - j
+                        };
+                    }
+                    assert_eq!(
+                        mode.map_index(i, len as usize),
+                        j as usize,
+                        "{mode:?} {i} {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn map_index_at_signed_limits() {
+        for (mode, min, max) in [
+            (PaddingMode::Reflect, 0, 0),
+            (PaddingMode::Reflect101, 2, 1),
+            (PaddingMode::Replicate, 0, 3),
+            (PaddingMode::Wrap, 0, 3),
+            (PaddingMode::Constant, 0, 0),
+        ] {
+            assert_eq!(mode.map_index(isize::MIN, 4), min);
+            assert_eq!(mode.map_index(isize::MAX, 4), max);
+        }
+        assert_eq!(
+            PaddingMode::Reflect.map_index(isize::MAX, usize::MAX),
+            isize::MAX as usize
+        );
+        assert_eq!(
+            PaddingMode::Reflect101.map_index(isize::MIN, usize::MAX),
+            isize::MIN.unsigned_abs()
+        );
+    }
+
+    #[test]
+    fn asymmetric_rgb_borders() -> Result<(), ImageError> {
+        let src = Image::<u8, 3>::new([2, 2].into(), (0..12).collect())?;
+        for mode in [
+            PaddingMode::Reflect,
+            PaddingMode::Reflect101,
+            PaddingMode::Wrap,
+            PaddingMode::Replicate,
+        ] {
+            for (left, right) in [(0, 5), (4, 0), (1025, 1026)] {
+                let padding = Padding2D {
+                    left,
+                    right,
+                    top: 8,
+                    bottom: 9,
+                };
+                let width = left + 2 + right;
+                let mut dst = Image::from_size_val([width, 19].into(), 255)?;
+                spatial_padding(&src, &mut dst, padding, mode, [0; 3])?;
+                for (i, pixel) in dst.as_slice().chunks_exact(3).enumerate() {
+                    let x = mode.map_index((i % width) as isize - left as isize, 2);
+                    let y = mode.map_index((i / width) as isize - 8, 2);
+                    let start = (y * 2 + x) * 3;
+                    assert_eq!(pixel, &src.as_slice()[start..start + 3]);
+                }
+            }
+        }
+        Ok(())
+    }
 
     // helper functions
     fn make_src_2x2_rgb() -> Result<Image<u8, 3>, ImageError> {
