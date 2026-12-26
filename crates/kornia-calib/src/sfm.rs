@@ -278,6 +278,11 @@ fn registered_now(poses: &[Option<Pose3d>]) -> usize {
     poses.iter().filter(|p| p.is_some()).count()
 }
 
+struct LocalWindow {
+    focus: usize,
+    free: HashSet<usize>,
+}
+
 /// `focus` plus the `neighbours` registered cameras most co-visible with it.
 ///
 /// Co-visibility rather than index distance, because registration order is not trajectory order: a
@@ -292,7 +297,7 @@ fn covisible_window(
     norm: &[Vec<(usize, Vec2F64)>],
     poses: &[Option<Pose3d>],
     neighbours: usize,
-) -> HashSet<usize> {
+) -> LocalWindow {
     let mut shared: HashMap<usize, usize> = HashMap::new();
     for ti in point3d.keys() {
         let obs = &norm[*ti];
@@ -313,9 +318,9 @@ fn covisible_window(
     // Most-shared first, camera index breaking ties: `HashMap` iteration order is randomised per
     // process, so an unstable ranking here would make the whole reconstruction irreproducible.
     ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut out: HashSet<usize> = HashSet::from([focus]);
-    out.extend(ranked.into_iter().take(neighbours).map(|(c, _)| c));
-    out
+    let mut free = HashSet::from([focus]);
+    free.extend(ranked.into_iter().take(neighbours).map(|(c, _)| c));
+    LocalWindow { focus, free }
 }
 
 /// Tracks that bridge a gap: for each track, only its **adjacent registered** observations in
@@ -539,10 +544,8 @@ fn debug_loop_candidates(
 
 /// Bundle-adjust and write the result back into the growing state.
 ///
-/// `free` restricts which cameras may move: `None` frees every registered camera (a global BA),
-/// `Some(set)` pins the rest through `BaObservation::fixed_pose`. Only free cameras are written
-/// back — a pinned camera's entry in the result is its input pose, and the gauge anchor `a0` must
-/// never move at all.
+/// A local window pins cameras outside it through `BaObservation::fixed_pose`. Only free cameras
+/// are written back. The gauge anchor `a0` must never move.
 #[allow(clippy::too_many_arguments)]
 fn refine_in_place(
     poses: &mut [Option<Pose3d>],
@@ -552,7 +555,7 @@ fn refine_in_place(
     idcam: &PinholeCamera,
     a0: usize,
     config: &ReconstructionConfig,
-    free: Option<&HashSet<usize>>,
+    local: Option<&LocalWindow>,
     max_iterations: usize,
 ) -> Result<(), CalibError> {
     // Sorted, not `HashMap` order: the solve accumulates in this order and float addition is not
@@ -569,11 +572,11 @@ fn refine_in_place(
         idcam,
         a0,
         config,
-        free,
+        local,
         max_iterations,
     )?;
     for (c, p) in poses.iter_mut().enumerate() {
-        if p.is_some() && c != a0 && free.is_none_or(|f| f.contains(&c)) {
+        if p.is_some() && c != a0 && local.is_none_or(|w| w.free.contains(&c)) {
             *p = Some(res.poses[c]);
         }
     }
@@ -1194,15 +1197,16 @@ fn fit_depth_scales(
     track_ids: &[usize],
     norm: &[Vec<(usize, Vec2F64)>],
     norm_depth: &[Vec<Option<f32>>],
-    n_cams: usize,
+    include: impl Fn(usize, &Pose3d, Vec3F64, Vec2F64) -> bool,
 ) -> Vec<f64> {
     /// Below this many pairs a median is noise, and a wrong gauge is worse than the global one.
     const MIN_PAIRS: usize = 12;
 
+    let n_cams = poses.len();
     let mut per_cam: Vec<Vec<f64>> = vec![Vec::new(); n_cams];
     for ti in track_ids {
         let Some(p) = point3d.get(ti) else { continue };
-        for (j, (c, _)) in norm[*ti].iter().enumerate() {
+        for (j, (c, uv)) in norm[*ti].iter().enumerate() {
             // `.get(ti)`, not `[ti]`: a wrong-shaped `obs_depth` must yield `None` per lookup, not
             // panic — indexing here panicked on depth supplied for only the first N tracks.
             let (Some(pose), Some(d)) = (
@@ -1215,6 +1219,9 @@ fn fit_depth_scales(
             ) else {
                 continue;
             };
+            if !include(*c, pose, *p, *uv) {
+                continue;
+            }
             let z = pose.transform_point(p).z;
             if z > 1e-9 && d > 0.0 {
                 per_cam[*c].push(z / d as f64); // map units per network unit
@@ -1333,8 +1340,7 @@ fn motion_priors_for(
 /// `refine_intrinsics` needs after it rewrites `norm` in place, and what the periodic refinement
 /// during growth needs by construction.
 ///
-/// `free` is `None` for a global solve (every registered camera optimised) or `Some(set)` to pin
-/// everything outside a local window. `max_iterations` is a parameter rather than
+/// `local` is `None` for a global solve. `max_iterations` is a parameter rather than
 /// [`ReconstructionConfig::max_iterations`] because the mid-growth local solves want far fewer.
 #[allow(clippy::too_many_arguments)]
 fn global_ba(
@@ -1346,13 +1352,20 @@ fn global_ba(
     idcam: &PinholeCamera,
     a0: usize,
     config: &ReconstructionConfig,
-    free: Option<&HashSet<usize>>,
+    local: Option<&LocalWindow>,
     max_iterations: usize,
 ) -> Result<BaResult, CalibError> {
+    // Apply the PnP recount to the new camera only, including its depth scale fit.
+    // Keep the original rows intact so later solves can reconsider these sightings.
+    let free = local.map(|w| &w.free);
+    let include = |c, pose: &Pose3d, p, uv| {
+        local.is_none_or(|w| c != w.focus)
+            || norm_residual(pose, p, uv).is_some_and(|e| e <= config.max_reprojection_error)
+    };
     // Re-fit the per-view depth gauge against the CURRENT geometry before every solve. Alternating
     // rather than joint: the scales are closed-form medians, so each pass refines the other.
     let depth_scale = if config.depth_per_keyframe_scale {
-        fit_depth_scales(poses, point3d, track_ids, norm, norm_depth, poses.len())
+        fit_depth_scales(poses, point3d, track_ids, norm, norm_depth, include)
     } else {
         vec![1.0; poses.len()]
     };
@@ -1377,7 +1390,10 @@ fn global_ba(
             continue;
         }
         for (j, (c, nrm)) in norm[*ti].iter().enumerate() {
-            if poses[*c].is_none() {
+            if !poses[*c]
+                .as_ref()
+                .is_some_and(|pose| include(*c, pose, *p, *nrm))
+            {
                 continue;
             }
             let (depth_meas, depth_sigma) = depth_fields(norm_depth, *ti, j, config);
@@ -3648,6 +3664,77 @@ mod tests {
         for (a, b) in without.points.iter().zip(&with.points) {
             assert_eq!(a.position, b.position, "depth leaked into a disarmed solve");
         }
+    }
+
+    #[test]
+    fn local_ba_excludes_rejected_sightings_of_the_new_camera() -> Result<(), CalibError> {
+        let (cams, gt, mut tracks) = converging_rig(500.0, 1.0);
+        tracks.retain(|t| t.obs.len() == 3);
+        let mut config = ReconstructionConfig::new(0.0);
+        assert!(tracks.len() >= config.min_registration_inliers + 3);
+        for track in &mut tracks[..3] {
+            track.obs[2].1.x += 1000.0;
+        }
+
+        // All pairs tie on support, so the unranked seed is (0, 1) and PnP registers 2.
+        // Leave only the local solve active so later global solves cannot mask its error.
+        config.max_iterations = 0;
+        let map = reconstruct_inner(&cams, &[], &tracks, &config, None, true, false)?;
+        let view = map.views[2].expect("the clean sightings must carry registration");
+        let expected = gt[0].rotation * gt[2].rotation.transpose();
+        let error = rotation_angle_deg(&(expected.transpose() * view.rotation));
+        assert!(error < 0.1, "local BA pulled view 2 off by {error} degrees");
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_depth_is_skipped_only_for_the_local_solve() -> Result<(), CalibError> {
+        let cam = PinholeCamera::IDENTITY;
+        let poses = [
+            Pose3d::IDENTITY,
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.3, 0.0, 0.0)),
+        ];
+        let mut config = ReconstructionConfig::new(0.0);
+        config.depth_prior_rel_sigma = 0.1;
+        // Twelve pairs just enable depth scale fitting. Counting the rejected one
+        // would rescale all eleven valid depths in the new view.
+        let ids: Vec<_> = (0..12).collect();
+        let mut points = HashMap::new();
+        let mut norm = Vec::new();
+        let mut depths = Vec::new();
+        for &i in &ids {
+            let z = 2.0 + (i % 3) as f64;
+            let p = Vec3F64::new((i % 4) as f64 * 0.1, (i / 4) as f64 * 0.1, z);
+            points.insert(i, p);
+            norm.push(vec![
+                (0, project(p, &poses[0], &cam)),
+                (1, project(p, &poses[1], &cam)),
+            ]);
+            depths.push(vec![Some(z as f32), Some(1.5 * z as f32)]);
+        }
+        norm[0][1].1.x += 0.1;
+        let poses = poses.map(Some);
+        let window = covisible_window(1, 0, &points, &norm, &poses, LOCAL_BA_NEIGHBOURS);
+        let solve = |local, depths: &[Vec<Option<f32>>]| {
+            global_ba(
+                &poses,
+                &points,
+                &ids,
+                &norm,
+                depths,
+                &cam,
+                0,
+                &config,
+                local,
+                LOCAL_BA_ITERATIONS,
+            )
+        };
+        let local = solve(Some(&window), &depths)?;
+        let global = solve(None, &depths)?;
+        depths[0][1] = None;
+        assert_eq!(local.points, solve(Some(&window), &depths)?.points);
+        assert_ne!(global.points, solve(None, &depths)?.points);
+        Ok(())
     }
 
     /// `min_registration_inliers` decides whether a thinly-supported view is admitted. Views 0 and
