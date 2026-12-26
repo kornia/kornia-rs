@@ -537,7 +537,8 @@ unsafe extern "C" {
 /// # Safety
 /// For nonempty shapes, provide a valid, initialized, writable mapping covering the
 /// whole tensor. `keepalive` must retain it until drop waits on `ctx` and releases the
-/// buffer. Use only synchronized tensor views or GPU commands on `ctx`. Wait for raw
+/// buffer. Until then the tensor needs exclusive access: no second tensor over these
+/// bytes, and no access through `keepalive` or another pointer. Wait for raw
 /// Metal commands yourself before host access or drop.
 /// # Errors
 /// Rejects shape overflow and null or misaligned pointers (even empty tensors require
