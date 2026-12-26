@@ -183,6 +183,11 @@ fn parse_pcd_layout<R: BufRead>(reader: &mut R) -> Result<PcdLayout, PcdError> {
             return Err(PcdError::MalformedHeader);
         }
 
+        // `_` marks padding, not data. A header has one for each gap, so it can repeat.
+        if field.name == "_" {
+            continue;
+        }
+
         if fields.contains_key(&field.name) {
             return Err(PcdError::MalformedHeader);
         }
@@ -354,5 +359,65 @@ POINTS 5
 DATA binary";
         let mut reader = Cursor::new(&data[..]);
         assert!(parse_pcd_layout(&mut reader).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_field_names() {
+        let data = b"FIELDS x y z x
+SIZE 4 4 4 4
+TYPE F F F F
+COUNT 1 1 1 1
+POINTS 1
+DATA binary";
+        let mut reader = Cursor::new(&data[..]);
+        assert!(matches!(
+            parse_pcd_layout(&mut reader),
+            Err(PcdError::MalformedHeader)
+        ));
+    }
+
+    #[test]
+    fn reads_repeated_padding_fields() -> Result<(), Box<dyn std::error::Error>> {
+        // A padded 48-byte record with points, normals and colors.
+        let mut data = b"# .PCD v0.7 - Point Cloud Data file format
+VERSION 0.7
+FIELDS x y z _ normal_x normal_y normal_z _ rgb curvature _
+SIZE 4 4 4 1 4 4 4 1 4 4 1
+TYPE F F F U F F F U F F U
+COUNT 1 1 1 4 1 1 1 4 1 1 8
+WIDTH 2
+HEIGHT 1
+VIEWPOINT 0 0 0 1 0 0 0
+POINTS 2
+DATA binary
+"
+        .to_vec();
+        for (xyz, normal, rgb) in [
+            ([1.0f32, 2.0, 3.0], [0.0f32, 0.0, 1.0], 0x0010_2030u32),
+            ([4.0, 5.0, 6.0], [0.0, 1.0, 0.0], 0x0040_5060),
+        ] {
+            data.extend(xyz.iter().flat_map(|v| v.to_le_bytes()));
+            data.extend([0xFF; 4]);
+            data.extend(normal.iter().flat_map(|v| v.to_le_bytes()));
+            data.extend([0xFF; 4]);
+            data.extend(rgb.to_le_bytes());
+            data.extend(0.5f32.to_le_bytes());
+            data.extend([0xFF; 8]);
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cloud.pcd");
+        std::fs::write(&path, data)?;
+
+        let cloud = read_pcd_binary(&path)?;
+        assert_eq!(cloud.points(), &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        assert_eq!(
+            cloud.normals().map(Vec::as_slice),
+            Some(&[[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]][..])
+        );
+        assert_eq!(
+            cloud.colors().map(Vec::as_slice),
+            Some(&[[0x10, 0x20, 0x30], [0x40, 0x50, 0x60]][..])
+        );
+        Ok(())
     }
 }
