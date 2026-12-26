@@ -5,7 +5,9 @@ use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::cell::RefCell;
 
-use crate::image::{apply_brightness_sat, map_colors, PyImageApi, LUMINANCE_WEIGHTS};
+#[cfg(target_arch = "aarch64")]
+use crate::image::map_colors;
+use crate::image::{apply_brightness_sat, apply_contrast, PyImageApi, LUMINANCE_WEIGHTS};
 
 // Thread-local seeded RNG. `None` means "use the system entropy source".
 //
@@ -94,32 +96,11 @@ fn check_input(value: f64, center: f64, bound: Option<(f64, f64)>) -> PyResult<(
     Ok(range)
 }
 
-// Fused ColorJitter kernel: linear ops (brightness/contrast) use LUT,
-// nonlinear ops (saturation, hue) are per-pixel. Consecutive linear ops
-// are collapsed into a single LUT pass.
-
 const LW: [f32; 3] = [
     LUMINANCE_WEIGHTS[0] as f32,
     LUMINANCE_WEIGHTS[1] as f32,
     LUMINANCE_WEIGHTS[2] as f32,
 ];
-
-#[inline]
-fn build_linear_lut(b_off: f32, contrast: f32, mean: f32) -> [u8; 256] {
-    let mut lut = [0u8; 256];
-    for (v, slot) in lut.iter_mut().enumerate() {
-        let f = mean + (v as f32 + b_off - mean) * contrast;
-        *slot = f.clamp(0.0, 255.0) as u8;
-    }
-    lut
-}
-
-/// Mean of all bytes as f32, used as contrast pivot.
-#[inline]
-fn byte_mean(buf: &[u8]) -> f32 {
-    let isum: u64 = buf.iter().map(|&v| v as u64).sum();
-    isum as f32 / buf.len() as f32
-}
 
 #[cfg(target_arch = "aarch64")]
 const RGB_BLOCK_BYTES: usize = 16 * 3;
@@ -264,91 +245,40 @@ fn apply_hue(src: Option<&[u8]>, dst: &mut [u8], hue: f32) {
     });
 }
 
+/// Apply the operations one after another in the given order, like the separate
+/// `Image.adjust_*` calls. Contrast pivots on the mean of its own input. Saturation
+/// can differ by 1 from `adjust_saturation` (2 with NEON): they round differently.
+/// Alpha never reaches this function, while `adjust_brightness` and `adjust_contrast`
+/// also process it.
 #[allow(clippy::too_many_arguments)]
-fn fused_color_jitter(
+fn color_jitter(
     src: &[u8],
     dst: &mut [u8],
     c: usize,
     brightness: f32,
-    contrast: f32,
+    contrast: f64,
     saturation: f32,
     hue: f32,
     order: &[(u8, f32)],
 ) {
-    let has_brightness = brightness != 0.0;
-    let has_contrast = contrast != 1.0;
-    let has_saturation = saturation != 1.0 && c == 3;
-    let has_hue = hue != 0.0 && c == 3;
-    let has_linear = has_brightness || has_contrast;
-
-    if !has_brightness && !has_contrast && !has_saturation && !has_hue {
-        dst.copy_from_slice(src);
-        return;
-    }
-
-    let mean: f32 = if has_contrast { byte_mean(src) } else { 0.0 };
-
-    // Fast path: only linear ops — single pass from src to dst.
-    if has_linear && !has_saturation && !has_hue {
-        flush_linear(Some(src), dst, brightness * 255.0, contrast, mean);
-        return;
-    }
-
     // Consume the separate input on the first pass to avoid a full-image
     // copy. Later passes operate on dst alone.
     let mut input = Some(src);
-    let mut pending_b: f32 = 0.0;
-    let mut pending_c: f32 = 1.0;
-    let mut pending_mean = mean;
-    let mut has_pending_linear = false;
 
     for &(op, _) in order {
         match op {
-            0 if has_brightness => {
-                pending_b += brightness * 255.0;
-                has_pending_linear = true;
+            0 if brightness != 0.0 => {
+                apply_brightness_sat(input.take(), dst, brightness * 255.0);
             }
-            1 if has_contrast => {
-                pending_b *= contrast;
-                pending_c *= contrast;
-                has_pending_linear = true;
-            }
-            _ if (op == 2 && has_saturation) || (op == 3 && has_hue) => {
-                if has_pending_linear {
-                    flush_linear(input.take(), dst, pending_b, pending_c, pending_mean);
-                    pending_b = 0.0;
-                    pending_c = 1.0;
-                    has_pending_linear = false;
-                    if has_contrast {
-                        pending_mean = byte_mean(dst);
-                    }
-                }
-                if op == 2 {
-                    apply_saturation(input.take(), dst, saturation);
-                } else {
-                    apply_hue(input.take(), dst, hue);
-                }
-            }
+            1 if contrast != 1.0 => apply_contrast(input.take(), dst, contrast),
+            2 if saturation != 1.0 && c == 3 => apply_saturation(input.take(), dst, saturation),
+            3 if hue != 0.0 && c == 3 => apply_hue(input.take(), dst, hue),
             _ => {}
         }
     }
 
-    if has_pending_linear {
-        flush_linear(input, dst, pending_b, pending_c, pending_mean);
-    } else if let Some(src) = input {
-        // The supplied order omitted every active operation.
+    if let Some(src) = input {
         dst.copy_from_slice(src);
-    }
-}
-
-/// Apply accumulated linear (brightness+contrast) transform.
-#[inline]
-fn flush_linear(src: Option<&[u8]>, dst: &mut [u8], b: f32, c: f32, m: f32) {
-    if c == 1.0 {
-        apply_brightness_sat(src, dst, b);
-    } else {
-        let lut = build_linear_lut(b, c, m);
-        map_colors(src, dst, |&v| lut[v as usize]);
     }
 }
 
@@ -430,8 +360,8 @@ impl PyColorJitter {
             let dst = unsafe { std::slice::from_raw_parts_mut(out_arr.data(), src.len()) };
 
             py.detach(|| {
-                fused_color_jitter(
-                    src, dst, channels, b as f32, c as f32, s as f32, h as f32, &order_f32,
+                color_jitter(
+                    src, dst, channels, b as f32, c, s as f32, h as f32, &order_f32,
                 );
             });
 
