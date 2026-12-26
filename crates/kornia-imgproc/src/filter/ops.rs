@@ -2871,6 +2871,20 @@ mod tests {
               19.985254, 20.991283, 21.990952, 22.990616, 23.981903,
             ]
         );
+
+        gaussian_blur(&img, &mut dst, (1, 1), (0.0, 0.0))?;
+        assert_eq!(dst.as_slice(), img.as_slice());
+
+        // A single tap leaves its axis unchanged. Only the other axis blurs.
+        let k = kernels::gaussian_kernel_1d(3, 0.25);
+        let mut expected = Image::from_size_val(size, 0.0)?;
+        gaussian_blur(&img, &mut dst, (1, 3), (0.0, 0.0))?;
+        separable_filter(&img, &mut expected, &[1.0], &k)?;
+        assert_eq!(dst.as_slice(), expected.as_slice());
+
+        gaussian_blur(&img, &mut dst, (3, 1), (0.0, 0.0))?;
+        separable_filter(&img, &mut expected, &k, &[1.0])?;
+        assert_eq!(dst.as_slice(), expected.as_slice());
         Ok(())
     }
 
