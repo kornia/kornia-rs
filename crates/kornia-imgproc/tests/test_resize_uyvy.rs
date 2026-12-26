@@ -187,6 +187,15 @@ fn bilinear_half_size_is_the_rounded_block_mean() -> Result<(), ImageError> {
             [(0, 4), (1, 3), (2, 6), (5, 7)].map(|(j, k)| mean([a + j, a + k, b + j, b + k]));
         assert_eq!(px, &want, "row {y}, group {m}");
     }
+
+    // Exercise the parallel branch of `pyrdown_2x` (dst >= 256 KiB = 512x256 UYVY).
+    let large_src = synthetic_uyvy(1024, 512);
+    let large_dst_size = sz(512, 256);
+    let expected =
+        reference_planar_uyvy_resize(&large_src, large_dst_size, InterpolationMode::Bilinear)?;
+    let mut large_dst = Uyvy8::from_size_val(large_dst_size, 0xA5)?;
+    resize_fast_uyvy(&large_src, &mut large_dst, InterpolationMode::Bilinear)?;
+    assert_eq!(large_dst.as_slice(), expected.as_slice());
     Ok(())
 }
 

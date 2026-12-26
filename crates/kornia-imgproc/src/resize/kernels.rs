@@ -453,7 +453,7 @@ fn horizontal_row_c1_avx2<X: Copy + Into<u32>>(
     let full16 = span & !15;
     let m16: [i16; 16] = std::array::from_fn(|t| if t + span < kx + 16 { -1 } else { 0 });
     let m8: [i16; 8] = std::array::from_fn(|t| if t + span < kx + 8 { -1 } else { 0 });
-    // SAFETY: `m16` holds 16 `i16`s and `m8` holds 8 `i16`s.
+    // SAFETY: `m16` holds 16 `i16`s.
     let mask16 = unsafe { _mm256_loadu_si256(m16.as_ptr().cast()) };
     // SAFETY: `m8` holds 8 `i16`s.
     let mask8 = unsafe { _mm_loadu_si128(m8.as_ptr().cast()) };
