@@ -347,6 +347,26 @@ RAYON_NUM_THREADS=1 taskset -c 2 cargo bench -p kornia-imgproc --features opencv
 
 ---
 
+#### Fixed-level thresholds and `in_range`, CPU, single thread — 2026-12-25
+
+Same machine, OpenCV build and command as the Otsu table above, with `'^fixed_level/'` as the
+filter. OpenCV is `threshold` and `inRange`; the bench asserts that the outputs are equal before
+it times them. Times are in µs, and each is the median of three criterion medians, one from
+each run. Most entries varied by less than 30% between runs, a few by more, so treat small gaps as
+noise. `f32` at 1920×1080 was too noisy to list.
+
+| Function | kornia u8 640×480 | OpenCV | kornia u8 1920×1080 | OpenCV | kornia f32 640×480 | OpenCV |
+|---|---:|---:|---:|---:|---:|---:|
+| `threshold_binary` | 9.3 | 10.1 | 126 | 134 | 67.4 | 66.9 |
+| `threshold_binary_inverse` | 8.7 | 9.4 | 125 | 118 | 73.3 | 75.5 |
+| `threshold_truncate` | 9.1 | 10.3 | 115 | 116 | 68.2 | 64.6 |
+| `threshold_to_zero` | 8.9 | 10.8 | 125 | 132 | 67.2 | 71.8 |
+| `threshold_to_zero_inverse` | 9.4 | 10.3 | 117 | 126 | 72.0 | 69.6 |
+| `in_range`, 1 channel | 14.6 | 21.9 | 124 | 139 | 54.5 | 129 |
+| `in_range`, 3 channels | 346 | 257 | 2449 | 1716 | 300 | 595 |
+
+---
+
 ## GPU resize benchmarks — native CUDA (NVRTC) — 2026-06-30
 
 Rewritten kernels using `cudarc` + NVRTC instead of CubeCL, enabling `__ldg`
