@@ -88,6 +88,10 @@ name = "bench_crop"
 
 [[bench]]
 harness = false
+name = "bench_padding"
+
+[[bench]]
+harness = false
 name = "bench_filters"
 
 [[bench]]

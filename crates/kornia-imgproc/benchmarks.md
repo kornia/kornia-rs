@@ -1034,3 +1034,29 @@ VPI is strong exactly where you would expect a fixed-function vision library to
 be: box blur is 13.4x the OpenCV CPU path at 4K, and warp-affine 9.2x. It is
 narrow, though. Sixteen of the forty-six operations in this matrix exist in VPI
 at all.
+
+## CPU reflection padding
+
+Intel Core i7-13700HX, Ubuntu under WSL2, four threads, single-channel `u8`,
+preallocated output. Times in microseconds. The thin image has 511 columns
+added on each side. The 1080p image has a 16-pixel border on all sides.
+
+| Input | Mode | Before (`b1d96085`) | After | OpenCV 5.1.0 |
+| --- | --- | ---: | ---: | ---: |
+| 2 × 1024 | Reflect | 26745 | 242 | 368 |
+| 2 × 1024 | Reflect101 | 117960 | 241 | 389 |
+| 1920 × 1080 | Reflect | 257 | 239 | 82 |
+| 1920 × 1080 | Reflect101 | 253 | 228 | 83 |
+
+Kornia columns show the median of six paired Criterion runs, alternating
+which build ran first for each case. On 1080p, one Reflect101 round was
+slower (262 µs versus 258 µs). The other five took 226–253 µs after the change.
+The reference uses the best of three batches of 50 calls
+with `opencv-python-headless` 5.1.0.95. All four outputs matched byte for byte.
+For 1080p, Kornia still visits each row twice, first to copy the center and
+then to fill the sides in parallel.
+
+```sh
+RAYON_NUM_THREADS=4 cargo bench -p kornia-imgproc --bench bench_padding -- --warm-up-time 1 --measurement-time 3 --sample-size 30
+python3 crates/kornia-imgproc/examples/bench_opencv_padding.py
+```
