@@ -1,5 +1,7 @@
 use kornia_image::{Image, ImageError};
 
+use super::sum_terms;
+
 /// Compute the Huber loss between two images.
 ///
 /// The Huber loss is a robust loss function that is less sensitive to outliers in data than the squared error loss.
@@ -68,21 +70,16 @@ pub fn huber<const C: usize>(
         ));
     }
 
-    let huber =
-        image1
-            .as_slice()
-            .iter()
-            .zip(image2.as_slice().iter())
-            .fold(0f32, |acc, (&a, &b)| {
-                let diff = a - b;
-                if diff.abs() <= delta {
-                    acc + 0.5 * diff.powi(2)
-                } else {
-                    acc + delta * (diff.abs() - 0.5 * delta)
-                }
-            });
+    let huber = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| {
+        let diff = a - b;
+        if diff.abs() <= delta {
+            0.5 * diff.powi(2)
+        } else {
+            delta * (diff.abs() - 0.5 * delta)
+        }
+    });
 
-    Ok(huber / (image1.numel() as f32))
+    Ok((huber / image1.numel() as f64) as f32)
 }
 
 #[cfg(test)]
@@ -109,6 +106,28 @@ mod tests {
 
         let huber = super::huber(&image1, &image2, 1.0)?;
         assert_eq!(huber, 2.5);
+
+        Ok(())
+    }
+
+    /// Regression for issue #1959: 4097 x 4097 values is just above 2^24, where
+    /// a single `f32` sum of halves stops growing.
+    #[test]
+    fn test_huber_large_image() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 4097,
+            height: 4097,
+        };
+        let image1 = Image::<_, 1>::from_size_val(size, 0f32)?;
+        let image2 = Image::<_, 1>::from_size_val(size, 1f32)?;
+
+        // Every difference is 1: quadratic branch, 0.5 per value.
+        let huber = super::huber(&image1, &image2, 1.0)?;
+        assert_eq!(huber, 0.5);
+
+        // Linear branch: 0.5 * (1 - 0.25) = 0.375 per value.
+        let huber = super::huber(&image1, &image2, 0.5)?;
+        assert_eq!(huber, 0.375);
 
         Ok(())
     }
