@@ -109,10 +109,8 @@ extern "C" __global__ void rgb_from_bayer_u8(
         if (c + 1 < cols) demosaic_px(src, dst, r + 1, c + 1, rows, cols, cell11);
     }
 }
-// cv2 border semantics: replace the 1-px frame with its interior neighbour
-// (rows first, then columns — corners resolve to the (1,1) interior pixel),
-// matching the CPU post-pass `bayer_border_replicate`. One thread per border
-// pixel; reads only interior values the demosaic kernel already wrote.
+// Match bayer_border_replicate: copy from the interior independently on
+// each axis. Clamping both coordinates gives the CPU's rows-then-columns result.
 extern "C" __global__ void bayer_border_replicate_u8(
     unsigned char* __restrict__ dst, int rows, int cols)
 {
@@ -124,9 +122,14 @@ extern "C" __global__ void bayer_border_replicate_u8(
     else if (i < 2 * cols)       { r = rows - 1; c = i - cols; }
     else if (i < 2 * cols + rows){ r = i - 2 * cols; c = 0; }
     else                         { r = i - 2 * cols - rows; c = cols - 1; }
-    // rows-then-cols copy order == clamp both coordinates into the interior.
-    int rs = min(max(r, 1), rows - 2);
-    int cs = min(max(c, 1), cols - 2);
+    int rs = rows >= 3 ? clampi(r, 1, rows - 2) : r;
+    int cs = cols >= 3 ? clampi(c, 1, cols - 2) : c;
+    // Other threads can read these pixels as sources on thin images.
+    if (rs == r && cs == c) return;
+    // Edges overlap at corners. Row threads own copies that change rows.
+    bool row_thread = i < 2 * cols;
+    bool copy_row = rs != r;
+    if (row_thread != copy_row) return;
     int d = (r * cols + c) * 3;
     int sidx = (rs * cols + cs) * 3;
     dst[d]     = dst[sidx];
@@ -185,10 +188,8 @@ pub fn launch_rgb_from_bayer_u8(
         .arg(&c11)
         .launch_cfg(cfg)?;
 
-    // cv2 border semantics: overwrite the 1-px frame from the interior
-    // (same stream — ordered after the demosaic). Skipped for images too
-    // small to have an interior, matching the CPU post-pass.
-    if rows >= 3 && cols >= 3 {
+    // Run after demosaicing on the same stream if either axis has an interior.
+    if rows >= 3 || cols >= 3 {
         let border = get_kernel(
             &BAYER_BORDER,
             stream,
@@ -219,7 +220,22 @@ mod tests {
     #[test]
     fn bayer_demosaic_bit_exact_vs_cpu_all_patterns_and_odd_sizes() {
         let stream = default_stream();
-        for (rows, cols) in [(48usize, 64usize), (23, 37), (1, 1), (3, 5)] {
+        for (rows, cols) in [
+            (48, 64),
+            (23, 37),
+            (3, 5),
+            (1, 1),
+            (2, 2),
+            (1, 3),
+            (3, 1),
+            (1, 7),
+            (2, 5),
+            (5, 2),
+            (1, 4),
+            (4, 1),
+            (2, 4),
+            (4, 2),
+        ] {
             let mosaic = pattern_u8(rows * cols);
             for pattern in [
                 BayerPattern::Rggb,
