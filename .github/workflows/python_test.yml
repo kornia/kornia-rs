@@ -99,6 +99,14 @@ jobs:
         if: steps.py315t.outputs.run == 'true'
         run: pixi run -e py315t py-test-threaded
 
+      # On the shortest job. pixi provides the GStreamer headers, plugins and tools.
+      - name: Test GStreamer feature
+        if: matrix.python-version == '3.9'
+        timeout-minutes: 15
+        env:
+          KORNIA_REQUIRE_GSTREAMER: "1" # fail instead of skipping
+        run: pixi run -e ${{ matrix.pixi-env }} bash -c 'cd kornia-py && maturin develop --uv -m Cargo.toml --locked --features gstreamer && python -m pytest -v tests/test_video.py'
+
       - name: Test Arrow feature
         if: matrix.python-version == '3.15'
         run: |
