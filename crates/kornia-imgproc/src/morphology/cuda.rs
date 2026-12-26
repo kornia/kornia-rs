@@ -1,5 +1,6 @@
-//! Device adapter for [`dilate`](super::dilate) / [`erode`](super::erode):
-//! routes u8 device pairs to the CUDA morphology kernel.
+//! Device adapter for [`dilate`](super::dilate) / [`erode`](super::erode) and
+//! their compositions [`open`](super::open) / [`close`](super::close): routes
+//! u8 device pairs to the CUDA morphology kernel.
 //!
 //! The CPU ops are generic over `T: Ord`; the GPU kernel is u8-only. The
 //! prologue in `ops.rs` forwards ANY device-touching call here, and this
@@ -7,14 +8,17 @@
 //! the typed no-GPU-kernel error (never a silent host fallback, which would
 //! read device pointers on the CPU).
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::CudaSlice;
 use kornia_image::{Image, ImageError};
 
-use crate::cuda::dispatch::{device_slices, dims_u32, no_gpu_kernel_err, untyped_device_err};
+use crate::color::kernel_common::check_size;
+use crate::cuda::dispatch::{
+    device_slices, dims_u32, no_gpu_kernel_err, pair_residency, untyped_device_err, Residency,
+};
 use crate::cuda::morphology::{launch_morphology_u8_cuda, MorphBorder, MorphOp};
 use crate::padding::PaddingMode;
 
@@ -34,6 +38,10 @@ struct CvalKey {
 
 static CVAL_CACHE: OnceLock<Mutex<HashMap<CvalKey, Arc<CudaSlice<u8>>>>> = OnceLock::new();
 const CVAL_CACHE_CAP: usize = 64;
+
+/// Most channels [`open_close_device`] accepts: [`morphology_device`] holds the
+/// border constant in 4 bytes.
+const MAX_CHANNELS: usize = 4;
 
 fn map_border(mode: PaddingMode) -> MorphBorder {
     match mode {
@@ -171,14 +179,66 @@ pub(super) fn morphology_device<T: 'static, const C: usize>(
     })
 }
 
+/// Run a device opening (`first` = erode) or closing (`first` = dilate): two
+/// [`morphology_device`] passes through a temporary on the source's stream.
+///
+/// The element type, the channel count, the sizes and the operand pair are
+/// checked before the temporary is allocated, so a call that fails one of these
+/// checks does no device work.
+pub(super) fn open_close_device<T: 'static, const C: usize>(
+    src: &Image<T, C>,
+    dst: &mut Image<T, C>,
+    kernel: &Kernel,
+    padding_mode: PaddingMode,
+    constant_value: [T; C],
+    first: MorphOp,
+) -> Result<(), ImageError> {
+    let (op_name, second) = match first {
+        MorphOp::Erode => ("open", MorphOp::Dilate),
+        MorphOp::Dilate => ("close", MorphOp::Erode),
+    };
+    // The downcasts succeed only for T == u8.
+    let (Some(src), Some(dst), Some(&cval)) = (
+        (src as &dyn Any).downcast_ref::<Image<u8, C>>(),
+        (dst as &mut dyn Any).downcast_mut::<Image<u8, C>>(),
+        (&constant_value as &dyn Any).downcast_ref::<[u8; C]>(),
+    ) else {
+        return Err(no_gpu_kernel_err(op_name, "u8 device images"));
+    };
+    if C > MAX_CHANNELS {
+        return Err(no_gpu_kernel_err(
+            op_name,
+            "u8 device images with 1 to 4 channels",
+        ));
+    }
+    // Swapped so the error reports (dst, src), like the host path.
+    check_size(dst, src)?;
+    let Residency::Device(exec) = pair_residency(src, dst)? else {
+        return Err(ImageError::Cuda(
+            "open_close_device called with host images".into(),
+        ));
+    };
+
+    exec.run(|stream| {
+        // Dropping `tmp` right after the second launch is sound: its memory is
+        // freed in stream order, after both passes. The second pass fences a
+        // `dst` on another stream again, which is redundant but harmless.
+        let mut tmp = Image::<u8, C>::zeros_cuda(src.size(), stream)?;
+        morphology_device(src, &mut tmp, kernel, padding_mode, cval, first)?;
+        morphology_device(&tmp, dst, kernel, padding_mode, cval, second)
+    })
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use crate::cuda::color::test_utils::{default_stream, pattern_u8};
-    use crate::morphology::{dilate, erode, Kernel, KernelShape};
+    use crate::morphology::{close, dilate, erode, open, Kernel, KernelShape};
     use crate::padding::PaddingMode;
-    use kornia_image::{Image, ImageSize};
+    use cudarc::driver::CudaStream;
+    use kornia_image::{Image, ImageError, ImageSize};
+    use std::sync::Arc;
 
     /// Runs `dilate` and `erode` on the host and on the device and asserts the
     /// outputs are byte-equal.
@@ -333,5 +393,168 @@ mod tests {
             matches!(&err, kornia_image::ImageError::Cuda(m) if m.contains("active taps")),
             "got {err:?}"
         );
+    }
+
+    type MorphFn<T, const C: usize> =
+        fn(&Image<T, C>, &mut Image<T, C>, &Kernel, PaddingMode, [T; C]) -> Result<(), ImageError>;
+
+    /// Runs `open` and `close` on the host and on the device, with `src` and
+    /// `dst` on the given streams, and asserts the outputs are byte-equal.
+    fn assert_open_close_device_equals_host<const C: usize>(
+        size: ImageSize,
+        kernel: &Kernel,
+        mode: PaddingMode,
+        cval: [u8; C],
+        src_stream: &Arc<CudaStream>,
+        dst_stream: &Arc<CudaStream>,
+    ) {
+        let src = Image::<u8, C>::new(size, pattern_u8(size.width * size.height * C)).unwrap();
+        let d_src = src.to_cuda(src_stream).unwrap();
+        let ops: [(&str, MorphFn<u8, C>); 2] = [("open", open), ("close", close)];
+        for (name, op) in ops {
+            let mut cpu_dst = Image::<u8, C>::from_size_val(size, 0).unwrap();
+            let mut d_dst = Image::<u8, C>::zeros_cuda(size, dst_stream).unwrap();
+            op(&src, &mut cpu_dst, kernel, mode, cval).unwrap();
+            op(&d_src, &mut d_dst, kernel, mode, cval).unwrap();
+            assert_eq!(
+                d_dst.to_host_owned().unwrap().as_slice(),
+                cpu_dst.as_slice(),
+                "{name} {size} C={C} {mode:?}: device must equal host"
+            );
+        }
+    }
+
+    /// `open`/`close` on device images are byte-identical to the host path for
+    /// 1 to 4 channels, every border mode, and images smaller than the kernel.
+    #[test]
+    fn open_close_u8_device_equals_host() {
+        let s = default_stream();
+        let kernels = [
+            Kernel::new(KernelShape::Box { size: 3 }),
+            Kernel::new(KernelShape::Cross { size: 5 }),
+            // Separable path when C = 1.
+            Kernel::new(KernelShape::Box { size: 5 }),
+            // Even-sized: the pad = size/2 offsets are asymmetric.
+            Kernel::new(KernelShape::Box { size: 4 }),
+        ];
+        for (width, height) in [(63, 41), (1, 17), (17, 1), (1, 1)] {
+            let size = ImageSize { width, height };
+            for kernel in &kernels {
+                for mode in PADDING_MODES {
+                    assert_open_close_device_equals_host::<1>(size, kernel, mode, [7], &s, &s);
+                    assert_open_close_device_equals_host::<2>(size, kernel, mode, [7, 9], &s, &s);
+                    assert_open_close_device_equals_host::<3>(
+                        size,
+                        kernel,
+                        mode,
+                        [7, 200, 128],
+                        &s,
+                        &s,
+                    );
+                    assert_open_close_device_equals_host::<4>(
+                        size,
+                        kernel,
+                        mode,
+                        [0, 1, 2, 3],
+                        &s,
+                        &s,
+                    );
+                }
+            }
+        }
+    }
+
+    /// HD images, with `src` and `dst` on the same stream and on two streams.
+    #[test]
+    fn open_close_hd_and_two_streams_device_equals_host() {
+        let s1 = default_stream();
+        let s2 = s1.context().new_stream().unwrap();
+        let hd = ImageSize {
+            width: 1280,
+            height: 720,
+        };
+        let box3 = Kernel::new(KernelShape::Box { size: 3 });
+        let mode = PaddingMode::Reflect101;
+        for (src_stream, dst_stream) in [(&s1, &s1), (&s1, &s2), (&s2, &s1)] {
+            assert_open_close_device_equals_host::<1>(hd, &box3, mode, [0], src_stream, dst_stream);
+            assert_open_close_device_equals_host::<3>(
+                hd, &box3, mode, [0; 3], src_stream, dst_stream,
+            );
+        }
+    }
+
+    /// Unsupported `open`/`close` calls return a typed error: a host/device
+    /// pair in either order, a non-u8 device pair, mismatched sizes, more than
+    /// 4 channels, and an element above the tap limit.
+    #[test]
+    fn open_close_unsupported_device_calls_error() {
+        let stream = default_stream();
+        let size = ImageSize {
+            width: 8,
+            height: 6,
+        };
+        let other = ImageSize {
+            width: 6,
+            height: 8,
+        };
+        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let mode = PaddingMode::Replicate;
+
+        let mut h8 = Image::<u8, 1>::from_size_val(size, 1).unwrap();
+        let mut d8 = Image::<u8, 1>::zeros_cuda(size, &stream).unwrap();
+        let mut d8_other = Image::<u8, 1>::zeros_cuda(other, &stream).unwrap();
+        let ops: [(&str, MorphFn<u8, 1>); 2] = [("open", open), ("close", close)];
+        for (name, op) in ops {
+            let err = op(&h8, &mut d8, &kernel, mode, [0]).unwrap_err();
+            assert!(
+                matches!(err, ImageError::MixedResidency),
+                "{name}: got {err:?}"
+            );
+            let err = op(&d8, &mut h8, &kernel, mode, [0]).unwrap_err();
+            assert!(
+                matches!(err, ImageError::MixedResidency),
+                "{name}: got {err:?}"
+            );
+            let err = op(&d8, &mut d8_other, &kernel, mode, [0]).unwrap_err();
+            assert!(
+                matches!(err, ImageError::InvalidImageSize(6, 8, 8, 6)),
+                "{name}: got {err:?}"
+            );
+        }
+
+        let too_big = Kernel::new(KernelShape::Ellipse {
+            width: 36,
+            height: 36,
+        });
+        let mut d8_dst = Image::<u8, 1>::zeros_cuda(size, &stream).unwrap();
+        for (name, op) in ops {
+            let err = op(&d8, &mut d8_dst, &too_big, mode, [0]).unwrap_err();
+            assert!(
+                matches!(&err, ImageError::Cuda(m) if m.contains("active taps")),
+                "{name}: got {err:?}"
+            );
+        }
+
+        let c5_src = Image::<u8, 5>::zeros_cuda(size, &stream).unwrap();
+        let mut c5_dst = Image::<u8, 5>::zeros_cuda(size, &stream).unwrap();
+        let ops: [(&str, MorphFn<u8, 5>); 2] = [("open", open), ("close", close)];
+        for (name, op) in ops {
+            let err = op(&c5_src, &mut c5_dst, &kernel, mode, [0; 5]).unwrap_err();
+            assert!(
+                matches!(&err, ImageError::Cuda(m) if m.contains(name) && m.contains("channels")),
+                "{name}: got {err:?}"
+            );
+        }
+
+        let d16_src = Image::<u16, 1>::zeros_cuda(size, &stream).unwrap();
+        let mut d16_dst = Image::<u16, 1>::zeros_cuda(size, &stream).unwrap();
+        let ops: [(&str, MorphFn<u16, 1>); 2] = [("open", open), ("close", close)];
+        for (name, op) in ops {
+            let err = op(&d16_src, &mut d16_dst, &kernel, mode, [0]).unwrap_err();
+            assert!(
+                matches!(&err, ImageError::Cuda(m) if m.contains(name) && m.contains("u8")),
+                "{name}: got {err:?}"
+            );
+        }
     }
 }
