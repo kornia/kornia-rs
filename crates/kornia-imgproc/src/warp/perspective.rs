@@ -31,24 +31,23 @@ fn adjugate3x3(m: &[f32; 9]) -> [f32; 9] {
 
 /// Invert a 3×3 homography matrix.
 ///
-/// Returns `None` for singular or near-singular matrices, and if the
-/// determinant or the inverse is not finite.  The singularity
-/// test is **scale-invariant**: the determinant is normalised by `|h[8]|³`
-/// before comparison so that a geometrically valid but unnormalised homography
-/// (all entries multiplied by a small scalar) is not incorrectly rejected —
-/// `det(kH) = k³ det(H)` would shrink the raw det below a fixed ε even when
-/// the geometry is perfectly sound.  Falls back to the raw det when `h[8]`
-/// itself is near zero.
+/// Test the determinant relative to the cube of the homogeneous scale.
+/// Keep the original coefficients for the inverse so its rounding is unchanged.
+/// A determinant that underflows to zero or has a non-finite reciprocal in
+/// `f32` cannot be inverted this way.
 pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     let det = determinant3x3(m);
-    // Normalise by |h[8]|³ to get a scale-invariant singularity indicator.
-    let h8_sq = m[8] * m[8];
-    let det_norm = if h8_sq > f32::EPSILON {
-        det / (h8_sq * m[8].abs())
+    if !det.is_finite() || det == 0.0 {
+        return None;
+    }
+    // When h[8] is zero, use the largest coefficient, capped at one so
+    // matrices that passed the previous raw determinant test still pass.
+    let scale = if m[8] != 0.0 {
+        m[8].abs()
     } else {
-        det
+        m.iter().fold(0.0f32, |a, b| a.max(b.abs())).min(1.0)
     };
-    if !det.is_finite() || det_norm.abs() < 1e-10 {
+    if (det / (scale * scale * scale)).abs() < 1e-10 {
         return None;
     }
     let adj = adjugate3x3(m);
@@ -83,6 +82,12 @@ fn transform_point(x: f32, y: f32, m: &[f32; 9]) -> (f32, f32) {
 /// # Returns
 ///
 /// The output image with shape (new_height, new_width, channels).
+///
+/// # Errors
+///
+/// Returns [`ImageError::CannotComputeDeterminant`] for a singular or nearly
+/// singular matrix, a determinant that underflows to zero in `f32`, or a
+/// non-finite determinant, reciprocal or inverse.
 ///
 /// # Example
 ///
@@ -190,8 +195,9 @@ pub fn warp_perspective<const C: usize>(
 ///
 /// * [`ImageError::UnsupportedInterpolation`] for
 ///   [`InterpolationMode::Bicubic`] and [`InterpolationMode::Lanczos`].
-/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular, or if its
-///   determinant or inverse is not finite in `f32`.
+/// * [`ImageError::CannotComputeDeterminant`] if `m` is singular or nearly
+///   singular, its determinant underflows to zero in `f32`, or its determinant,
+///   reciprocal or inverse is not finite.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -517,28 +523,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invert_homography_singular_returns_none() {
-        // All-zero matrix is singular.
-        let h = [0.0f32; 9];
-        assert!(super::invert_homography(&h).is_none());
+    const IDENTITY: [f32; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
 
-        // Rank-1 matrix (rows are scalar multiples).
-        let h2: [f32; 9] = [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 6.0, 9.0];
-        assert!(super::invert_homography(&h2).is_none());
+    #[test]
+    fn invert_homography_across_scales() {
+        let cases = [
+            (IDENTITY, true),
+            ([1., 0., 2., 0., 1., 3., 0., 0., 1.], true),
+            ([1., 0., 5000., 0., 1., 0., 0., 0., 1.], true),
+            ([1., 0., 0., 0., 0., 1., 0., 1., 0.], true),
+            ([0.; 9], false),
+            ([1., 2., 3., 2., 4., 6., 3., 6., 9.], false), // rank 1
+            ([1., 0., 0., 0., 1., 0., 0., 1., 0.], false), // rank 2
+        ];
+        for (h, invertible) in cases {
+            for scale in [1., 1e-3, 1e-4, -1e-4, 1e-6] {
+                let m = h.map(|v| v * scale);
+                assert_eq!(super::invert_homography(&m).is_some(), invertible, "{m:?}");
+            }
+        }
+        assert!(super::invert_homography(&IDENTITY.map(|v| v * 1e-20)).is_none());
     }
 
     #[test]
-    fn invert_homography_small_scale_accepted() {
-        // Scale-invariant check: H/1000 must still be accepted.
-        // A fixed-magnitude det threshold would reject this even though the
-        // geometry is perfectly valid.
-        let h: [f32; 9] = [1.0, 0.0, 2.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0];
-        let small: [f32; 9] = h.map(|v| v * 0.001);
-        assert!(
-            super::invert_homography(&small).is_some(),
-            "scaled-down valid H must not be rejected as singular"
-        );
+    fn warp_perspective_u8_scaled_identity() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 2,
+            height: 2,
+        };
+        let src = Image::<u8, 1>::new(size, vec![1, 2, 3, 4])?;
+        let mut dst = Image::from_size_val(size, 0)?;
+        let m = IDENTITY.map(|v| v * 1e-4);
+        super::warp_perspective_u8(&src, &mut dst, &m, super::InterpolationMode::Nearest)?;
+        assert_eq!(dst.as_slice(), src.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn warp_perspective_scaled_identity() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 2,
+            height: 2,
+        };
+        let src = Image::<f32, 1>::new(size, vec![1., 2., 3., 4.])?;
+        let mut dst = Image::from_size_val(size, 0.)?;
+        let m = IDENTITY.map(|v| v * 1e-4);
+        super::warp_perspective(&src, &mut dst, &m, super::InterpolationMode::Bilinear)?;
+        assert_eq!(dst.as_slice(), src.as_slice());
+        Ok(())
     }
 
     #[test]
