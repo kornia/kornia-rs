@@ -351,7 +351,7 @@ new too.
 - **Against NPP 12.4.1** (`nppiMirror_8u_C{1,3,4}R_Ctx`; RTX 4050 Laptop, driver 581.57, WSL2,
   clocks unlocked): one process launches `kernels.ptx` with the launcher's grid and NPP in turn
   on the same buffers, and compares their outputs. 100 launches between CUDA events, best of 5
-  rounds, median of 9 cycles, ms, kornia / NPP; the script is in the PR. With 1 pair of buffers,
+  rounds, median of 9 cycles, ms, kornia / NPP; the script is in #2018. With 1 pair of buffers,
   images that fit stay in the L2 cache; with 8 pairs in turn, the data comes from memory (12 to
   24 pairs take as long):
 
