@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaStream, DeviceRepr, ValidAsZeroBits};
 use kornia_image::{Image, ImageError};
-use kornia_tensor::MemoryDomain;
+use kornia_tensor::{Backend, MemoryDomain};
 
 /// Where a (src, dst) operand pair lives.
 pub(crate) enum Residency {
@@ -95,6 +95,10 @@ pub(crate) fn is_device<T, const C: usize>(img: &Image<T, C>) -> bool {
     )
 }
 
+fn unsupported_metal() -> ImageError {
+    ImageError::Metal("operation has no Metal kernel".into())
+}
+
 /// Classify a (src, dst) pair: both-host, both-device, or error on a mix.
 ///
 /// Device pairs must live on the **same device** (cross-device errors with
@@ -113,6 +117,11 @@ where
     match (is_device(src), is_device(dst)) {
         (false, false) => Ok(Residency::Host),
         (true, true) => {
+            match (src.0.storage.backend(), dst.0.storage.backend()) {
+                (Backend::Cuda, Backend::Cuda) => {}
+                (Backend::Metal, Backend::Metal) => return Err(unsupported_metal()),
+                _ => return Err(ImageError::MixedResidency),
+            }
             let s_stream = src
                 .0
                 .cuda_stream()
@@ -140,6 +149,9 @@ where
     if !is_device(src) {
         return Ok(Residency::Host);
     }
+    if src.0.storage.backend() == Backend::Metal {
+        return Err(unsupported_metal());
+    }
     let stream = src
         .0
         .cuda_stream()
@@ -157,6 +169,9 @@ pub(crate) fn device_exec_for<T>(
 where
     T: DeviceRepr + ValidAsZeroBits + 'static,
 {
+    if !dst.storage.domain().is_device_accessible() || dst.storage.backend() != Backend::Cuda {
+        return Err(ImageError::MixedResidency);
+    }
     let d_stream = dst
         .cuda_stream()
         .ok_or_else(|| untyped_device_err("destination"))?;
@@ -208,4 +223,36 @@ pub(crate) fn no_gpu_kernel_err(op: &str, constraint: &str) -> ImageError {
         "CUDA {op} supports {constraint} only; move the images to the host \
          (Image::to_host) to use the CPU path"
     ))
+}
+
+#[cfg(all(test, feature = "metal", target_vendor = "apple"))]
+mod tests {
+    use super::{pair_residency, single_residency};
+    use kornia_image::{metal::MetalContext, Image, ImageError, ImageSize};
+
+    #[test]
+    fn rejects_metal_without_a_cuda_device() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = MetalContext::system_default()?;
+        let size = ImageSize {
+            width: 1,
+            height: 1,
+        };
+        let host = Image::<u8, 1>::from_size_val(size, 0)?;
+        let metal = host.to_metal(&ctx)?;
+        assert!(matches!(
+            single_residency(&metal),
+            Err(ImageError::Metal(_))
+        ));
+        assert!(matches!(
+            pair_residency(&metal, &metal),
+            Err(ImageError::Metal(_))
+        ));
+        for (src, dst) in [(&metal, &host), (&host, &metal)] {
+            assert!(matches!(
+                pair_residency(src, dst),
+                Err(ImageError::MixedResidency)
+            ));
+        }
+        Ok(())
+    }
 }

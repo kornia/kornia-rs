@@ -82,10 +82,6 @@ impl<T: MetalElement, const C: usize> Image<T, C> {
 
     /// Waits for pending work and copies the pixels to host memory.
     ///
-    /// # Arguments
-    ///
-    /// * `self` - A contiguous Metal image.
-    ///
     /// # Returns
     ///
     /// An independent host image with the same size and pixel values.
@@ -99,10 +95,6 @@ impl<T: MetalElement, const C: usize> Image<T, C> {
     }
 
     /// Borrows the shared pixels without copying after pending work completes.
-    ///
-    /// # Arguments
-    ///
-    /// * `self` - A contiguous Metal image.
     ///
     /// # Returns
     ///
@@ -118,10 +110,6 @@ impl<T: MetalElement, const C: usize> Image<T, C> {
 
     /// Exclusively borrows the shared pixels after pending work completes.
     ///
-    /// # Arguments
-    ///
-    /// * `self` - A writable, contiguous Metal image.
-    ///
     /// # Returns
     ///
     /// A mutable slice in row, column, channel order. Writes update the
@@ -136,17 +124,9 @@ impl<T: MetalElement, const C: usize> Image<T, C> {
 
     /// Looks up the buffer's context without waiting for pending work.
     ///
-    /// # Arguments
-    ///
-    /// * `self` - An image on any backend.
-    ///
     /// # Returns
     ///
     /// The owning context for a Metal buffer, or `None` for other storage.
-    ///
-    /// # Errors
-    ///
-    /// This lookup is infallible.
     pub fn metal_context(&self) -> Option<&MetalContext> {
         self.0.metal_context()
     }

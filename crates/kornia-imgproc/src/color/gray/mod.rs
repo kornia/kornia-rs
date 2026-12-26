@@ -13,7 +13,7 @@ use crate::color::kernel_common::{check_size, sealed};
 ///
 /// | Type  | Kernel                                        |
 /// |-------|-----------------------------------------------|
-/// | `u8`  | `(77·R + 150·G + 29·B) >> 8` — NEON / AVX2  |
+/// | `u8`  | Rounded Q14 luma on CPU or Metal             |
 /// | `f32` | `0.299·R + 0.587·G + 0.114·B` — NEON / AVX2+FMA |
 /// | `f64` | Same weights, portable scalar                 |
 pub trait GrayFromRgb: sealed::Sealed + Sized {
@@ -24,6 +24,9 @@ pub trait GrayFromRgb: sealed::Sealed + Sized {
 
 impl GrayFromRgb for u8 {
     fn gray_from_rgb_impl(src: &Image<u8, 3>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
+        crate::try_metal!(src, dst, |ctx| crate::metal::color::gray::gray_from_rgb_u8(
+            src, dst, ctx
+        ));
         check_size(src, dst)?;
         kernels::gray_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
@@ -58,11 +61,13 @@ impl GrayFromRgb for f64 {
 ///
 /// | `T`   | Path                                              |
 /// |-------|---------------------------------------------------|
-/// | `u8`  | `(77·R + 150·G + 29·B) >> 8` via NEON or AVX2   |
+/// | `u8`  | Rounded Q14 luma on CPU or Metal                   |
 /// | `f32` | FMA-fused BT.601 via NEON `vld3q_f32` or AVX2   |
 /// | `f64` | Portable scalar BT.601                           |
 ///
-/// Large images (> 1 M px) are split across Rayon threads regardless of type.
+/// With the `metal` feature on Apple targets, two Metal-backed `u8` images
+/// run on their shared context. Large host images (> 1 M px) are split
+/// across threads when the `rayon` feature is enabled.
 ///
 /// # Arguments
 ///
@@ -77,7 +82,8 @@ impl GrayFromRgb for f64 {
 /// # Errors
 ///
 /// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` have different
-/// spatial dimensions.
+/// spatial dimensions. The Metal path returns [`ImageError::MixedResidency`]
+/// for mixed storage and [`ImageError::Metal`] for context or dispatch errors.
 ///
 /// # Example
 ///
@@ -124,6 +130,8 @@ where
 /// # Errors
 ///
 /// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// The Metal path returns [`ImageError::MixedResidency`] for mixed storage
+/// and [`ImageError::Metal`] for context or dispatch errors.
 pub fn gray_from_rgb_u8(src: &Image<u8, 3>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
     gray_from_rgb(src, dst)
 }

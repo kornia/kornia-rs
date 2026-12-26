@@ -42,7 +42,9 @@ class TestSemverChecks(unittest.TestCase):
             ["bincode", "cuda", "dlpack", "metal", "rayon", "serde", "std"],
         )
         self.assertEqual(semver_checks.discover_crate_features("kornia-io")[0], ["turbojpeg"])
-        self.assertEqual(semver_checks.discover_crate_features("kornia-imgproc")[0], ["cuda", "rayon"])
+        self.assertEqual(
+            semver_checks.discover_crate_features("kornia-imgproc")[0], ["cuda", "metal", "rayon"]
+        )
 
     def test_touched_publishable_crates_and_fragments(self):
         order = ["kornia-algebra", "kornia-image", "kornia-imgproc", "kornia-calib"]

@@ -258,6 +258,8 @@ jobs:
           pixi run cargo test --locked -p kornia-tensor --features metal,dlpack
           pixi run cargo clippy --locked -p kornia-image --all-targets --features metal,dlpack -- -D warnings
           pixi run cargo test --locked -p kornia-image --features metal,dlpack
+          pixi run cargo clippy --locked -p kornia-imgproc --all-targets --features metal -- -D warnings
+          pixi run cargo test --locked -p kornia-imgproc --features metal
 
   cross-platform-check-windows:
     name: Check - Windows
