@@ -19,6 +19,7 @@ mod canny;
 mod ccl;
 mod color;
 mod color_space;
+mod contours;
 mod cpu;
 mod crop;
 mod cuda_ext;
@@ -528,6 +529,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imgproc_mod.add_class::<sift::Sift>()?;
     imgproc_mod.add_class::<sift::PyKeypoint>()?;
     imgproc_mod.add_function(wrap_pyfunction!(canny::canny, &imgproc_mod)?)?;
+    imgproc_mod.add_function(wrap_pyfunction!(contours::find_contours, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(hough::hough_lines, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(
         ccl::connected_components_op,
