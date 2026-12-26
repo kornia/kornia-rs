@@ -2,8 +2,8 @@
 //! per-value references.
 
 use crate::threshold::{
-    compute_otsu_threshold, in_range, threshold_binary, threshold_binary_inverse, threshold_otsu,
-    threshold_to_zero, threshold_to_zero_inverse, threshold_truncate,
+    compute_otsu_threshold, in_range, in_range_pixels, threshold_binary, threshold_binary_inverse,
+    threshold_otsu, threshold_to_zero, threshold_to_zero_inverse, threshold_truncate,
 };
 use kornia_image::{Image, ImageError};
 use num_traits::Zero;
@@ -211,6 +211,11 @@ where
         assert_eq!(wrong, None, "{size:?}, {C} channels");
         // The bounds must split the pixels, or the check above proves little.
         assert!(dst.as_slice().contains(&0) && dst.as_slice().contains(&255));
+
+        // The loop for CPUs without AVX2, which `in_range` may not have used.
+        let mut portable = vec![7; dst.as_slice().len()];
+        in_range_pixels(src.as_slice(), &mut portable, &lower, &upper);
+        assert!(portable == dst.as_slice(), "{size:?}, {C} channels");
     }
     Ok(())
 }
@@ -247,6 +252,9 @@ fn in_range_matches_reference() -> Result<(), ImageError> {
     check_in_range(&u8_values, [10, 60], [220, 200])?;
     check_in_range(&u8_values, [10, 60, 0], [220, 200, 180])?;
     check_in_range(&u8_values, [10, 60, 0, 30], [220, 200, 180, 255])?;
+
+    let i8_values: Vec<i8> = u8_values.iter().map(|&v| v as i8).collect();
+    check_in_range(&i8_values, [-90, -60, -128], [100, 127, 80])?;
 
     check_in_range(&f32_values(), [-50.0], [20.0])?;
     check_in_range(&f32_values(), [-90.0, -50.0, 0.0], [90.0, 120.0, 140.0])?;

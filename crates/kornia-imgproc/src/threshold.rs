@@ -425,18 +425,53 @@ where
     }
 
     let kernel = |src: &[T], dst: &mut [u8], _: usize| {
-        for (dst_value, pixel) in dst.iter_mut().zip(src.as_chunks::<C>().0) {
-            let mut is_in_range = true;
-            for ((value, lower), upper) in pixel.iter().zip(lower_bound).zip(upper_bound) {
-                is_in_range &= (value >= lower) & (value <= upper);
-            }
-            *dst_value = if is_in_range { 255 } else { 0 };
+        // Only for one-byte values: with AVX2, `f32` images with three channels
+        // are slower.
+        #[cfg(target_arch = "x86_64")]
+        if size_of::<T>() == 1 && crate::simd::cpu_features().has_avx2 {
+            // SAFETY: AVX2 support was just checked.
+            unsafe { in_range_pixels_avx2(src, dst, lower_bound, upper_bound) };
+            return;
         }
+        in_range_pixels(src, dst, lower_bound, upper_bound);
     };
     let npixels = dst.as_slice().len();
     par_strip_dispatch_nm(src.as_slice(), dst.as_slice_mut(), npixels, C, 1, 1, kernel);
 
     Ok(())
+}
+
+/// Set `dst` to 255 for every pixel of `src` within the bounds, else to 0.
+#[inline(always)]
+pub(crate) fn in_range_pixels<T: PartialOrd, const C: usize>(
+    src: &[T],
+    dst: &mut [u8],
+    lower_bound: &[T; C],
+    upper_bound: &[T; C],
+) {
+    for (dst_value, pixel) in dst.iter_mut().zip(src.as_chunks::<C>().0) {
+        let mut is_in_range = true;
+        for ((value, lower), upper) in pixel.iter().zip(lower_bound).zip(upper_bound) {
+            is_in_range &= (value >= lower) & (value <= upper);
+        }
+        *dst_value = if is_in_range { 255 } else { 0 };
+    }
+}
+
+/// [`in_range_pixels`] compiled with AVX2 enabled.
+///
+/// # Safety
+///
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn in_range_pixels_avx2<T: PartialOrd, const C: usize>(
+    src: &[T],
+    dst: &mut [u8],
+    lower_bound: &[T; C],
+    upper_bound: &[T; C],
+) {
+    in_range_pixels(src, dst, lower_bound, upper_bound);
 }
 
 /// Write `map(value)` to `dst` for every value of `src`.
