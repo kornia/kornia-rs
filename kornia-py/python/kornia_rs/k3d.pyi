@@ -57,6 +57,23 @@ class PinholeCamera:
     def undistort(self, pixels: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]: ...
 
 
+class StereoRectifier:
+    def __init__(
+        self,
+        left_camera: PinholeCamera,
+        right_camera: PinholeCamera,
+        image_size: tuple[int, int],
+        rotation: npt.NDArray[np.float64],
+        translation: npt.NDArray[np.float64],
+    ) -> None: ...
+    @property
+    def baseline(self) -> float: ...
+    @property
+    def rectified_camera(self) -> PinholeCamera: ...
+    def rectify_left(self, image: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]: ...
+    def rectify_right(self, image: npt.NDArray[np.uint8]) -> npt.NDArray[np.uint8]: ...
+
+
 class FisheyeCamera:
     def __init__(
         self,

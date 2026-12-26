@@ -1,5 +1,7 @@
 //! Python bindings for camera projection APIs in `kornia_3d::camera`.
 
+pub(crate) mod stereo_rectifier;
+
 use crate::pyutils::{read_rows, rows_to_numpy, value_err};
 use kornia_3d::camera::{Camera as RuntimeCamera, CameraModel, FisheyeCamera, PinholeCamera};
 use kornia_algebra::{Vec2F64, Vec3F64};
