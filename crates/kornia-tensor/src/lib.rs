@@ -143,6 +143,7 @@
 //!   `cuda`, `dlpack`, `serde` and `bincode` features turn `std` back on.
 //! - `rayon` (default, implies `std`): data-parallel loops on the rayon pool.
 //!   Without it they run on the calling thread and return the same values.
+//! - `metal` (Apple targets, implies `std`): shared GPU buffers and synchronized host views.
 
 extern crate alloc;
 
@@ -179,6 +180,14 @@ pub mod serde;
 /// [`resource::MemoryDomain`] enum, [`resource::HostResource`] (kornia-owned host memory),
 /// and [`resource::ForeignResource`] (externally owned memory: numpy, gstreamer, dlpack, …).
 pub mod resource;
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod metal;
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub use crate::metal::{
+    metal_alloc, zeros_metal, MetalAllocator, MetalContext, MetalElement, MetalError, MetalResource,
+};
 
 /// CUDA device-memory integration via `cudarc 0.19`.
 ///

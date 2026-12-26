@@ -39,7 +39,7 @@ class TestSemverChecks(unittest.TestCase):
         self.assertEqual(semver_checks.discover_crate_features("kornia-oxide-kernels")[0], ["cuda"])
         self.assertEqual(
             semver_checks.discover_crate_features("kornia-tensor")[0],
-            ["bincode", "cuda", "dlpack", "rayon", "serde", "std"],
+            ["bincode", "cuda", "dlpack", "metal", "rayon", "serde", "std"],
         )
         self.assertEqual(semver_checks.discover_crate_features("kornia-io")[0], ["turbojpeg"])
         self.assertEqual(semver_checks.discover_crate_features("kornia-imgproc")[0], ["cuda", "rayon"])
