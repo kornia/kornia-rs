@@ -37,10 +37,16 @@ class VideoReader:
         """Seek to the start and set the speed to 1.0 (requires pipeline to be started and prerolled)."""
         ...
     def seek_time(self, sec: float, *, accurate: bool = True) -> None:
-        """Seek to ``sec`` seconds (requires pipeline to be started and prerolled)."""
+        """Seek to ``sec`` seconds (requires pipeline to be started and prerolled).
+
+        Not exact in MPEG-TS files: the seek can land before or after ``sec``.
+        """
         ...
     def seek_keyframe(self, sec: float) -> None:
-        """Fast seek to nearest keyframe <= ``sec`` (requires pipeline prerolled)."""
+        """Fast seek to nearest keyframe <= ``sec`` (requires pipeline prerolled).
+
+        In MPEG-TS files it can also land after ``sec``.
+        """
         ...
     def set_playback_speed(self, speed: float) -> None:
         """Set playback rate > 0 (requires pipeline to be started and prerolled).

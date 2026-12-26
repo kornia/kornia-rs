@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
+import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -25,9 +28,12 @@ EXPECTED_RGB8 = [
     130, 143, 156, 168, 181, 194, 207, 220, 233, 246,
 ]
 
+# CI sets this: a missing feature, tool or plugin then fails the tests instead of skipping them.
+REQUIRE_GSTREAMER = os.environ.get("KORNIA_REQUIRE_GSTREAMER") == "1"
+
 pytestmark = [
     pytest.mark.skipif(
-        not hasattr(K.io, "VideoReader"),
+        not hasattr(K.io, "VideoReader") and not REQUIRE_GSTREAMER,
         reason="kornia-py was built without the `gstreamer` feature",
     ),
     pytest.mark.iterations(1),
@@ -36,6 +42,19 @@ pytestmark = [
 
 def _frame_luma(img: K.image.Image) -> int:
     return int(np.asarray(img)[0, 0, 0])
+
+
+def _skip_or_fail(reason: str) -> None:
+    (pytest.fail if REQUIRE_GSTREAMER else pytest.skip)(reason)
+
+
+def _pause_and_wait(reader: K.io.VideoReader) -> None:
+    """Pause and wait for the state change, which GStreamer completes asynchronously."""
+    reader.pause()
+    deadline = time.monotonic() + 10.0
+    while reader.state != K.io.StreamerState.Paused:
+        assert time.monotonic() < deadline, f"still {reader.state} 10 s after pause()"
+        time.sleep(0.001)
 
 
 def test_video_enums() -> None:
@@ -119,8 +138,7 @@ def test_reset_and_pause() -> None:
         assert first_pass == EXPECTED_MONO8
         assert reader.grab() is None
 
-        reader.pause()
-        assert reader.state in (K.io.StreamerState.Paused, K.io.StreamerState.Playing)
+        _pause_and_wait(reader)
         reader.start()
         reader.reset()
         second_pass = [_frame_luma(f) for f in reader]
@@ -243,18 +261,75 @@ def test_grab_timeout_raises_timeout_error() -> None:
     with K.io.VideoReader(VIDEO_CLIP, K.io.ImageFormat.Rgb8) as reader:
         first = reader.grab()
         assert first is not None
-        reader.pause()
-        assert reader.state in (K.io.StreamerState.Paused, K.io.StreamerState.Playing)
+        _pause_and_wait(reader)
+        # A playing reader would reach EOS within this timeout and return None.
         with pytest.raises(TimeoutError):
-            while reader.grab(timeout_sec=0.0) is not None:
+            while reader.grab(timeout_sec=0.5) is not None:
                 pass
+
+
+# Run in their own process: its timeout ends a hang, even one that keeps the GIL.
+DROP_SCRIPT = """
+import os, sys, time
+import kornia_rs as K
+def is_open():
+    fds = (f"/proc/self/fd/{fd}" for fd in os.listdir("/proc/self/fd"))
+    return any(os.path.exists(fd) and os.path.samefile(fd, sys.argv[1]) for fd in fds)
+reader = K.io.VideoReader(sys.argv[1])
+reader.start()
+assert reader.grab(timeout_sec=30.0) is not None
+while reader.state != K.io.StreamerState.Playing:  # reached after the first frame
+    time.sleep(0.001)
+assert is_open()
+del reader
+assert not is_open(), "the dropped reader still has the file open"
+"""
+CLOSE_SCRIPT = """
+import sys, threading
+import kornia_rs as K
+reader = K.io.VideoReader(sys.argv[1])
+reader.start()
+assert reader.grab(timeout_sec=30.0) is not None
+reader.pause()
+errors = []
+def grab_until_closed():
+    try:
+        while reader.grab(timeout_sec=None) is not None:
+            pass
+    except RuntimeError as err:
+        errors.append(str(err))
+grabber = threading.Thread(target=grab_until_closed, daemon=True)
+grabber.start()
+grabber.join(0.5)
+assert grabber.is_alive(), "grab() did not block on the paused reader"
+reader.close()
+grabber.join(10.0)
+assert not grabber.is_alive(), "close() did not end the blocked grab()"
+assert len(errors) == 1 and "closed" in errors[0], errors
+"""
+
+
+@pytest.mark.parallel_threads(1)
+@pytest.mark.parametrize(
+    "script",
+    [
+        pytest.param(
+            DROP_SCRIPT,
+            id="drop_while_playing",
+            marks=pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc"),
+        ),
+        pytest.param(CLOSE_SCRIPT, id="close_during_blocking_grab"),
+    ],
+)
+def test_reader_stops(script: str) -> None:
+    subprocess.run([sys.executable, "-c", script, str(VIDEO_CLIP)], check=True, timeout=60)
 
 
 @pytest.mark.parallel_threads(1)
 def test_videotestsrc_roundtrip(tmp_path: Path) -> None:
     gst_launch = shutil.which("gst-launch-1.0")
     if gst_launch is None:
-        pytest.skip("gst-launch-1.0 not installed")
+        _skip_or_fail("gst-launch-1.0 not installed")
 
     clip = tmp_path / "videotestsrc.webm"
     res = subprocess.run(
@@ -278,7 +353,7 @@ def test_videotestsrc_roundtrip(tmp_path: Path) -> None:
         check=False,
     )
     if res.returncode != 0:
-        pytest.skip(f"videotestsrc VP8 pipeline unavailable: {res.stderr.strip()}")
+        _skip_or_fail(f"videotestsrc VP8 pipeline unavailable: {res.stderr.strip()}")
 
     with K.io.VideoReader(clip, K.io.ImageFormat.Rgb8) as reader:
         frames = list(reader)
