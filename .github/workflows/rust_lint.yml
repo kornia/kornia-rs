@@ -249,13 +249,15 @@ jobs:
 
       # The only CI step that compiles the Metal code. These runners have a Metal
       # device, so the GPU tests run too; the timeout covers a wait that hangs.
-      - name: Lint and test kornia-tensor on Metal
+      - name: Lint and test Metal crates
         timeout-minutes: 15
         run: |
           export SDKROOT="$(xcrun --show-sdk-path)"
           export CONDA_BUILD_SYSROOT="$SDKROOT"
           pixi run cargo clippy --locked -p kornia-tensor --all-targets --features metal,dlpack -- -D warnings
           pixi run cargo test --locked -p kornia-tensor --features metal,dlpack
+          pixi run cargo clippy --locked -p kornia-image --all-targets --features metal,dlpack -- -D warnings
+          pixi run cargo test --locked -p kornia-image --features metal,dlpack
 
   cross-platform-check-windows:
     name: Check - Windows
