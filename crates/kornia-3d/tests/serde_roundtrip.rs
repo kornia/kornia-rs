@@ -111,3 +111,22 @@ fn pose_rejects_non_finite_values_on_load() {
     assert!(load("(NaN,0,0)", "(0,0,0,1)").is_err());
     assert!(load("(inf,0,0)", "(0,0,0,1)").is_err());
 }
+
+#[test]
+fn pose_quaternion_tolerance_and_reflection() {
+    let load = |w: f64| {
+        let text = format!(r#"{{"translation":[0,0,0],"rotation":[0,0,0,{w}]}}"#);
+        serde_json::from_str::<Pose3d>(&text)
+    };
+    assert!(load(0.9995).is_ok());
+    assert!(load(1.0005).is_ok());
+    assert!(load(1.002).is_err());
+
+    let mut reflection = Pose3d::IDENTITY;
+    reflection.rotation = Mat3F64::from_cols(
+        Vec3F64::new(-1.0, 0.0, 0.0),
+        Vec3F64::new(0.0, 1.0, 0.0),
+        Vec3F64::new(0.0, 0.0, 1.0),
+    );
+    assert!(serde_json::to_string(&reflection).is_err());
+}
