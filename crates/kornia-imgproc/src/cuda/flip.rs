@@ -74,7 +74,7 @@ fn horizontal_flip_u8_kernel(
 }
 
 /// Rows per block, or more for an image too tall for the grid. With the usual 8,
-/// 3 channels at 1918x1080 took 19% longer.
+/// a 3-channel 1918x1080 image in the L2 cache took 19% longer.
 const BLOCK_ROWS: u32 = 4;
 
 /// Mirror each row of `src` into `dst`, both tightly packed. An image without

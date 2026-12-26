@@ -19,11 +19,11 @@ use crate::parallel::{par_row_chunks, par_row_chunks_mut};
 /// # Errors
 ///
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
-/// * [`ImageError::MixedResidency`] if only one of them is in host memory.
-/// * [`ImageError::DeviceMismatch`] if they are on different GPUs.
-/// * [`ImageError::UnsupportedDevice`] if images on a GPU are not `u8`, and
-///   [`ImageError::UnsupportedChannelCount`] if they do not have 1, 3 or 4
-///   channels. Copy such images to the host first.
+/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`.
+/// * [`ImageError::MixedResidency`] if only one of two `u8` images is in host
+///   memory, and [`ImageError::DeviceMismatch`] if they are on different GPUs.
+/// * [`ImageError::UnsupportedChannelCount`] if two `u8` images on a GPU do not
+///   have 1, 3 or 4 channels. Copy images without a GPU kernel to the host first.
 /// * [`ImageError::Cuda`] if images on a GPU have more than 2,097,120 rows or
 ///   `i32::MAX` columns or are not typed CUDA resources, or if the launch fails.
 ///

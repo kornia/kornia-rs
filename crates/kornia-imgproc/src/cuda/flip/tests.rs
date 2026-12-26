@@ -219,12 +219,21 @@ where
 /// in unified memory; empty images are a no-op.
 #[test]
 fn horizontal_flip_device_errors_and_empty_images() {
+    let stream = default_stream();
     for alloc in [
         Image::zeros_cuda as Alloc<f32, 3>,
         Image::zeros_cuda_unified,
     ] {
-        let result = flip_new(alloc, [4, 2]);
-        assert!(matches!(result, Err(ImageError::UnsupportedDevice)));
+        let mut host = Image::from_size_val([4, 2].into(), 0.0).unwrap();
+        let mut image = alloc(host.size(), &stream).unwrap();
+        // Also when paired with a host image: the pixel type is checked first.
+        for result in [
+            flip_new(alloc, [4, 2]),
+            horizontal_flip(&image, &mut host),
+            horizontal_flip(&host, &mut image),
+        ] {
+            assert!(matches!(result, Err(ImageError::UnsupportedDevice)));
+        }
     }
     for alloc in [Image::zeros_cuda as Alloc<u8, 2>, Image::zeros_cuda_unified] {
         for size in [[4, 2], [0, 5]] {
@@ -235,7 +244,6 @@ fn horizontal_flip_device_errors_and_empty_images() {
             ));
         }
     }
-    let stream = default_stream();
     for alloc in [Image::zeros_cuda as Alloc<u8, 3>, Image::zeros_cuda_unified] {
         let mut host = test_image::<3>(4, 2);
         let mut image = alloc([4, 2].into(), &stream).unwrap();
