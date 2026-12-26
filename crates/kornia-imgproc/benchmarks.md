@@ -353,7 +353,9 @@ Same machine, OpenCV build and command as the Otsu table above, with `'^fixed_le
 filter. OpenCV is `threshold` and `inRange`; the bench asserts that the outputs are equal before
 it times them. Times are in µs, and each is the median of three criterion medians, one from
 each run. Most entries varied by less than 30% between runs, a few by more, so treat small gaps as
-noise. `f32` at 1920×1080 was too noisy to list.
+noise. `f32` at 1920×1080 was too noisy to list. The `in_range` rows are from 2026-12-26, with
+its AVX2 path for `u8`; without AVX2, three `u8` channels take 342 and 2288 µs. The 332 µs
+at 1920×1080 is a good case: later runs, some on a busy machine, took 414 to 1802 µs.
 
 | Function | kornia u8 640×480 | OpenCV | kornia u8 1920×1080 | OpenCV | kornia f32 640×480 | OpenCV |
 |---|---:|---:|---:|---:|---:|---:|
@@ -362,8 +364,8 @@ noise. `f32` at 1920×1080 was too noisy to list.
 | `threshold_truncate` | 9.1 | 10.3 | 115 | 116 | 68.2 | 64.6 |
 | `threshold_to_zero` | 8.9 | 10.8 | 125 | 132 | 67.2 | 71.8 |
 | `threshold_to_zero_inverse` | 9.4 | 10.3 | 117 | 126 | 72.0 | 69.6 |
-| `in_range`, 1 channel | 14.6 | 21.9 | 124 | 139 | 54.5 | 129 |
-| `in_range`, 3 channels | 346 | 257 | 2449 | 1716 | 300 | 595 |
+| `in_range`, 1 channel | 10.1 | 20.8 | 119 | 137 | 55.6 | 119 |
+| `in_range`, 3 channels | 39.2 | 227 | 332 | 1622 | 300 | 583 |
 
 ---
 
