@@ -16,6 +16,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
+| `adjust_brightness_f32` | PTX sm_75 | pending | pending | pending | new device path |
 
 ## System
 
@@ -370,3 +371,10 @@ new too.
 - `bench_cuda_oxide` agrees where memory is the limit: fastest cycle 0.288 and 0.385 ms at 4K
   with 3 and 4 channels. Its other GPU times are not quoted: this GPU clocks down while the CPU
   arm runs and takes 0.2-0.4 s to recover, longer than a GPU arm.
+
+## `adjust_brightness_f32`
+
+The brightness cases use one f32 channel, factor 0.25 and clipping enabled.
+They check the output against the CPU before timing and count eight bytes per
+value read and written. The parity tests compare NaNs by classification and
+all other values by bits, including signed zero. Jetson timing is pending.

@@ -67,6 +67,16 @@ where
 ///
 /// The result is clamped to the range [0.0, 1.0] if clip_output is true.
 ///
+/// With the `cuda` feature, two device-resident `f32` images run on the
+/// source stream for any channel count, without implicit transfers. The
+/// `'static` bound permits runtime pixel type selection. Host images still
+/// support any floating-point type satisfying the bounds.
+///
+/// With CUDA, `f32` images in unified memory now run on the GPU. The call
+/// returns before the GPU finishes. Synchronize the CUDA context before the
+/// CPU reads `dst` or reuses `src`. Other pixel types in unified memory
+/// now return an error.
+///
 /// # Arguments
 ///
 /// * `src` - The input image.
@@ -81,6 +91,23 @@ where
 /// # Errors
 ///
 /// Returns an [ImageError::InvalidImageSize] if the sizes of `src` and `dst` do not match.
+/// With CUDA, mixed pairs return [`ImageError::MixedResidency`], different
+/// devices return [`ImageError::DeviceMismatch`], and unsupported device
+/// types or launch failures return [`ImageError::Cuda`].
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageError};
+/// use kornia_imgproc::enhance::adjust_brightness;
+/// # fn main() -> Result<(), ImageError> {
+/// let src = Image::<f32, 1>::new([2, 1].into(), vec![0.25, 0.875])?;
+/// let mut dst = Image::from_size_val(src.size(), 0.0)?;
+/// adjust_brightness(&src, &mut dst, 0.25, true)?;
+/// assert_eq!(dst.as_slice(), &[0.5, 1.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn adjust_brightness<T, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -88,7 +115,7 @@ pub fn adjust_brightness<T, const C: usize>(
     clip_output: bool,
 ) -> Result<(), ImageError>
 where
-    T: Float + std::fmt::Debug + Send + Sync + Copy,
+    T: Float + std::fmt::Debug + Send + Sync + Copy + 'static,
 {
     if src.size() != dst.size() {
         return Err(ImageError::InvalidImageSize(
@@ -99,6 +126,45 @@ where
         ));
     }
 
+    #[cfg(feature = "cuda")]
+    {
+        use crate::cuda::dispatch::{
+            device_slices, is_device, no_gpu_kernel_err, untyped_device_err,
+        };
+        use std::any::Any;
+
+        match (is_device(src), is_device(dst)) {
+            (false, false) => {}
+            (true, true) => {
+                let (Some(src), Some(dst), Some(&factor)) = (
+                    (src as &dyn Any).downcast_ref::<Image<f32, C>>(),
+                    (dst as &mut dyn Any).downcast_mut::<Image<f32, C>>(),
+                    (&factor as &dyn Any).downcast_ref::<f32>(),
+                ) else {
+                    return Err(no_gpu_kernel_err("adjust_brightness", "f32 device images"));
+                };
+                crate::try_device!(src, dst, |stream| {
+                    let n = src.numel();
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    let (x, y) = device_slices!(src, dst);
+                    crate::cuda::enhance::launch_adjust_brightness_f32(
+                        stream,
+                        x,
+                        y,
+                        n,
+                        factor,
+                        clip_output,
+                    )
+                    .map_err(ImageError::from)
+                });
+            }
+            _ => return Err(ImageError::MixedResidency),
+        }
+    }
+
+    // Both adjust_brightness_f32 kernels mirror this addition and ordered clamp.
     if clip_output {
         let zero = T::zero();
         let one = T::one();
@@ -169,6 +235,47 @@ mod tests {
         )?;
         let dst = Image::<f32, 1>::from_size_val(src.size(), 0.0)?;
         Ok((src, dst))
+    }
+
+    #[test]
+    fn adjust_brightness_special_values() -> Result<(), ImageError> {
+        let src = TestImage::new([5, 1].into(), vec![-0.0, f32::NAN, -1.0, 1.0, 2.0])?;
+        let mut dst = TestImage::from_size_val(src.size(), 0.0)?;
+        for clip in [false, true] {
+            super::adjust_brightness(&src, &mut dst, -0.0, clip)?;
+            let values = dst.as_slice();
+            assert_eq!(values[0].to_bits(), (-0.0f32).to_bits());
+            assert!(values[1].is_nan());
+            let expected = if clip {
+                [0.0, 1.0, 1.0]
+            } else {
+                [-1.0, 1.0, 2.0]
+            };
+            assert_eq!(values[2..], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adjust_brightness_host_shapes() -> Result<(), ImageError> {
+        for size in [[0, 1], [1, 0], [3, 5]] {
+            let src = Image::<f64, 2>::from_size_val(size.into(), 0.25)?;
+            let mut dst = Image::from_size_val(src.size(), 0.0)?;
+            super::adjust_brightness(&src, &mut dst, 0.5, true)?;
+            assert!(dst.as_slice().iter().all(|&v| v == 0.75));
+            let mut wrong = Image::from_size_val([1, 1].into(), 0.0)?;
+            assert!(matches!(
+                super::adjust_brightness(&src, &mut wrong, 0.5, false),
+                Err(ImageError::InvalidImageSize(..))
+            ));
+        }
+        let src = TestImage::from_size_val([3, 5].into(), 0.25)?;
+        let mut transposed = TestImage::from_size_val([5, 3].into(), 0.0)?;
+        assert!(matches!(
+            super::adjust_brightness(&src, &mut transposed, 0.5, false),
+            Err(ImageError::InvalidImageSize(..))
+        ));
+        Ok(())
     }
 
     #[test]
