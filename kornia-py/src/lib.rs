@@ -602,6 +602,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<camera::PyPinholeCamera>()?;
     k3d_mod.add_class::<camera::PyFisheyeCamera>()?;
     k3d_mod.add_class::<camera::PyCamera>()?;
+    k3d_mod.add_class::<camera::stereo_rectifier::PyStereoRectifier>()?;
     k3d_mod.add_class::<sampling::PySampling>()?;
     k3d_mod.add_class::<sampling::PyRansacStats>()?;
     k3d_mod.add(
