@@ -22,11 +22,14 @@ use std::{hint::black_box, sync::Arc, time::Instant};
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::{
-    color::{apply_colormap, bgr_from_rgb, gray_from_rgb_u8, sepia_from_rgb_u8, ColormapType},
+    color::{
+        apply_colormap, bgr_from_rgb, gray_from_rgb_u8, rgb_from_bgra, rgb_from_rgba,
+        sepia_from_rgb_u8, ColormapType,
+    },
     cuda::color::{
         gray::launch_gray_from_rgb_u8,
         misc::{launch_apply_colormap_u8, launch_sepia_from_rgb_u8},
-        swizzle::launch_bgr_from_rgb_u8,
+        swizzle::{launch_bgr_from_rgb_u8, launch_rgb_from_rgba_u8},
         CudaColorError,
     },
 };
@@ -153,6 +156,60 @@ const fn colormap(size: (usize, usize)) -> Case {
     }
 }
 
+/// CPU reference: `rgb_from_rgba` (drop alpha) on a `size` image.
+fn rgb_from_rgba_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<4, 3>(size, input, |src, dst| rgb_from_rgba(src, dst, None))
+}
+
+/// GPU arm: public `launch_rgb_from_rgba_u8` (`swapped = false`, `background = None`).
+fn rgb_from_rgba_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_rgb_from_rgba_u8(stream, src, dst, size.width * size.height, false, None)
+}
+
+/// `rgb_from_rgba_u8` at `size`: 4 bytes read and 3 written per pixel.
+const fn rgb_from_rgba_case(size: (usize, usize)) -> Case {
+    Case {
+        op: "rgb_from_rgba_u8",
+        size,
+        in_ch: 4,
+        bytes_per_px: 7,
+        cpu: rgb_from_rgba_cpu,
+        gpu: rgb_from_rgba_gpu,
+    }
+}
+
+/// CPU reference: `rgb_from_bgra` (drop alpha, swap R/B) on a `size` image.
+fn rgb_from_bgra_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
+    cpu_op::<4, 3>(size, input, |src, dst| rgb_from_bgra(src, dst, None))
+}
+
+/// GPU arm: public `launch_rgb_from_rgba_u8` (`swapped = true`, `background = None`).
+fn rgb_from_bgra_gpu(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    size: ImageSize,
+) -> Result<(), CudaColorError> {
+    launch_rgb_from_rgba_u8(stream, src, dst, size.width * size.height, true, None)
+}
+
+/// `rgb_from_bgra_u8` at `size`: 4 bytes read and 3 written per pixel.
+const fn rgb_from_bgra_case(size: (usize, usize)) -> Case {
+    Case {
+        op: "rgb_from_bgra_u8",
+        size,
+        in_ch: 4,
+        bytes_per_px: 7,
+        cpu: rgb_from_bgra_cpu,
+        gpu: rgb_from_bgra_gpu,
+    }
+}
+
 const CASES: &[Case] = &[
     gray((320, 240)),
     gray((1920, 1080)),
@@ -166,6 +223,12 @@ const CASES: &[Case] = &[
     colormap((320, 240)),
     colormap((1920, 1080)),
     colormap((3840, 2160)),
+    rgb_from_rgba_case((320, 240)),
+    rgb_from_rgba_case((1920, 1080)),
+    rgb_from_rgba_case((3840, 2160)),
+    rgb_from_bgra_case((320, 240)),
+    rgb_from_bgra_case((1920, 1080)),
+    rgb_from_bgra_case((3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.
@@ -275,11 +338,13 @@ fn main() {
         Err(_) => "NVRTC fallback",
     };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
         path("gray_from_rgb_u8"),
         path("bgr_from_rgb_u8"),
         path("apply_colormap_u8"),
+        path("rgb_from_rgba_u8"),
+        path("rgb_from_bgra_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     println!();

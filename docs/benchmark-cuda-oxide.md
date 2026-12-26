@@ -11,6 +11,10 @@ One row per kernel (and arch), plus a short section. Method:
 | `bgr_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | yes (also sm_89 RTX 2000 Ada) | 0.514 | 1.23-1.27 | 1.001 min, 1.000 median (clocks locked) |
 | `apply_colormap_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.193 | 1.21-1.35 (1 thread) | 0.631 min, 0.631 median (clocks unlocked; 0.92 on 2026-12-09) |
 | `apply_colormap_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.362 | not recorded | 0.39 median (clocks locked) |
+| `rgb_from_rgba_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.223 | 1.85-1.97 (20 threads) | 1.005 min, 0.998 median (unlocked; 0.575 median at 1080p) |
+| `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599 | not recorded | 0.70 median (clocks locked) |
+| `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
+| `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
 
 ## System
 
@@ -305,3 +309,31 @@ thread goes byte by byte over 4 pixels one block stride apart.
   0.152 at 320x240; `LUT` on a 3-channel input into a preallocated `dst`
   9.60 / 1.55, 2.38 / 0.38, 0.087 / 0.087. kornia's CPU path (1 thread), over
   the 8 library-comparison runs: 1.22-1.26, 0.27-0.28, 0.010.
+
+## `rgb_from_rgba_u8` and `rgb_from_bgra_u8`
+
+4->3 channel strip (drop alpha; `bgra` also swaps R and B), 4 px/thread: aligned full quads do four `u32` loads (16 bytes), `w.swap_bytes() >> 8` for BGRA so R, G, and B sit in the low three bytes, and three `u32` stores (12 RGB bytes, dropping the top byte). For the final partial quad, or when `src` or `dst` is not 4-byte aligned (an odd-offset DLPack slice), threads fall back to a byte path (stride 1 for an aligned tail, or block-stride over 4 pixels when unaligned, as in `apply_colormap_u8`, with no early return on `q` before the branch so threads past the last quad still handle their unaligned pixels). Replaces main's 1 px/thread NVRTC kernels as default while keeping them as fallbacks; the `_bg_` alpha-blend variants remain on NVRTC (#1591).
+
+- **Codegen (`ptxas -v`, `sm_75`/`sm_87`/`sm_89`):** both `rgb_from_rgba_u8` and `rgb_from_bgra_u8` use 14 registers, 0 bytes stack frame, and 0 spill stores/loads.
+- **Parity:** `rgb_from_rgba_u8_bit_exact`, `rgb_from_bgra_u8_bit_exact`, `*_nvrtc_fallback_bit_exact`, `rgb_from_rgba_u8_degenerate_npixels`, `rgb_from_rgba_u8_kernel_selection`, `rgb_from_rgba_u8_misaligned_alias`, `rgb_from_rgba_u8_orders_streams`, and `rgb_from_rgba_u8_shape_and_residency` pass against public CPU `rgb_from_rgba` / `rgb_from_bgra`; `orin-test-bench.sh` passes all 17 PTX entries on `sm_121`, and maintainer Orin (`sm_87`) tests pass sizes, tails, all 16 offset pairs, forced fallback, and error cases.
+- **vs main's NVRTC on Jetson Orin (`sm_87`, MAXN_SUPER, GPU clocks locked at 1020 MHz):** `scripts/cuda-oxide/orin-test-bench.sh --base origin/main --cycles 6` (base `2a26e203`; best cycle minimum / median of cycle medians, ms):
+
+  | Kernel | Size | head (oxide) | main (NVRTC) | head/main |
+  |---|---|---:|---:|---:|
+  | `rgb_from_rgba_u8` | 1920x1080 | 0.1538 / 0.1542 | 0.2191 / 0.2196 | 0.70 |
+  | `rgb_from_rgba_u8` | 3840x2160 | 0.5988 / 0.5993 | 0.8577 / 0.8593 | 0.70 |
+  | `rgb_from_bgra_u8` | 1920x1080 | 0.1539 / 0.1542 | 0.2196 / 0.2202 | 0.70 |
+  | `rgb_from_bgra_u8` | 3840x2160 | 0.5990 / 0.5997 | 0.8604 / 0.8611 | 0.70 |
+
+  Unchanged kernels stayed within 0.3% of `main` in the same run.
+- **vs main's NVRTC on RTX Spark N1X (`sm_121`, driver 621.14, CUDA 13.5, clocks unlocked):** `scripts/cuda-oxide/orin-test-bench.sh --base upstream/main --cycles 5` (base `eec7cfcd`, head `8e9d958f`; separate target dirs, binaries alternated; best cycle minimum / median of cycle medians, ms; 320x240 is launch-bound and omitted):
+
+  | Kernel | Size | head (oxide) | main (NVRTC) | head/main |
+  |---|---|---:|---:|---:|
+  | `rgb_from_rgba_u8` | 3840x2160 | 0.2191 / 0.2230 | 0.2180 / 0.2234 | 1.005 / 0.998 |
+  | `rgb_from_rgba_u8` | 1920x1080 | 0.0127 / 0.0276 | 0.0172 / 0.0480 | 0.738 / 0.575 |
+  | `rgb_from_bgra_u8` | 3840x2160 | 0.2190 / 0.2200 | 0.2179 / 0.2218 | 1.005 / 0.992 |
+  | `rgb_from_bgra_u8` | 1920x1080 | 0.0125 / 0.0274 | 0.0187 / 0.0480 | 0.668 / 0.571 |
+
+  At 4K (~58 MB read+write) both paths saturate DRAM bandwidth (~265 GB/s); at 1080p unlocked clocks alternate between a boosted state (~0.013 ms oxide vs ~0.017-0.019 ms NVRTC) and a base state (~0.027-0.028 ms oxide vs ~0.048 ms NVRTC), with oxide faster in both states.
+- **External GPU baselines (VPI / OpenCV CUDA / NPP):** VPI, OpenCV CUDA, and NPP were not measured.

@@ -3,9 +3,10 @@
 //!
 //! Mirrors `color/rgb/kernels.rs` (u8/f32 swizzles) and the `alpha_blend`
 //! helper in `color/rgb/mod.rs` (f32 blend with `roundf`, matching Rust
-//! `f32::round` half-away-from-zero semantics). RGB8 ↔ BGR8 is a cuda-oxide
-//! kernel (`kornia-oxide-kernels/device/src/color.rs`), with its NVRTC twin
-//! below as the fallback; the rest are NVRTC.
+//! `f32::round` half-away-from-zero semantics). RGB8 ↔ BGR8 and the plain
+//! RGBA8/BGRA8 → RGB8 strips are cuda-oxide kernels
+//! (`kornia-oxide-kernels/device/src/color.rs`), with the NVRTC kernels below
+//! as fallbacks; the rest are NVRTC.
 
 use std::sync::Arc;
 
@@ -131,6 +132,8 @@ const EXPAND_F32_FNS: &[&str] = &["rgba_from_rgb_f32", "bgra_from_rgb_f32"];
 // 4→3 strips. `swap` variants read BGRA; `_bg` variants alpha-blend over a
 // uniform background — separate entries, so no per-pixel branch on has_bg.
 // Blend math matches color/rgb/mod.rs::alpha_blend (f32, roundf = Rust round).
+// The two plain entries are the fallback for the cuda-oxide kernels, one pixel
+// per thread, for GPUs older than sm_75 and builds without real PTX.
 static STRIP_U8_SRC: &str = r#"
 __device__ __forceinline__ unsigned char blend1(
     unsigned char c, unsigned char bg, float alpha)
@@ -388,10 +391,50 @@ pub fn launch_bgra_from_rgb_f32(
 
 /// Launch RGBA8/BGRA8 → RGB8 with an optional uniform background blend.
 ///
-/// `swapped = false` reads RGBA order, `true` reads BGRA. With
-/// `background = Some(bg)` each channel is alpha-blended over `bg` exactly
-/// like the CPU `alpha_blend` (f32 math, round-half-away-from-zero); with
-/// `None` the alpha channel is dropped.
+/// Without a background the alpha channel is dropped, bit-exact vs the CPU
+/// path. That kernel is written in Rust
+/// (`kornia-oxide-kernels/device/src/color.rs`) and strips 4 pixels per thread:
+/// in whole words, or byte by byte when `src` or `dst` is not 4-byte aligned
+/// (an alias at an odd offset). On a GPU older than sm_75, in a build without
+/// real PTX, or if that module fails to load, the NVRTC kernel (one pixel per
+/// thread) runs instead.
+///
+/// With a background each channel is alpha-blended over it with the CPU path's
+/// formula (f32 math, round-half-away-from-zero), always by an NVRTC kernel.
+///
+/// # Arguments
+///
+/// * `stream` - Stream to launch on.
+/// * `src` - Interleaved 4-channel bytes, at least `4 * npixels` long.
+/// * `dst` - Interleaved RGB output, at least `3 * npixels` long.
+/// * `npixels` - Pixel count, at least one.
+/// * `swapped` - `false` reads RGBA order, `true` reads BGRA.
+/// * `background` - RGB color to blend over, or `None` to drop alpha.
+///
+/// # Returns
+///
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+///
+/// Returns [`CudaColorError::Cuda`] for zero pixels or if the launch fails,
+/// [`CudaColorError::TooManyPixels`] if `4 * npixels` exceeds `u32::MAX`,
+/// [`CudaColorError::SliceTooSmall`] if a buffer is short, or
+/// [`CudaColorError::Compile`] if no kernel is available (NVRTC failed to
+/// compile).
+///
+/// # Example
+///
+/// ```no_run
+/// use kornia_imgproc::cuda::color::swizzle::launch_rgb_from_rgba_u8;
+/// let stream = cudarc::driver::CudaContext::new(0)?.default_stream();
+/// let npixels = 640 * 480;
+/// let rgba = stream.alloc_zeros::<u8>(4 * npixels)?;
+/// let mut rgb = stream.alloc_zeros::<u8>(3 * npixels)?;
+/// launch_rgb_from_rgba_u8(&stream, &rgba, &mut rgb, npixels, false, None)?;
+/// stream.synchronize()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn launch_rgb_from_rgba_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -400,27 +443,105 @@ pub fn launch_rgb_from_rgba_u8(
     swapped: bool,
     background: Option<[u8; 3]>,
 ) -> Result<(), CudaColorError> {
-    check_len("src", src.len(), npixels * 4)?;
-    check_len("dst", dst.len(), npixels * 3)?;
-    let index = match (swapped, background.is_some()) {
-        (false, false) => 0, // rgb_from_rgba_u8
-        (true, false) => 1,  // rgb_from_bgra_u8
-        (false, true) => 2,  // rgb_from_rgba_bg_u8
-        (true, true) => 3,   // rgb_from_bgra_bg_u8
-    };
-    let kernel = get_kernel_suite(&STRIP_U8, stream, STRIP_U8_SRC, STRIP_U8_FNS, index)?;
-    let n = npixels as u32;
-    // Hoisted so the borrows live as long as the launch builder.
-    let bg = background.unwrap_or_default();
-    let (bg_r, bg_g, bg_b) = (bg[0] as u32, bg[1] as u32, bg[2] as u32);
-    let builder = kernel.launch_builder(stream).arg(src).arg(dst).arg(&n);
-    if background.is_some() {
-        builder.arg(&bg_r).arg(&bg_g).arg(&bg_b).launch_1d(n)?;
+    let which = StripU8Kernel::Auto;
+    launch_rgb_from_rgba_u8_with(stream, src, dst, npixels, swapped, background, which)
+}
+
+/// Which plain RGBA8/BGRA8 → RGB8 kernel to launch.
+#[derive(Clone, Copy)]
+enum StripU8Kernel {
+    /// cuda-oxide, else NVRTC.
+    Auto,
+    /// NVRTC only. Only tests pick it.
+    #[allow(dead_code)]
+    Nvrtc,
+}
+
+/// The plain strip kernel for `which` (BGRA input if `swapped`) and the pixels
+/// each of its threads handles: under `Auto` the cuda-oxide one if it loads,
+/// else the NVRTC one (compiled once, cached). Errors only if NVRTC fails.
+fn strip_u8_kernel(
+    stream: &Arc<CudaStream>,
+    swapped: bool,
+    which: StripU8Kernel,
+) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
+    // `index` is the position in `STRIP_U8_FNS`.
+    let (entry, index) = if swapped {
+        (oxide::entry::RGB_FROM_BGRA_U8, 1)
     } else {
-        builder.launch_1d(n)?;
+        (oxide::entry::RGB_FROM_RGBA_U8, 0)
+    };
+    if let StripU8Kernel::Auto = which {
+        // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
+        // loader caches a permanent failure, so after one this is a lookup.
+        if let Ok(k) = oxide::__private::kernel(stream, entry) {
+            return Ok((k, PxPerThread::Four));
+        }
     }
+    let k = get_kernel_suite(&STRIP_U8, stream, STRIP_U8_SRC, STRIP_U8_FNS, index)?;
+    Ok((k, PxPerThread::One))
+}
+
+/// [`launch_rgb_from_rgba_u8`] with the plain kernel picked by `which`; a
+/// background always takes the NVRTC blend kernel. Bad counts and short slices
+/// fail before a kernel is fetched.
+fn launch_rgb_from_rgba_u8_with(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    npixels: usize,
+    swapped: bool,
+    background: Option<[u8; 3]>,
+    which: StripU8Kernel,
+) -> Result<(), CudaColorError> {
+    // A zero-thread grid is a launch error; fail before the kernel fetch.
+    if npixels == 0 {
+        return Err(CudaColorError::Cuda(
+            "rgb_from_rgba requires at least one pixel".into(),
+        ));
+    }
+    // Every kernel here indexes `src` in u32 (`4 * i`).
+    let src_len = npixels
+        .checked_mul(4)
+        .filter(|&e| e <= u32::MAX as usize)
+        .ok_or(CudaColorError::TooManyPixels { npixels })?;
+    check_len("src", src.len(), src_len)?;
+    check_len("dst", dst.len(), npixels * 3)?;
+    let n = npixels as u32;
+
+    if let Some(bg) = background {
+        // rgb_from_rgba_bg_u8 or rgb_from_bgra_bg_u8 in `STRIP_U8_FNS`.
+        let index = if swapped { 3 } else { 2 };
+        let kernel = get_kernel_suite(&STRIP_U8, stream, STRIP_U8_SRC, STRIP_U8_FNS, index)?;
+        let [bg_r, bg_g, bg_b] = bg.map(u32::from);
+        kernel
+            .launch_builder(stream)
+            .arg(src)
+            .arg(dst)
+            .arg(&n)
+            .arg(&bg_r)
+            .arg(&bg_g)
+            .arg(&bg_b)
+            .launch_1d(n)?;
+        return Ok(());
+    }
+
+    let (kernel, px_per_thread) = strip_u8_kernel(stream, swapped, which)?;
+    let threads = match px_per_thread {
+        PxPerThread::One => n,
+        PxPerThread::Four => n.div_ceil(4),
+    };
+    kernel
+        .launch_builder(stream)
+        .arg(src)
+        .arg(dst)
+        .arg(&n)
+        .launch_1d(threads)?;
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod strip_tests;
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {

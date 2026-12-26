@@ -258,3 +258,104 @@ pub unsafe fn apply_colormap_u8(src: *const u8, lut: *const u32, dst: *mut u8, n
         }
     }
 }
+
+/// Shared body of the two alpha strips: four loads, then three stores, for the
+/// 4 pixels of a thread. `SWAP` reads BGRA instead of RGBA.
+///
+/// # Safety
+///
+/// As [`rgb_from_rgba_u8`].
+#[inline(always)]
+unsafe fn strip_alpha_u8<const SWAP: bool>(src: *const u8, dst: *mut u8, npixels: u32) {
+    let (dim, t) = (thread::blockDim_x(), thread::threadIdx_x());
+    let block = thread::blockIdx_x() * dim;
+    let q = block + t;
+    let p = q * 4;
+    let aligned = (src as usize | dst as usize) % 4 == 0;
+    if aligned && p + 4 <= npixels {
+        // SAFETY: `src` is 4-byte aligned and pixel `p` is word `p`; `p..p + 4`
+        // are below `npixels`, so the four words lie within `4 * npixels` bytes.
+        let s32 = unsafe { (src as *const u32).add(p as usize) };
+        // SAFETY: word 0 of the four above.
+        let w0 = unsafe { *s32 };
+        // SAFETY: word 1 of the four above.
+        let w1 = unsafe { *s32.add(1) };
+        // SAFETY: word 2 of the four above.
+        let w2 = unsafe { *s32.add(2) };
+        // SAFETY: word 3 of the four above.
+        let w3 = unsafe { *s32.add(3) };
+        // R, G, B in the low three bytes; the top byte is dropped below.
+        let rgb = |w: u32| if SWAP { w.swap_bytes() >> 8 } else { w };
+        let (w0, w1, w2, w3) = (rgb(w0), rgb(w1), rgb(w2), rgb(w3));
+        // dst = r0 g0 b0 r1 | g1 b1 r2 g2 | b2 r3 g3 b3
+        // SAFETY: `dst` is 4-byte aligned and words `3q..3q + 3` hold the 12 RGB
+        // bytes of pixels `p..p + 4`, within `3 * npixels`.
+        let d32 = unsafe { (dst as *mut u32).add((q * 3) as usize) };
+        // SAFETY: word 0 of the three above.
+        unsafe { *d32 = (w0 & 0x00FF_FFFF) | (w1 << 24) };
+        // SAFETY: word 1 of the three above.
+        unsafe { *d32.add(1) = ((w1 >> 8) & 0xFFFF) | (w2 << 16) };
+        // SAFETY: word 2 of the three above.
+        unsafe { *d32.add(2) = ((w2 >> 16) & 0xFF) | (w3 << 8) };
+    } else {
+        // The final partial quad, or, unaligned, pixels one block stride apart,
+        // as in `apply_colormap_u8`. No early return on `q`: unaligned, a
+        // thread past the last quad still owns pixels.
+        let (first, stride) = if aligned {
+            (p, 1)
+        } else {
+            (block * 4 + t, dim)
+        };
+        let (ri, bi) = if SWAP { (2, 0) } else { (0, 2) };
+        for k in 0..4 {
+            let i = first + k * stride;
+            if i >= npixels {
+                return;
+            }
+            // SAFETY: `i < npixels`, so bytes `4i..4i + 3` are within `4 * npixels`.
+            let s = unsafe { src.add((i * 4) as usize) };
+            // SAFETY: `ri <= 2`, a byte of pixel `i`.
+            let r = unsafe { *s.add(ri) };
+            // SAFETY: byte 1 of pixel `i`.
+            let g = unsafe { *s.add(1) };
+            // SAFETY: `bi <= 2`, a byte of pixel `i`.
+            let b = unsafe { *s.add(bi) };
+            // SAFETY: `i < npixels`, so bytes `3i..3i + 3` are within `3 * npixels`.
+            let d = unsafe { dst.add((i * 3) as usize) };
+            // SAFETY: byte 0 of the three above.
+            unsafe { *d = r };
+            // SAFETY: byte 1 of the three above.
+            unsafe { *d.add(1) = g };
+            // SAFETY: byte 2 of the three above.
+            unsafe { *d.add(2) = b };
+        }
+    }
+}
+
+/// RGBA8 -> RGB8 (drop alpha), 4 px/thread: four u32 loads, three u32 stores;
+/// the final partial quad falls back to bytes. When `src` or `dst` is not
+/// 4-byte aligned (a DLPack slice at an odd offset), every thread goes byte by
+/// byte over 4 pixels one block stride apart.
+///
+/// # Safety
+///
+/// `src` holds `4 * npixels` bytes and `dst` `3 * npixels`; `dst` does not
+/// overlap `src`; `4 * npixels <= u32::MAX`; the launch is 1-D, in blocks of
+/// 256 threads, with `npixels.div_ceil(4)` threads rounded up to whole blocks.
+/// `launch_rgb_from_rgba_u8` checks the lengths and the range and sizes the grid.
+#[kernel]
+pub unsafe fn rgb_from_rgba_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    // SAFETY: the caller upholds this kernel's contract, which is the helper's.
+    unsafe { strip_alpha_u8::<false>(src, dst, npixels) }
+}
+
+/// BGRA8 -> RGB8 (drop alpha, swap R and B); otherwise as [`rgb_from_rgba_u8`].
+///
+/// # Safety
+///
+/// As [`rgb_from_rgba_u8`].
+#[kernel]
+pub unsafe fn rgb_from_bgra_u8(src: *const u8, dst: *mut u8, npixels: u32) {
+    // SAFETY: the caller upholds this kernel's contract, which is the helper's.
+    unsafe { strip_alpha_u8::<true>(src, dst, npixels) }
+}
