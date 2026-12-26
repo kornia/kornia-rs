@@ -29,6 +29,10 @@ use crate::{
 /// refills its own [`RowRing`], so shorter runs would mostly redo that work.
 const MIN_ROWS_PER_SPLIT: usize = 16;
 
+/// Smallest output byte volume that justifies parallelising [`pyrdown_2x`]:
+/// below this (e.g. 640x480 to 320x240) a plain loop beats parallel dispatch.
+const PYRDOWN_PAR_MIN_BYTES: usize = 256 * 1024;
+
 /// Rounding term of a Q14 fixed-point shift.
 const Q14_ROUND: i32 = 1 << 13;
 
@@ -46,7 +50,8 @@ const STACK_TAPS: usize = 32;
 /// `Nearest` is usually faster than converting through RGB, and so on aarch64 are
 /// `Bilinear` and downscaling with `Bicubic` or `Lanczos`. Upscaling with those two, or
 /// with `Bilinear` to exactly double size (about 5x on one thread), can be slower.
-/// Elsewhere `Bicubic` and `Lanczos` can be slower at any scale.
+/// On x86_64 with AVX2 the same packed conversion, halving and single-channel
+/// kernels are vectorized; elsewhere `Bicubic` and `Lanczos` can be slower at any scale.
 ///
 /// # Arguments
 ///
@@ -170,7 +175,14 @@ fn resize_nearest(src: &Uyvy8, dst: &mut Uyvy8) {
 /// `Bilinear` at exactly half size, where every tap weighs one half: the same
 /// bytes as [`resize_bilinear`].
 fn pyrdown_2x(src: &Uyvy8, dst: &mut Uyvy8) {
-    par_rows_exact_mut(dst.as_slice_mut(), src.width())
+    let row_bytes = src.width();
+    if dst.as_slice().len() < PYRDOWN_PAR_MIN_BYTES {
+        for (y, dst_row) in dst.as_slice_mut().chunks_exact_mut(row_bytes).enumerate() {
+            pyrdown_row_uyvy(packed_row(src, 2 * y), packed_row(src, 2 * y + 1), dst_row);
+        }
+        return;
+    }
+    par_rows_exact_mut(dst.as_slice_mut(), row_bytes)
         .enumerate()
         .with_min_len(MIN_ROWS_PER_SPLIT)
         .for_each(|(y, dst_row)| {
