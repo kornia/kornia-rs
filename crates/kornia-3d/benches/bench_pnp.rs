@@ -2,15 +2,19 @@
 //! `RansacParams` (seed 0), EPnP, AP3P and P3P, across inlier ratios and a planar
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
-//! The budget group compares Auto with full refinement on a larger scene.
+//! The budget group compares Auto with full refinement on a larger scene. The
+//! rig groups time generalized P3P against the lifted AP3P on a three-camera rig.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use kornia_3d::camera::Ray;
+use kornia_3d::pnp::rig::{ap3p_lifted, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
     solve_pnp_ransac, up2p::solve_up2p_multi, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
     UP2PParams,
 };
+use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F32};
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32, SO3F64};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
@@ -266,6 +270,117 @@ fn bench_auto_refit(c: &mut Criterion) {
     group.finish();
 }
 
+/// `N_POINTS` matches of a three-camera rig (forward; 70° right, 11 cm away; 110° left, 9 cm
+/// away), camera by camera, f = 500 px: points 2 to 10 m away with uniform ±1 px noise. With
+/// `outliers`, every match `i` with `i % 5 < 2` looks in a random direction instead.
+fn rig_scene(outliers: bool) -> Vec<RayMatch> {
+    let mut rng = StdRng::seed_from_u64(7);
+    let turn = |v: Vec3F64| SO3F64::exp(v).matrix();
+    let truth = Pose3d::new(
+        turn(Vec3F64::new(0.05, -0.3, 0.1)),
+        Vec3F64::new(0.4, -0.2, 1.3),
+    );
+    let cameras = [(0.0f64, 0.0), (70.0, 0.11), (-110.0, -0.09)].map(|(yaw, x)| {
+        let rotation = turn(Vec3F64::new(0.0, yaw.to_radians(), 0.0));
+        Pose3d::new(rotation, Vec3F64::new(x, 0.0, 0.0))
+    });
+    (0..N_POINTS)
+        .map(|i| {
+            let camera = &cameras[i * cameras.len() / N_POINTS];
+            let [x, y, depth, nx, ny, ox, oy] =
+                std::array::from_fn(|_| rng.random_range(-1.0..1.0));
+            let p_camera = Vec3F64::new(0.8 * x, 0.6 * y, 1.0) * (6.0 + 4.0 * depth);
+            let seen = if outliers && i % 5 < 2 {
+                Vec3F64::new(0.8 * ox, 0.6 * oy, 1.0)
+            } else {
+                p_camera / p_camera.z + Vec3F64::new(nx, ny, 0.0) / 500.0
+            };
+            RayMatch {
+                ray: Ray {
+                    origin: camera.translation,
+                    direction: camera.rotation * seen.normalize(),
+                },
+                axis: camera.rotation * Vec3F64::new(0.0, 0.0, 1.0),
+                point_world: truth
+                    .inverse()
+                    .transform_point(&camera.transform_point(&p_camera)),
+                pixel_scale: 500.0,
+            }
+        })
+        .collect()
+}
+
+/// Time gP3P on 1000 random triples of the rig scene (across cameras and within the first
+/// camera) and the lifted AP3P on the same one-camera triples, then both RANSAC drivers on the
+/// scene with 40 % outliers (4 px threshold, at most 1000 draws; the lifted one draws from the
+/// first camera's matches).
+fn bench_rig(c: &mut Criterion) {
+    let matches = rig_scene(false);
+    let first_camera = matches
+        .iter()
+        .take_while(|m| m.ray.origin == matches[0].ray.origin)
+        .count();
+    let mut rng = StdRng::seed_from_u64(11);
+    let mut triples = |n: usize| -> Vec<[RayMatch; 3]> {
+        (0..1000)
+            .map(|_| {
+                let picked = rand::seq::index::sample(&mut rng, n, 3);
+                std::array::from_fn(|k| matches[picked.index(k)])
+            })
+            .collect()
+    };
+    let (any, one) = (triples(N_POINTS), triples(first_camera));
+    // Input for bench_poselib_gp3p.py: one line per cross-camera triple with its origins,
+    // directions and world points, then each gp3p pose as rotation rows and translation.
+    if let Ok(path) = std::env::var("KORNIA_GP3P_TRIPLES") {
+        let line = |t: &[RayMatch; 3]| {
+            let rays = t
+                .iter()
+                .flat_map(|m| [m.ray.origin, m.ray.direction, m.point_world]);
+            let mut values: Vec<f64> = rays.flat_map(|v| v.to_array()).collect();
+            for pose in gp3p(t) {
+                values.extend(pose.rotation.transpose().to_cols_array());
+                values.extend(pose.translation.to_array());
+            }
+            values
+                .iter()
+                .map(f64::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let lines: Vec<String> = any.iter().map(line).collect();
+        std::fs::write(path, lines.join("\n") + "\n").expect("write KORNIA_GP3P_TRIPLES");
+    }
+    let mut group = c.benchmark_group("rig_three_point_x1000");
+    for (name, triples, solve) in [
+        (
+            "gp3p_any_camera",
+            &any,
+            gp3p as fn(&[RayMatch; 3]) -> Vec<Pose3d>,
+        ),
+        ("gp3p_one_camera", &one, gp3p),
+        ("ap3p_lifted_one_camera", &one, ap3p_lifted),
+    ] {
+        group.bench_function(name, |bench| {
+            bench.iter(|| {
+                triples
+                    .iter()
+                    .map(|t| solve(std::hint::black_box(t)).len())
+                    .sum::<usize>()
+            })
+        });
+    }
+    group.finish();
+    let matches = rig_scene(true);
+    assert!(ransac_gp3p(&matches, 4.0, 1000, 0).unwrap().is_some());
+    let mut group = c.benchmark_group("rig_ransac_200_40pct_outliers");
+    group.bench_function("gp3p", |b| b.iter(|| ransac_gp3p(&matches, 4.0, 1000, 0)));
+    group.bench_function("lifted_ap3p", |b| {
+        b.iter(|| ransac_lifted_ap3p(&matches, first_camera, 4.0, 1000, 0))
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_pnp_ransac,
@@ -273,6 +388,7 @@ criterion_group!(
     bench_epnp,
     bench_refine_pose_lm,
     bench_three_point,
-    bench_two_point
+    bench_two_point,
+    bench_rig
 );
 criterion_main!(benches);

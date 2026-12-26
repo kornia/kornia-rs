@@ -1,21 +1,31 @@
 //! Absolute pose of a multi-camera rig from 2D-3D matches given as rays.
 //!
 //! Each match is a ray of one rig camera (origin and unit direction in the rig
-//! frame) and the world point it sees. Minimal samples come from one camera:
-//! [`ap3p_lifted`](crate::pnp::rig::ap3p_lifted) solves AP3P (Ke and Roumeliotis, CVPR 2017, through
-//! [`solve_ap3p_multi`](crate::pnp::ap3p::solve_ap3p_multi)) in a virtual pinhole at the shared
-//! origin and lifts the poses to the rig. Three rays with different origins
-//! return no pose; this is not a generalized P3P (gP3P, UPnP) solver. The
-//! RANSAC driver draws hypotheses from a prefix of the matches (one camera's)
-//! and scores them on every camera of the rig, in pixels on each camera's image
-//! plane.
+//! frame) and the world point it sees. Two minimal solvers:
+//!
+//! - [`ap3p_lifted`](crate::pnp::rig::ap3p_lifted) solves AP3P (Ke and Roumeliotis, CVPR 2017, through
+//!   [`solve_ap3p_multi`](crate::pnp::ap3p::solve_ap3p_multi)) in a virtual pinhole at the shared
+//!   origin of three rays of one camera and lifts the poses to the rig. Its
+//!   RANSAC driver draws hypotheses from a prefix of the matches (one camera's).
+//! - [`gp3p`](crate::pnp::rig::gp3p) (generalized P3P) solves three rays with any origins, and
+//!   [`ransac_gp3p`](crate::pnp::rig::ransac_gp3p) draws them from every camera.
+//!
+//! Both RANSAC drivers score hypotheses on every camera of the rig, in pixels
+//! on each camera's image plane.
 
 use super::ap3p::solve_ap3p_multi;
 use super::PnPError;
+use crate::ba_affine::centroid_and_rms;
 use crate::camera::Ray;
 use crate::pose::Pose3d;
 use crate::ransac::{run, Estimator, RansacConfig, Sampler, ThresholdConsensus};
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3F64};
+
+mod gp3p;
+#[cfg(test)]
+mod tests_gp3p;
+
+pub use gp3p::{gp3p, ransac_gp3p, Gp3pEstimator};
 
 /// A 2D-3D match as a ray of a multi-camera rig, everything in the rig frame.
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +41,7 @@ pub struct RayMatch {
     pub pixel_scale: f64,
 }
 
-/// The outcome of [`ransac_lifted_ap3p`].
+/// The outcome of [`ransac_lifted_ap3p`] and [`ransac_gp3p`].
 #[derive(Debug, Clone)]
 pub struct RigPnPResult {
     /// The world-to-rig pose.
@@ -85,16 +95,7 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
         *pixel = Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32);
     }
     // kornia's AP3P is f32: centre and scale the points so its rounding is relative.
-    let centre = matches
-        .iter()
-        .fold(Vec3F64::ZERO, |acc, m| acc + m.point_world)
-        / 3.0;
-    let scale = (matches
-        .iter()
-        .map(|m| (m.point_world - centre).dot(m.point_world - centre))
-        .sum::<f64>()
-        / 3.0)
-        .sqrt();
+    let (centre, scale) = centroid_and_rms(&matches.map(|m| m.point_world));
     if !spread_enough(scale) {
         return Vec::new();
     }
@@ -185,8 +186,9 @@ impl Estimator for LiftedAp3pEstimator {
     }
 }
 
-/// Only used with the validated prefix and fixed sample size of lifted AP3P.
-/// Its splitmix64 state gives the same draws on every platform.
+/// Only used with the validated prefix and fixed sample size of lifted AP3P,
+/// and over all matches for gP3P. Its splitmix64 state gives the same draws on
+/// every platform.
 struct PrefixSampler {
     state: u64,
     prefix: usize,

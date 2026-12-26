@@ -21,7 +21,7 @@ pub mod p3p;
 /// Upright two-point solver (UP2P) for a known vertical direction.
 pub mod up2p;
 
-/// Multi-camera rig pose from ray matches: AP3P lifted to the rig, with RANSAC.
+/// Multi-camera rig pose from ray matches: AP3P lifted to the rig and generalized P3P, with RANSAC.
 pub mod rig;
 
 /// SQPnP: least-squares pose from all points, for flat targets that are small or noisy.

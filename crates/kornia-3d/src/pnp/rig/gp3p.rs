@@ -1,0 +1,510 @@
+//! Generalized P3P (gP3P): the rig pose from three matches whose rays may
+//! come from different cameras.
+//!
+//! The matches `(o_i, d_i, X_i)` (ray origin, unit bearing, world point) put
+//! the rig-frame points at `P_i = o_i + λ_i d_i`. A rigid motion keeps the
+//! distances, so each pair of matches gives a quadric in two depths,
+//!
+//! ```text
+//! f_ij = |o_i + λ_i d_i − o_j − λ_j d_j|² − |X_i − X_j|² = 0,
+//! ```
+//!
+//! Grunert's P3P equations when the origins coincide. The system has up to 8
+//! solutions, the roots of an octic (Chen and Chang, "On pose recovery for
+//! generalized visual sensors", TPAMI 2004; Nistér and Stewénius, "A minimal
+//! solution to the generalised 3-point pose problem", JMIV 2007). Here the
+//! octic comes from norms. For a fixed `λ1`, `f12` and `f13` are monic
+//! quadratics `λ2² + p₁₂ λ2 + q₁₂` and `λ3² + p₁₃ λ3 + q₁₃`, and `f23` reduced
+//! by them is `u + v λ3` with `u` and `v` linear in `λ2`. Its product over the
+//! two roots `λ3` is `u² − p₁₃ u v + q₁₃ v²`, which `f12` reduces to `α + β λ2`;
+//! the product of that over the two roots `λ2`, `α² − p₁₂ α β + q₁₂ β²`, is the
+//! octic in `λ1`. Each positive root, and each critical point where the octic
+//! nearly vanishes (a double root whose sign change rounding can hide), gives
+//! with the positive roots of the two quadratics depths that Newton's method on
+//! the three quadrics polishes and checks. The pose maps the world triangle onto
+//! the rig one.
+
+use super::{ray_residual_sq, spread_enough, PrefixSampler, RayMatch, RigPnPResult};
+use crate::ba_affine::centroid_and_rms;
+use crate::camera::{roots_between, roots_in};
+use crate::pnp::PnPError;
+use crate::pose::{quadratic_roots, Pose3d, ROOT_EPS};
+use crate::ransac::{run, Estimator, RansacConfig, ThresholdConsensus};
+use kornia_algebra::{Mat3F64, Vec3F64};
+use std::ops::{Add, Mul, Sub};
+
+/// Solutions of the three quadrics at most (Bézout).
+const MAX_SOLUTIONS: usize = 8;
+/// Largest first depth searched, in units of the world points' spread.
+const MAX_DEPTH: f64 = 1e6;
+/// Largest residual, relative to the squared depths, of a root combination
+/// worth polishing; a wrong branch is off by about the squared depths.
+const NEAR_TOL: f64 = 1e-3;
+/// Largest residual, relative to the squared depths, of a polished solution.
+const SOLVED_TOL: f64 = 1e-9;
+/// Relative difference of depths below which two solutions are one. Two
+/// solutions near a double root can be 1e-6 apart and both exact.
+const SAME_TOL: f64 = 1e-9;
+/// Largest value of the octic at a critical point, relative to `Σ |cₖ xᵏ|`,
+/// for the point to be tried as a double root whose sign change rounding hid.
+/// The coefficients carry rounding from their construction, well above the
+/// error of evaluating them; [`polish`] rejects the points that are no root.
+const DOUBLE_ROOT_TOL: f64 = 1e-10;
+/// Newton steps on the three quadrics at most, from a root of the octic.
+const POLISH_STEPS: usize = 4;
+/// Newton steps at most from a double-root candidate, where the Jacobian is
+/// nearly singular and Newton's method converges only linearly.
+const DOUBLE_ROOT_POLISH_STEPS: usize = 40;
+
+/// A polynomial in `λ1` of degree at most 8, from the constant term up. Every
+/// product below stays within degree 8, so `*` drops nothing.
+#[derive(Clone, Copy)]
+struct Poly([f64; 9]);
+
+impl Poly {
+    fn new(low: &[f64]) -> Self {
+        let mut c = [0.0; 9];
+        c[..low.len()].copy_from_slice(low);
+        Self(c)
+    }
+
+    fn at(&self, x: f64) -> f64 {
+        self.0.iter().rev().fold(0.0, |acc, &k| acc * x + k)
+    }
+}
+
+impl Add for Poly {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|k| self.0[k] + rhs.0[k]))
+    }
+}
+
+impl Sub for Poly {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self(std::array::from_fn(|k| self.0[k] - rhs.0[k]))
+    }
+}
+
+impl Mul for Poly {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        let mut c = [0.0; 9];
+        for (i, &a) in self.0.iter().enumerate() {
+            for (j, &b) in rhs.0.iter().enumerate().take(9 - i) {
+                c[i + j] += a * b;
+            }
+        }
+        Self(c)
+    }
+}
+
+impl Mul<f64> for Poly {
+    type Output = Self;
+    fn mul(self, rhs: f64) -> Self {
+        Self(self.0.map(|c| c * rhs))
+    }
+}
+
+/// `f_ij` as `λi² + λj² − 2 c λi λj + 2 a λi − 2 b λj + e`.
+pub(super) struct Pair {
+    c: f64,
+    a: f64,
+    b: f64,
+    e: f64,
+}
+
+impl Pair {
+    /// From the origins, unit bearings and world points of matches `i` and `j`.
+    pub(super) fn new(
+        o: &[Vec3F64; 3],
+        d: &[Vec3F64; 3],
+        x: &[Vec3F64; 3],
+        i: usize,
+        j: usize,
+    ) -> Self {
+        let w = o[i] - o[j];
+        let side = x[i] - x[j];
+        Self {
+            c: d[i].dot(d[j]),
+            a: d[i].dot(w),
+            b: d[j].dot(w),
+            e: w.dot(w) - side.dot(side),
+        }
+    }
+
+    fn value(&self, li: f64, lj: f64) -> f64 {
+        li * li + lj * lj - 2.0 * self.c * li * lj + 2.0 * self.a * li - 2.0 * self.b * lj + self.e
+    }
+
+    /// `(∂f/∂λi, ∂f/∂λj)`.
+    fn gradient(&self, li: f64, lj: f64) -> (f64, f64) {
+        (
+            2.0 * (li - self.c * lj + self.a),
+            2.0 * (lj - self.c * li - self.b),
+        )
+    }
+
+    /// `(p, q)` with `f = λj² + p λj + q` over `λ1 = λi`.
+    fn over_first(&self) -> (Poly, Poly) {
+        (
+            Poly::new(&[-2.0 * self.b, -2.0 * self.c]),
+            Poly::new(&[self.e, 2.0 * self.a, 1.0]),
+        )
+    }
+}
+
+/// The largest absolute residual, or infinity if one is not finite (`f64::max`
+/// alone drops NaN).
+pub(super) fn residual_size(r: [f64; 3]) -> f64 {
+    match r.iter().all(|v| v.is_finite()) {
+        true => r.iter().fold(0.0f64, |m, v| m.max(v.abs())),
+        false => f64::INFINITY,
+    }
+}
+
+/// At most `steps` steps of Newton's method on the three quadrics from `l`:
+/// the depths if they then hold to [`SOLVED_TOL`], `None` for a start on a
+/// wrong branch, one that is not finite, or one whose iterates stop being
+/// finite.
+pub(super) fn polish(
+    mut l: [f64; 3],
+    [f12, f13, f23]: &[Pair; 3],
+    steps: usize,
+) -> Option<[f64; 3]> {
+    let worst = |l: &[f64; 3]| {
+        let r = [
+            f12.value(l[0], l[1]),
+            f13.value(l[0], l[2]),
+            f23.value(l[1], l[2]),
+        ];
+        (r, residual_size(r))
+    };
+    let scale = 1.0 + l.iter().map(|v| v * v).sum::<f64>();
+    // False for NaN depths and for depths whose squares overflow.
+    let near = scale.is_finite() && worst(&l).1 <= NEAR_TOL * scale;
+    if !near {
+        return None;
+    }
+    for _ in 0..steps {
+        let (r, size) = worst(&l);
+        if size <= 4.0 * f64::EPSILON * scale {
+            break;
+        }
+        if size == f64::INFINITY {
+            return None;
+        }
+        let (a0, a1) = f12.gradient(l[0], l[1]);
+        let (b0, b2) = f13.gradient(l[0], l[2]);
+        let (c1, c2) = f23.gradient(l[1], l[2]);
+        let jacobian = Mat3F64::from_cols(
+            Vec3F64::new(a0, b0, 0.0),
+            Vec3F64::new(a1, 0.0, c1),
+            Vec3F64::new(0.0, b2, c2),
+        );
+        if jacobian.determinant() == 0.0 {
+            break;
+        }
+        let step = jacobian.inverse() * Vec3F64::new(r[0], r[1], r[2]);
+        l = [l[0] - step.x, l[1] - step.y, l[2] - step.z];
+    }
+    (worst(&l).1 <= SOLVED_TOL * scale).then_some(l)
+}
+
+/// The rotation and translation taking the triangle `from` onto the congruent
+/// triangle `to`, from the orthonormal frame each one spans: exact for
+/// congruent triangles, where the SVD of the rank-2 cross-covariance of three
+/// point pairs loses digits.
+fn align(from: &[Vec3F64; 3], to: &[Vec3F64; 3]) -> Option<(Mat3F64, Vec3F64)> {
+    let frame = |t: &[Vec3F64; 3]| {
+        let normal = (t[1] - t[0]).cross(t[2] - t[0]);
+        if !spread_enough(normal.length()) {
+            return None;
+        }
+        let (e1, e3) = ((t[1] - t[0]).normalize(), normal.normalize());
+        Some(Mat3F64::from_cols(e1, e3.cross(e1), e3))
+    };
+    let r = frame(to)? * frame(from)?.transpose();
+    let centroid = |t: &[Vec3F64; 3]| (t[0] + t[1] + t[2]) / 3.0;
+    Some((r, centroid(to) - r * centroid(from)))
+}
+
+/// World-to-rig poses from three matches whose rays may come from different
+/// cameras: generalized P3P.
+///
+/// Solves the distance constraints for the depths along the rays (an octic in
+/// the first depth; see the module docs) and maps the world triangle onto the
+/// three rig-frame points. The world points and ray origins are centred and
+/// scaled by the world points' spread first, so the result does not depend on
+/// units. With one shared origin it returns the poses of P3P (near a double
+/// root, possibly both of two nearly equal poses).
+///
+/// # Arguments
+///
+/// * `matches` - Three matches from any cameras of the rig. The ray
+///   directions need not be unit.
+///
+/// # Returns
+///
+/// Up to 8 world-to-rig poses, each with every point at a positive depth
+/// along its ray; empty when a value is not finite, a direction's length is
+/// zero or not finite in `f64`, the world points are coincident or collinear,
+/// the three rays are parallel, or no real solution exists. Solutions whose
+/// first depth (along the first ray, from its origin to its point) exceeds 1e6
+/// times the world points' spread (their RMS distance from their centroid) are
+/// not searched.
+///
+/// # Errors
+///
+/// This function is infallible; degenerate input returns no pose.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::Ray;
+/// use kornia_3d::pnp::rig::{gp3p, RayMatch};
+/// use kornia_algebra::Vec3F64;
+///
+/// // Three cameras of a rig at the world origin, each seeing one point.
+/// let seen = [
+///     (Vec3F64::new(0.0, 0.0, 0.0), Vec3F64::new(0.3, -0.2, 4.0)),
+///     (Vec3F64::new(0.2, 0.0, 0.0), Vec3F64::new(3.5, 0.4, 1.0)),
+///     (Vec3F64::new(-0.2, 0.0, 0.0), Vec3F64::new(-3.0, 0.1, 2.0)),
+/// ];
+/// let matches = seen.map(|(origin, point)| RayMatch {
+///     ray: Ray { origin, direction: (point - origin).normalize() },
+///     axis: (point - origin).normalize(),
+///     point_world: point,
+///     pixel_scale: 450.0,
+/// });
+/// let poses = gp3p(&matches);
+/// assert!(poses.iter().any(|pose| pose.translation.length() < 1e-9));
+/// ```
+pub fn gp3p(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
+    let mut poses = Vec::with_capacity(MAX_SOLUTIONS);
+    gp3p_into(matches, &mut poses);
+    poses
+}
+
+/// [`gp3p`], pushing the poses onto `out`.
+fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
+    let finite = |v: Vec3F64| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !matches
+        .iter()
+        .all(|m| finite(m.ray.origin) && finite(m.ray.direction) && finite(m.point_world))
+    {
+        return;
+    }
+    let (centre, size) = centroid_and_rms(&matches.map(|m| m.point_world));
+    let (origin_centre, _) = centroid_and_rms(&matches.map(|m| m.ray.origin));
+    // Only finite and nonzero here: the degeneracy checks below are relative.
+    let usable = |length: f64| length.is_finite() && length > 0.0;
+    if !usable(size) || matches.iter().any(|m| !usable(m.ray.direction.length())) {
+        return;
+    }
+    let x = matches.map(|m| (m.point_world - centre) / size);
+    let o = matches.map(|m| (m.ray.origin - origin_centre) / size);
+    let d = matches.map(|m| m.ray.direction.normalize());
+    // Three parallel rays leave the shift along them free.
+    let parallel = |k: usize| !spread_enough(d[0].cross(d[k]).length());
+    if !spread_enough((x[1] - x[0]).cross(x[2] - x[0]).length()) || parallel(1) && parallel(2) {
+        return;
+    }
+    let pairs = [
+        Pair::new(&o, &d, &x, 0, 1),
+        Pair::new(&o, &d, &x, 0, 2),
+        Pair::new(&o, &d, &x, 1, 2),
+    ];
+    let [f12, f13, f23] = &pairs;
+    let (p12, q12) = f12.over_first();
+    let (p13, q13) = f13.over_first();
+    // f23 reduced by f12 and f13: u + v λ3 with u = a + b λ2, v = c + dd λ2.
+    let a = Poly::new(&[f23.e]) - q12 - q13;
+    let b = Poly::new(&[2.0 * f23.a]) - p12;
+    let c = Poly::new(&[-2.0 * f23.b]) - p13;
+    let dd = -2.0 * f23.c;
+    // u² − p13 u v + q13 v² = n0 + n1 λ2 + n2 λ2², then reduced by f12.
+    let n0 = a * a - p13 * a * c + q13 * c * c;
+    let n1 = a * b * 2.0 - p13 * (a * dd + b * c) + q13 * c * (2.0 * dd);
+    let n2 = b * b - p13 * b * dd + q13 * (dd * dd);
+    let (alpha, beta) = (n0 - q12 * n2, n1 - p12 * n2);
+    let octic = (alpha * alpha - p12 * alpha * beta + q12 * beta * beta).0;
+
+    let Some(degree) = (1..=8).rev().find(|&k| octic[k] != 0.0) else {
+        return;
+    };
+    let lead = octic[degree];
+    // Fujiwara's bound on the roots.
+    let bound = (1..=degree)
+        .map(|k| (octic[degree - k] / lead).abs().powf(1.0 / k as f64))
+        .fold(0.0, f64::max);
+    let (octic, hi) = (&octic[..=degree], (2.0 * bound).min(MAX_DEPTH));
+    // The derivative has at most `MAX_SOLUTIONS` coefficients.
+    let derivative: [f64; MAX_SOLUTIONS] =
+        std::array::from_fn(|k| (k + 1) as f64 * octic.get(k + 1).unwrap_or(&0.0));
+    let derivative = &derivative[..degree];
+    let mut critical = [0.0; MAX_SOLUTIONS - 1];
+    let critical_count = roots_in::<MAX_SOLUTIONS>(derivative, 0.0, hi, &mut critical);
+    let critical = &critical[..critical_count];
+    let mut roots = [0.0; 2 * MAX_SOLUTIONS - 1];
+    let simple = roots_between(octic, derivative, 0.0, hi, critical, &mut roots);
+    let mut count = simple;
+    // Rounding can hide the sign change of a double root: also try each
+    // critical point where the octic nearly vanishes.
+    for &x in critical {
+        let (value, size) = octic
+            .iter()
+            .rev()
+            .fold((0.0f64, 0.0f64), |(v, s), &k| (v * x + k, s * x + k.abs()));
+        if value.abs() <= DOUBLE_ROOT_TOL * size {
+            roots[count] = x;
+            count += 1;
+        }
+    }
+
+    let (mut found, mut solutions) = ([[0.0; 3]; MAX_SOLUTIONS], 0);
+    for (i, &l1) in roots[..count].iter().enumerate() {
+        let steps = if i < simple {
+            POLISH_STEPS
+        } else {
+            DOUBLE_ROOT_POLISH_STEPS
+        };
+        let positive = |p: &Poly, q: &Poly| {
+            let (r, n) = quadratic_roots(1.0, p.at(l1), q.at(l1), ROOT_EPS);
+            r.into_iter().take(n).filter(|&v| v > 0.0)
+        };
+        for l2 in positive(&p12, &q12) {
+            for l3 in positive(&p13, &q13) {
+                let Some(l) = polish([l1, l2, l3], &pairs, steps) else {
+                    continue;
+                };
+                let same =
+                    |s: &[f64; 3]| (0..3).all(|k| (s[k] - l[k]).abs() <= SAME_TOL * (1.0 + l[k]));
+                if l.iter().any(|&v| v <= 0.0) || found[..solutions].iter().any(same) {
+                    continue;
+                }
+                let rig = std::array::from_fn(|k| o[k] + d[k] * l[k]);
+                let Some((r, t)) = align(&x, &rig) else {
+                    continue;
+                };
+                // P − ō = s (R (X − c)/s + t')  ⇒  t = s t' + ō − R c.
+                out.push(Pose3d::new(r, t * size + origin_centre - r * centre));
+                found[solutions] = l;
+                solutions += 1;
+                if solutions == MAX_SOLUTIONS {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// [`gp3p`] as a RANSAC [`Estimator`] over matches from any cameras, with
+/// [`ray_residual_sq`] as its residual.
+///
+/// It has no non-minimal solver: the default [`Estimator::refit`] is a no-op,
+/// so LO-RANSAC and the final refit do not refine the pose beyond the best
+/// minimal sample.
+pub struct Gp3pEstimator;
+
+impl Estimator for Gp3pEstimator {
+    type Model = Pose3d;
+    type Sample = RayMatch;
+    const SAMPLE_SIZE: usize = 3;
+
+    fn fit(&self, samples: &[RayMatch], out: &mut Vec<Pose3d>) {
+        if let Ok(triple) = <&[RayMatch; 3]>::try_from(samples) {
+            gp3p_into(triple, out);
+        }
+    }
+
+    fn residual(&self, model: &Pose3d, sample: &RayMatch) -> f64 {
+        ray_residual_sq(model, sample)
+    }
+}
+
+/// RANSAC rig pose from triples drawn over every camera.
+///
+/// Runs [`crate::ransac::run`] with [`Gp3pEstimator`] and
+/// [`ThresholdConsensus`]: each draw is three matches from anywhere in
+/// `matches`, solved by [`gp3p`], and each pose is scored on all matches by
+/// [`ray_residual_sq`]. Unlike [`super::ransac_lifted_ap3p`] the matches need
+/// no ordering by camera, and the driver's adaptive stop applies (confidence
+/// 0.9999). The pose is that of the best minimal sample, not refined.
+///
+/// # Arguments
+///
+/// * `matches` - All matches, from any cameras.
+/// * `threshold_px` - Finite, non-negative inlier threshold in pixels.
+/// * `max_iterations` - Upper bound on draws.
+/// * `seed` - Sampler seed.
+///
+/// # Returns
+///
+/// The best pose with its inlier mask over `matches`, or `Ok(None)` when no
+/// draw gives a pose with at least one inlier.
+///
+/// # Errors
+///
+/// [`PnPError::InsufficientCorrespondences`] for fewer than 3 matches.
+/// [`PnPError::InvalidInput`] when `threshold_px` is negative or not finite.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::Ray;
+/// use kornia_3d::pnp::rig::{ransac_gp3p, RayMatch};
+/// use kornia_algebra::Vec3F64;
+///
+/// // Two cameras 20 cm apart, each seeing its own points; the rig sits at the world origin.
+/// let matches: Vec<RayMatch> = (0..16)
+///     .map(|i| {
+///         let origin = Vec3F64::new(if i < 8 { 0.1 } else { -0.1 }, 0.0, 0.0);
+///         let point = Vec3F64::new((i % 4) as f64 * 0.6 - 0.9, (i / 4 % 2) as f64 - 0.5, 3.0 + (i % 3) as f64);
+///         let direction = (point - origin).normalize();
+///         RayMatch { ray: Ray { origin, direction }, axis: Vec3F64::new(0.0, 0.0, 1.0), point_world: point, pixel_scale: 450.0 }
+///     })
+///     .collect();
+/// let result = ransac_gp3p(&matches, 2.0, 100, 7)?.unwrap();
+/// assert!(result.pose_world_to_rig.translation.length() < 1e-9);
+/// assert!(result.inliers.iter().all(|&inlier| inlier));
+/// # Ok::<(), kornia_3d::pnp::PnPError>(())
+/// ```
+pub fn ransac_gp3p(
+    matches: &[RayMatch],
+    threshold_px: f64,
+    max_iterations: usize,
+    seed: u64,
+) -> Result<Option<RigPnPResult>, PnPError> {
+    if !threshold_px.is_finite() || threshold_px < 0.0 {
+        return Err(PnPError::InvalidInput(format!(
+            "RANSAC threshold must be finite and non-negative, got {threshold_px}"
+        )));
+    }
+    if matches.len() < Gp3pEstimator::SAMPLE_SIZE {
+        return Err(PnPError::InsufficientCorrespondences {
+            required: Gp3pEstimator::SAMPLE_SIZE,
+            actual: matches.len(),
+        });
+    }
+    let threshold = threshold_px * threshold_px;
+    let config = RansacConfig {
+        max_iterations,
+        ..RansacConfig::default()
+    };
+    let result = run(
+        &Gp3pEstimator,
+        &ThresholdConsensus { threshold },
+        &mut PrefixSampler {
+            state: seed,
+            prefix: matches.len(),
+        },
+        matches,
+        &config,
+    );
+    Ok(result.model.map(|pose_world_to_rig| RigPnPResult {
+        pose_world_to_rig,
+        inliers: result.inliers,
+    }))
+}

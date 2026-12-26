@@ -283,28 +283,41 @@ const ROOT_MAX_ITER: usize = 60;
 /// them.
 fn first_root(c: &[f64], lo: f64, hi: f64) -> Option<f64> {
     let mut roots = [0.0; MAX_COEFFS];
-    let count = roots_in(c, lo, hi, &mut roots);
+    let count = roots_in::<MAX_COEFFS>(c, lo, hi, &mut roots);
     roots[..count].first().copied()
 }
 
 /// Writes the roots of `c` in `(lo, hi]`, ascending, into `out` and returns
-/// how many there are.
-fn roots_in(c: &[f64], lo: f64, hi: f64, out: &mut [f64; MAX_COEFFS]) -> usize {
+/// how many there are: at most the degree. `c` has at most `N` coefficients
+/// and `out` room for its degree.
+pub(crate) fn roots_in<const N: usize>(c: &[f64], lo: f64, hi: f64, out: &mut [f64]) -> usize {
     let degree = c.len() - 1;
     if degree == 0 {
         return 0;
     }
-    let mut dc = [0.0; MAX_COEFFS];
+    let mut dc = [0.0; N];
     for i in 1..=degree {
         dc[i - 1] = i as f64 * c[i];
     }
     let dc = &dc[..degree];
-    let mut critical = [0.0; MAX_COEFFS];
-    let n_critical = roots_in(dc, lo, hi, &mut critical);
+    let mut critical = [0.0; N];
+    let n_critical = roots_in::<N>(dc, lo, hi, &mut critical);
+    roots_between(c, dc, lo, hi, &critical[..n_critical], out)
+}
 
+/// [`roots_in`] given the derivative `dc` of `c` and its roots `critical` in
+/// `(lo, hi]`, ascending: at most one root per piece between them.
+pub(crate) fn roots_between(
+    c: &[f64],
+    dc: &[f64],
+    lo: f64,
+    hi: f64,
+    critical: &[f64],
+    out: &mut [f64],
+) -> usize {
     let mut count = 0;
     let mut a = lo;
-    for b in critical[..n_critical].iter().copied().chain([hi]) {
+    for b in critical.iter().copied().chain([hi]) {
         if b > a
             && let Some(root) = monotone_root(c, dc, a, b)
         {
