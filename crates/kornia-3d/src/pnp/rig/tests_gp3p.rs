@@ -206,6 +206,31 @@ fn gp3p_does_not_depend_on_units() {
     let truth_mm = Pose3d::new(truth.rotation, truth.translation * 1000.0);
     let (turn, shift) = closest(&gp3p(&millimetres), &truth_mm);
     assert!(turn < 1e-9 && shift < 1e-6, "{turn} rad, {shift} mm");
+    // Points and origins in tiny units, and directions of any finite length.
+    for scale in [1e-9, 1e-12, 1e-30] {
+        let tiny = metres.map(|mut m| {
+            m.ray.origin *= scale;
+            m.point_world *= scale;
+            m
+        });
+        let truth_tiny = Pose3d::new(truth.rotation, truth.translation * scale);
+        let (turn, shift) = closest(&gp3p(&tiny), &truth_tiny);
+        assert!(
+            turn < 1e-9 && shift < 1e-9 * scale,
+            "{scale}: {turn} rad, {shift}"
+        );
+    }
+    for length in [1e-10, 1e-100, 1e10, 1e100] {
+        let scaled = metres.map(|mut m| {
+            m.ray.direction *= length;
+            m
+        });
+        let (turn, shift) = closest(&gp3p(&scaled), &truth);
+        assert!(
+            turn < 1e-9 && shift < 1e-9,
+            "{length}: {turn} rad, {shift} m"
+        );
+    }
 }
 
 /// Rays of the cameras of `rig`, the first `parallel` of them turned like camera 0

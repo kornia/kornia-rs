@@ -166,7 +166,8 @@ pub(super) fn residual_size(r: [f64; 3]) -> f64 {
 
 /// At most `steps` steps of Newton's method on the three quadrics from `l`:
 /// the depths if they then hold to [`SOLVED_TOL`], `None` for a start on a
-/// wrong branch or one that is not finite.
+/// wrong branch, one that is not finite, or one whose iterates stop being
+/// finite.
 pub(super) fn polish(
     mut l: [f64; 3],
     [f12, f13, f23]: &[Pair; 3],
@@ -247,9 +248,12 @@ fn align(from: &[Vec3F64; 3], to: &[Vec3F64; 3]) -> Option<(Mat3F64, Vec3F64)> {
 /// # Returns
 ///
 /// Up to 8 world-to-rig poses, each with every point at a positive depth
-/// along its ray; empty when a value is not finite, a direction is zero, the
-/// world points are coincident or collinear, the three rays are parallel, or
-/// no real solution exists.
+/// along its ray; empty when a value is not finite, a direction's length is
+/// zero or not finite in `f64`, the world points are coincident or collinear,
+/// the three rays are parallel, or no real solution exists. Solutions whose
+/// first depth (along the first ray, from its origin to its point) exceeds 1e6
+/// times the world points' spread (their RMS distance from their centroid) are
+/// not searched.
 ///
 /// # Errors
 ///
@@ -294,11 +298,9 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
     }
     let (centre, size) = centroid_and_rms(&matches.map(|m| m.point_world));
     let (origin_centre, _) = centroid_and_rms(&matches.map(|m| m.ray.origin));
-    if !spread_enough(size)
-        || matches
-            .iter()
-            .any(|m| !spread_enough(m.ray.direction.length()))
-    {
+    // Only finite and nonzero here: the degeneracy checks below are relative.
+    let usable = |length: f64| length.is_finite() && length > 0.0;
+    if !usable(size) || matches.iter().any(|m| !usable(m.ray.direction.length())) {
         return;
     }
     let x = matches.map(|m| (m.point_world - centre) / size);

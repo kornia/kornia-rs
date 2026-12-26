@@ -23,6 +23,8 @@ for line in open(sys.argv[1]):
     v = np.array(line.split(), dtype=float)
     triples.append(tuple(v[:27].reshape(3, 3, 3).transpose(1, 0, 2)))
     kornia.append([(r[:9].reshape(3, 3), r[9:]) for r in v[27:].reshape(-1, 12)])
+if len(triples) != 1000:
+    sys.exit(f"{sys.argv[1]}: expected 1000 triples, found {len(triples)}")
 
 
 def reference(p, x, X):
