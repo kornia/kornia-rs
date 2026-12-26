@@ -40,12 +40,12 @@ pub(crate) fn invert_homography(m: &[f32; 9]) -> Option<[f32; 9]> {
     if !det.is_finite() || det == 0.0 {
         return None;
     }
-    // When h[8] is zero, use the largest coefficient, capped at one so
-    // matrices that passed the previous raw determinant test still pass.
     let scale = if m[8] != 0.0 {
         m[8].abs()
     } else {
-        m.iter().fold(0.0f32, |a, b| a.max(b.abs())).min(1.0)
+        // Use only the last row so large translations cannot inflate the scale.
+        // Cap it at one to preserve matrices that passed the raw determinant test.
+        m[6].abs().max(m[7].abs()).min(1.0)
     };
     if (det / (scale * scale * scale)).abs() < 1e-10 {
         return None;
@@ -85,9 +85,10 @@ fn transform_point(x: f32, y: f32, m: &[f32; 9]) -> (f32, f32) {
 ///
 /// # Errors
 ///
-/// Returns [`ImageError::CannotComputeDeterminant`] for a singular or nearly
-/// singular matrix, a determinant that underflows to zero in `f32`, or a
-/// non-finite determinant, reciprocal or inverse.
+/// Inversion fails if `m` is singular or nearly singular, its determinant
+/// underflows to zero in `f32`, or its determinant, reciprocal or inverse is
+/// non-finite. This returns [`ImageError::CannotComputeDeterminant`] for host
+/// images and [`ImageError::Cuda`] for CUDA images.
 ///
 /// # Example
 ///
@@ -532,6 +533,7 @@ mod tests {
             ([1., 0., 2., 0., 1., 3., 0., 0., 1.], true),
             ([1., 0., 5000., 0., 1., 0., 0., 0., 1.], true),
             ([1., 0., 0., 0., 0., 1., 0., 1., 0.], true),
+            ([1., 0., 5000., 0., 0., 1., 0., 1., 0.], true),
             ([0.; 9], false),
             ([1., 2., 3., 2., 4., 6., 3., 6., 9.], false), // rank 1
             ([1., 0., 0., 0., 1., 0., 0., 1., 0.], false), // rank 2
