@@ -15,6 +15,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599 | not recorded | 0.70 median (clocks locked) |
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
+| `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
 
 ## System
 
@@ -337,3 +338,35 @@ thread goes byte by byte over 4 pixels one block stride apart.
 
   At 4K (~58 MB read+write) both paths saturate DRAM bandwidth (~265 GB/s); at 1080p unlocked clocks alternate between a boosted state (~0.013 ms oxide vs ~0.017-0.019 ms NVRTC) and a base state (~0.027-0.028 ms oxide vs ~0.048 ms NVRTC), with oxide faster in both states.
 - **External GPU baselines (VPI / OpenCV CUDA / NPP):** VPI, OpenCV CUDA, and NPP were not measured.
+
+## `horizontal_flip_u8_c1`, `_c3` and `_c4`
+
+Mirror each row of a u8 image, 4 px/thread in blocks of 32x4. When both buffers are 4-byte
+aligned (and, for 1 and 3 channels, the width is a multiple of 4), a thread copies one word,
+three words or one word per pixel, else bytes. Its pixels are adjacent in the 1- and 3-channel
+word paths and one block stride apart elsewhere. New op: the NVRTC fallback, 1 px/thread, is
+new too.
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 26, 36 and 40 registers, 0 bytes stack, 0 spills.
+- **Against NPP 12.4.1** (`nppiMirror_8u_C{1,3,4}R_Ctx`; RTX 4050 Laptop, driver 581.57, WSL2,
+  clocks unlocked): one process launches `kernels.ptx` with the launcher's grid and NPP in turn
+  on the same buffers, and compares their outputs. 100 launches between CUDA events, best of 5
+  rounds, median of 9 cycles, ms, kornia / NPP; the script is in #2018. With 1 pair of buffers,
+  images that fit stay in the L2 cache; with 8 pairs in turn, the data comes from memory (12 to
+  24 pairs take as long):
+
+  | Channels | Pairs | 1920x1080 | 1918x1080 | 3840x2160 |
+  |---:|---:|---:|---:|---:|
+  | 1 | 1 | 0.0101 / 0.0221 | 0.0099 / 0.0210 | 0.0224 / 0.0756 |
+  | 1 | 8 | 0.0223 / 0.0359 | 0.0218 / 0.0364 | 0.0955 / 0.1386 |
+  | 3 | 1 | 0.0122 / 0.0265 | 0.0232 / 0.0297 | 0.2869 / 0.2784 |
+  | 3 | 8 | 0.0714 / 0.0727 | 0.0694 / 0.0716 | 0.2873 / 0.2781 |
+  | 4 | 1 | 0.0165 / 0.0218 | 0.0180 / 0.0240 | 0.3849 / 0.3745 |
+  | 4 | 8 | 0.0958 / 0.0932 | 0.0946 / 0.0905 | 0.3854 / 0.3745 |
+
+  From memory, these kernels move 172-190 GB/s of a 192 GB/s peak at every size. Copies with
+  1 px/thread were up to 6% faster there with 3 and 4 channels, but took 1.2 to 3.5 times as
+  long from the cache.
+- `bench_cuda_oxide` agrees where memory is the limit: fastest cycle 0.288 and 0.385 ms at 4K
+  with 3 and 4 channels. Its other GPU times are not quoted: this GPU clocks down while the CPU
+  arm runs and takes 0.2-0.4 s to recover, longer than a GPU arm.

@@ -12,9 +12,20 @@ use crate::parallel::{par_row_chunks, par_row_chunks_mut};
 ///
 /// Precondition: the input and output images must have the same size.
 ///
+/// With the `cuda` feature, two images in device or unified memory are flipped
+/// on the GPU, and the call returns before the GPU is done: synchronize the CUDA
+/// context before the CPU accesses a unified `src` or `dst` again.
+///
 /// # Errors
 ///
-/// Returns an error if the sizes of `src` and `dst` do not match.
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`.
+/// * [`ImageError::MixedResidency`] if only one of two `u8` images is in host
+///   memory, and [`ImageError::DeviceMismatch`] if they are on different GPUs.
+/// * [`ImageError::UnsupportedChannelCount`] if two `u8` images on a GPU do not
+///   have 1, 3 or 4 channels. Copy images without a GPU kernel to the host first.
+/// * [`ImageError::Cuda`] if images on a GPU have more than 2,097,120 rows or
+///   `i32::MAX` columns or are not typed CUDA resources, or if the launch fails.
 ///
 /// # Example
 ///
@@ -49,6 +60,13 @@ where
             dst.cols(),
             dst.rows(),
         ));
+    }
+
+    // Every image in device or unified memory leaves here, also one without a GPU
+    // kernel (a typed error): the CPU code below must not read it.
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return crate::cuda::flip::horizontal_flip_device(src, dst);
     }
 
     {
