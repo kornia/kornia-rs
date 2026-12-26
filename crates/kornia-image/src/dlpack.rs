@@ -29,9 +29,10 @@ pub use kornia_tensor::dlpack::DlpackElem;
 ///
 /// Raw pointer to a `DLManagedTensor` that the consumer owns.
 ///
-/// # Errors
+/// # Panics
 ///
-/// This function does not return an error. The allocation is infallible for heap-backed images.
+/// Panics if the storage backend is neither [`Backend::Host`](kornia_tensor::Backend::Host)
+/// nor [`Backend::Cuda`](kornia_tensor::Backend::Cuda).
 pub fn image_to_dlpack<T, const C: usize>(img: Image<T, C>) -> *mut DLManagedTensor
 where
     T: DlpackElem + 'static + Send,
@@ -52,9 +53,9 @@ where
 /// The const generic `C` is validated against the runtime channel count.
 ///
 /// # Device support
-/// Both CPU (`kDLCPU`) and CUDA (`kDLCUDA`) tensors are accepted at the container
-/// level. CUDA images have `MemoryDomain::Device`; calling `as_slice()` on them will
-/// panic — use device-transfer APIs instead.
+/// Accepts `kDLCPU` as [`MemoryDomain::Host`], `kDLCUDA` as [`MemoryDomain::Device`],
+/// and `kDLCUDAManaged` as [`MemoryDomain::Unified`]. Calling `as_slice` on
+/// device-only memory panics.
 ///
 /// # Arguments
 ///
@@ -70,7 +71,8 @@ where
 /// - [`ImageError::DlpackShapeError`] if `T` does not match the tensor's dtype (including
 ///   `lanes != 1`), or if ndim != 3, or the tensor is non-contiguous, or the pointer is
 ///   null, or overflow.
-/// - [`ImageError::InvalidImageShape`] wraps a `TensorError` for storage-layer issues.
+/// - `ImageError::InvalidImageShape(TensorError::UnsupportedOperation(_))` for
+///   unsupported device types.
 /// - [`ImageError::InvalidChannelShape`] if runtime channel count != `C`.
 ///
 /// # Safety
@@ -87,7 +89,7 @@ pub unsafe fn image_from_dlpack<T, const C: usize>(
 where
     T: DlpackElem + Clone,
 {
-    use dlpack_rs::ffi::K_DL_CPU;
+    use dlpack_rs::ffi::{DLDeviceType, K_DL_CPU, K_DL_CUDA};
 
     // SAFETY: caller guarantees mt is non-null and valid.
     let dl = unsafe { &(*mt).dl_tensor };
@@ -170,15 +172,18 @@ where
         })?;
 
     // 9. Map device.
-    let (domain, _device_id) = if dl.device.device_type == K_DL_CPU {
-        (MemoryDomain::Host, 0i32)
-    } else {
-        (
-            MemoryDomain::Device {
-                id: dl.device.device_id,
-            },
-            dl.device.device_id,
-        )
+    let id = dl.device.device_id;
+    let (domain, _device_id) = match dl.device.device_type {
+        K_DL_CPU => (MemoryDomain::Host, 0i32),
+        K_DL_CUDA => (MemoryDomain::Device { id }, id),
+        DLDeviceType::kDLCUDAManaged => (MemoryDomain::Unified { id }, id),
+        other => {
+            return Err(ImageError::InvalidImageShape(
+                kornia_tensor::TensorError::UnsupportedOperation(format!(
+                    "unsupported DLPack device type {other}"
+                )),
+            ));
+        }
     };
 
     // 10. Apply byte_offset.
@@ -224,7 +229,7 @@ mod tests {
         Arc,
     };
 
-    use dlpack_rs::ffi::{DLManagedTensor, DLTensor};
+    use dlpack_rs::ffi::{DLDevice, DLDeviceType, DLManagedTensor, DLTensor};
     use dlpack_rs::safe;
 
     use crate::image::ImageSize;
@@ -345,10 +350,10 @@ mod tests {
 
     // ── Test 2: image_from_dlpack::<f32,3> with drop-counter guard ──────────────
 
-    #[test]
-    fn test_image_from_dlpack_f32_3ch_with_drop_counter() {
-        let counter = Arc::new(AtomicUsize::new(0));
-
+    fn import_f32_image(
+        device: DLDevice,
+        counter: &Arc<AtomicUsize>,
+    ) -> Result<Image<f32, 3>, ImageError> {
         // Build a 2×3 F32 RGB buffer (18 elements).
         let data: Vec<f32> = (0..18).map(|x| x as f32).collect();
         let shape_arr: Vec<i64> = vec![2i64, 3, 3];
@@ -371,7 +376,7 @@ mod tests {
 
         let dl_tensor = DLTensor {
             data: data_ptr as *mut std::ffi::c_void,
-            device: safe::cpu_device(),
+            device,
             ndim: 3,
             dtype: safe::dtype_f32(),
             shape: shape_arr.as_ptr() as *mut i64,
@@ -384,8 +389,47 @@ mod tests {
             deleter: None,
         };
 
-        let img =
-            unsafe { image_from_dlpack::<f32, 3>(&mut managed as *mut _, keepalive) }.unwrap();
+        // SAFETY: The descriptor and shape live through the call. The guard owns
+        // all 18 aligned, contiguous floats. Non-CPU tests inspect only metadata.
+        unsafe { image_from_dlpack(&mut managed, keepalive) }
+    }
+
+    #[test]
+    fn import_rejects_unsupported_devices_and_drops_keepalive_once() {
+        const UNKNOWN_DEVICE: u32 = 99;
+        for device_type in [DLDeviceType::kDLMetal, UNKNOWN_DEVICE] {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let device = DLDevice {
+                device_type,
+                device_id: 2,
+            };
+            let result = import_f32_image(device, &counter);
+            assert!(matches!(
+                result,
+                Err(ImageError::InvalidImageShape(
+                    kornia_tensor::TensorError::UnsupportedOperation(_)
+                ))
+            ));
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn import_cuda_managed_preserves_domain_and_backend() -> Result<(), ImageError> {
+        let device = DLDevice {
+            device_type: DLDeviceType::kDLCUDAManaged,
+            device_id: 2,
+        };
+        let img = import_f32_image(device, &Arc::new(AtomicUsize::new(0)))?;
+        assert_eq!(img.0.storage.domain(), MemoryDomain::Unified { id: 2 });
+        assert_eq!(img.0.storage.backend(), kornia_tensor::Backend::Cuda);
+        Ok(())
+    }
+
+    #[test]
+    fn test_image_from_dlpack_f32_3ch_with_drop_counter() -> Result<(), ImageError> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let img = import_f32_image(safe::cpu_device(), &counter)?;
 
         // Verify shape [2,3,3], domain==Host, device_id==0
         assert_eq!(img.0.shape, [2, 3, 3]);
@@ -395,6 +439,7 @@ mod tests {
         // Drop the image; the keepalive guard should fire.
         drop(img);
         assert_eq!(counter.load(Ordering::SeqCst), 1, "guard must drop once");
+        Ok(())
     }
 
     // ── Test 3: dtype-mismatch returns DlpackShapeError ─────────────────────────

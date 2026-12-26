@@ -119,7 +119,7 @@ pub enum DlpackError {
     Overflow,
     /// A shape dimension is zero or negative.
     NegativeDimension,
-    /// Allocation error forwarded from the storage layer.
+    /// An unsupported device type or a storage error.
     TensorError(TensorError),
 }
 
@@ -143,9 +143,9 @@ impl std::error::Error for DlpackError {}
 
 /// Imports a [`Tensor`] from a raw `DLManagedTensor` pointer without copying data.
 ///
-/// Accepts both CPU (`kDLCPU`) and CUDA (`kDLCUDA`) tensors at the container level.
-/// CUDA tensors will have `MemoryDomain::Device` — calling `as_slice` on them panics,
-/// which is the correct behaviour (use device-transfer APIs).
+/// Accepts `kDLCPU` as [`MemoryDomain::Host`], `kDLCUDA` as [`MemoryDomain::Device`],
+/// and `kDLCUDAManaged` as [`MemoryDomain::Unified`]. Calling `as_slice` on
+/// device-only memory panics.
 ///
 /// `keepalive` keeps the source object alive for the lifetime of the returned tensor.
 /// The caller must NOT call the DLManagedTensor's own deleter after passing it here;
@@ -173,7 +173,8 @@ impl std::error::Error for DlpackError {}
 /// # Errors
 ///
 /// Returns `Err(DlpackError::*)` for ndim mismatch, dtype mismatch (including `lanes != 1`),
-/// non-contiguous strides, or null pointer.
+/// non-contiguous strides, or a null pointer. Unsupported device types return
+/// `DlpackError::TensorError(TensorError::UnsupportedOperation(_))`.
 pub unsafe fn tensor_from_dlpack_raw<T, const N: usize>(
     mt: *mut DLManagedTensor,
     keepalive: Arc<dyn core::any::Any + Send + Sync>,
@@ -245,7 +246,7 @@ where
         .ok_or(DlpackError::Overflow)?;
 
     // Map device (the device id is encoded in the returned domain).
-    let (domain, _) = map_dl_device(dl.device);
+    let (domain, _) = map_dl_device(dl.device)?;
 
     // Convert byte_offset safely: u64 -> usize (fails on 32-bit if value > usize::MAX).
     let byte_offset = usize::try_from(dl.byte_offset).map_err(|_| DlpackError::Overflow)?;
@@ -269,26 +270,17 @@ where
 }
 
 /// Maps a `DLDevice` to `(MemoryDomain, device_id)`.
-fn map_dl_device(device: DLDevice) -> (MemoryDomain, i32) {
-    use dlpack_rs::ffi::{DLDeviceType, K_DL_CPU};
-    if device.device_type == K_DL_CPU {
-        (MemoryDomain::Host, 0)
-    } else if device.device_type == DLDeviceType::kDLCUDAManaged {
-        // kDLCUDAManaged -> Unified (CUDA managed / unified memory)
-        (
-            MemoryDomain::Unified {
-                id: device.device_id,
-            },
-            device.device_id,
-        )
-    } else {
-        // kDLCUDA and any other device type -> Device domain.
-        (
-            MemoryDomain::Device {
-                id: device.device_id,
-            },
-            device.device_id,
-        )
+fn map_dl_device(device: DLDevice) -> Result<(MemoryDomain, i32), DlpackError> {
+    use dlpack_rs::ffi::{DLDeviceType, K_DL_CPU, K_DL_CUDA};
+
+    let id = device.device_id;
+    match device.device_type {
+        K_DL_CPU => Ok((MemoryDomain::Host, 0)),
+        K_DL_CUDA => Ok((MemoryDomain::Device { id }, id)),
+        DLDeviceType::kDLCUDAManaged => Ok((MemoryDomain::Unified { id }, id)),
+        other => Err(DlpackError::TensorError(TensorError::UnsupportedOperation(
+            format!("unsupported DLPack device type {other}"),
+        ))),
     }
 }
 
@@ -298,6 +290,7 @@ fn map_dl_device(device: DLDevice) -> (MemoryDomain, i32) {
 mod tests {
     use super::*;
     use crate::Tensor;
+    use dlpack_rs::ffi::DLDeviceType;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -396,11 +389,10 @@ mod tests {
 
     // ── round-trip: from_borrowed with drop counter ────────────────────────────
 
-    #[test]
-    fn test_from_dlpack_raw_cpu_round_trip() {
-        let counter = Arc::new(AtomicUsize::new(0));
-
-        // Build a synthetic CPU DLManagedTensor over a heap buffer
+    fn import_f32_tensor(
+        device: DLDevice,
+        counter: &Arc<AtomicUsize>,
+    ) -> Result<Tensor<f32, 1>, DlpackError> {
         let data: Vec<f32> = vec![10.0, 20.0, 30.0];
         let shape_arr: Vec<i64> = vec![3i64];
 
@@ -423,7 +415,7 @@ mod tests {
         // Build a minimal DLManagedTensor on the stack (strides=null = contiguous)
         let dl_tensor = dlpack_rs::ffi::DLTensor {
             data: data_ptr as *mut std::ffi::c_void,
-            device: safe::cpu_device(),
+            device,
             ndim: 1,
             dtype: f32::dl_dtype(),
             shape: shape_arr.as_ptr() as *mut i64,
@@ -436,11 +428,48 @@ mod tests {
             deleter: None,
         };
 
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // SAFETY: The descriptor and shape live through the call. The guard owns
+        // all three contiguous floats. Non-CPU tests inspect only metadata.
+        unsafe { tensor_from_dlpack_raw(&mut managed, guard) }
+    }
 
-        let tensor =
-            unsafe { tensor_from_dlpack_raw::<f32, 1>(&mut managed as *mut _, guard as Arc<_>) }
-                .unwrap();
+    #[test]
+    fn import_rejects_unsupported_devices_and_drops_keepalive_once() {
+        const UNKNOWN_DEVICE: u32 = 99;
+        for device_type in [DLDeviceType::kDLMetal, UNKNOWN_DEVICE] {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let device = DLDevice {
+                device_type,
+                device_id: 2,
+            };
+            let result = import_f32_tensor(device, &counter);
+            assert!(matches!(
+                result,
+                Err(DlpackError::TensorError(TensorError::UnsupportedOperation(
+                    _
+                )))
+            ));
+            assert_eq!(counter.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn import_cuda_managed_preserves_domain_and_backend() -> Result<(), DlpackError> {
+        let device = DLDevice {
+            device_type: DLDeviceType::kDLCUDAManaged,
+            device_id: 2,
+        };
+        let tensor = import_f32_tensor(device, &Arc::new(AtomicUsize::new(0)))?;
+        assert_eq!(tensor.storage.domain(), MemoryDomain::Unified { id: 2 });
+        assert_eq!(tensor.storage.backend(), Backend::Cuda);
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_dlpack_raw_cpu_round_trip() -> Result<(), DlpackError> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let tensor = import_f32_tensor(safe::cpu_device(), &counter)?;
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
 
         // Verify domain and device_id
         assert_eq!(tensor.storage.domain(), MemoryDomain::Host);
@@ -456,6 +485,7 @@ mod tests {
             1,
             "guard must drop exactly once"
         );
+        Ok(())
     }
 
     // ── synthetic CUDA device import ──────────────────────────────────────────
