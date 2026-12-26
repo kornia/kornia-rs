@@ -76,7 +76,7 @@ pub enum PnPError {
         right_len: usize,
     },
 
-    /// The input points or the initial pose cannot be used, e.g. a value is not finite.
+    /// The input points, initial pose, camera intrinsics or refinement parameters are invalid.
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 

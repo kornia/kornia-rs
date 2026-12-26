@@ -28,8 +28,8 @@ const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-10;
 const LAMBDA_MAX: f64 = 1e10;
 
-/// The robust kernel and squared scale `params` select, or `None` for a kernel
-/// this solver does not implement.
+/// The robust kernel and squared scale `params` select, or `None` for an
+/// unsupported kernel or invalid scale.
 fn kernel_from_params(params: &LMRefineParams) -> Option<(RobustKernelKind, f64)> {
     if params.robust == RobustKernelKind::Identity || !params.robust_scale_sq.is_finite() {
         return Some((RobustKernelKind::Identity, 0.0));
@@ -240,12 +240,11 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
 /// [`PnPError::InsufficientCorrespondences`] for fewer than 3 points,
 /// [`PnPError::InvalidInput`] if a world point, an image point, the initial
-/// pose or `fx`, `fy`, `cx`, `cy` is not finite,
+/// pose or `fx`, `fy`, `cx`, `cy` is not finite, or if the robust kernel or
+/// scale fails [`refine_pose_lm_analytic_supports`],
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
-/// [`PnPError::SvdFailed`] if the robust kernel is not supported or a damped
-/// system is not positive definite (the variant [`super::refine_pose_lm`]
-/// reports both with).
+/// [`PnPError::SvdFailed`] if a damped system is not positive definite.
 ///
 /// # Example
 ///
@@ -325,7 +324,10 @@ pub fn refine_pose_lm_analytic(
         ));
     }
     let kernel = kernel_from_params(params).ok_or_else(|| {
-        PnPError::SvdFailed("robust kernel not supported by the analytic refine".to_string())
+        PnPError::InvalidInput(format!(
+            "analytic refinement does not support {:?} with robust_scale_sq = {}",
+            params.robust, params.robust_scale_sq
+        ))
     })?;
     let problem = Problem {
         points: points_world,
@@ -800,24 +802,34 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_kernels_are_declined() {
+    fn invalid_robust_loss_is_invalid_input() {
         let (world, image, k, _) = scene(true);
-        let cauchy = LMRefineParams {
-            robust: RobustKernelKind::Cauchy,
-            robust_scale_sq: 25.0,
-            ..LMRefineParams::default()
-        };
-        let out = refine_pose_lm_analytic(
-            &world,
-            &image,
-            &k,
-            &Mat3AF32::IDENTITY,
-            &Vec3AF32::ZERO,
-            &cauchy,
-            false,
-        );
-        assert!(!refine_pose_lm_analytic_supports(&cauchy));
-        assert!(matches!(out, Err(PnPError::SvdFailed(_))));
+        for (robust, robust_scale_sq) in [
+            (RobustKernelKind::Tukey, 25.0),
+            (RobustKernelKind::Cauchy, 25.0),
+            (RobustKernelKind::Huber, 0.0),
+            (RobustKernelKind::Huber, -1.0),
+        ] {
+            let params = LMRefineParams {
+                robust,
+                robust_scale_sq,
+                ..LMRefineParams::default()
+            };
+            assert!(!refine_pose_lm_analytic_supports(&params));
+            let result = refine_pose_lm_analytic(
+                &world,
+                &image,
+                &k,
+                &Mat3AF32::IDENTITY,
+                &Vec3AF32::ZERO,
+                &params,
+                false,
+            );
+            assert!(
+                matches!(result, Err(PnPError::InvalidInput(_))),
+                "{params:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
