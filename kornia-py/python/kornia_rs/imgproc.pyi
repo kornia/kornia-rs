@@ -9,9 +9,10 @@ is ``<out>_from_<in>``.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
 import numpy as np
+from numpy.typing import NDArray
 
 from .image import Image
 
@@ -177,6 +178,13 @@ def canny(
     high_threshold: float = 150.0,
     l2_gradient: bool = False,
 ) -> np.ndarray | Image: ...
+def find_contours(
+    mask: NDArray[np.uint8] | Image,
+    mode: Literal["external", "list", "ccomp", "tree"] = "tree",
+    method: Literal["none", "simple"] = "simple",
+) -> tuple[list[NDArray[np.int32]], NDArray[np.int32]]:
+    """Trace non-zero pixels and return (x, y) contours and their (K, 4) hierarchy."""
+    ...
 def hough_lines(
     image: np.ndarray | Image,
     rho_step: float,

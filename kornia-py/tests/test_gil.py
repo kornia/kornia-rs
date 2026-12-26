@@ -100,7 +100,9 @@ def test_native_work_releases_the_gil(tmp_path):
     pts = rng.random((10_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
     small, out = array[:500].copy(), str(tmp_path / "out")
+    mask = np.ones(large.shape[:2], dtype=np.uint8)
     calls = {
+        "find_contours": lambda: K.imgproc.find_contours(mask),
         "decode jpeg": lambda: Image.decode(jpeg),
         "decode png": lambda: Image.decode(png),
         "decode webp": lambda: Image.decode(webp),
