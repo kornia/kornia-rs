@@ -14,6 +14,8 @@ pub fn box_blur_kernel_1d(kernel_size: usize) -> Vec<f32> {
 
 /// Create a gaussian blur kernel.
 ///
+/// A one-tap kernel is always `[1.0]`, even when `sigma` is zero.
+///
 /// # Arguments
 ///
 /// * `kernel_size` - The size of the kernel.
@@ -31,6 +33,11 @@ pub fn gaussian_kernel_1d(kernel_size: usize, sigma: f32) -> Vec<f32> {
 /// Write the gaussian kernel of length `kernel.len()` into `kernel`: the same
 /// values as [`gaussian_kernel_1d`], for callers that keep it on the stack.
 pub(crate) fn gaussian_kernel_1d_into(kernel: &mut [f32], sigma: f32) {
+    if let [tap] = kernel {
+        *tap = 1.0;
+        return;
+    }
+
     let mean = (kernel.len() - 1) as f32 / 2.0;
     let sigma_sq = sigma * sigma;
 
@@ -206,6 +213,8 @@ mod tests {
 
     #[test]
     fn test_gaussian_kernel_1d() {
+        assert_eq!(gaussian_kernel_1d(1, 0.0), [1.0]);
+
         let kernel = gaussian_kernel_1d(5, 0.5);
 
         let expected = [
