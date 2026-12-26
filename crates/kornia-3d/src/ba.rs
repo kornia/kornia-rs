@@ -46,7 +46,9 @@ pub struct BaObservation {
     pub point_idx: usize,
     /// Observed pixel `[u, v]` (**must be undistorted**).
     pub pixel: [f32; 2],
-    /// If true, this observation's pose is held fixed during optimization.
+    /// If true, this observation's pose is held fixed during optimization. Give every observation
+    /// of a pose the same value; [`crate::ba_schur::bundle_adjust_schur`] says what happens when
+    /// they differ. The same holds for `fixed_point`.
     pub fixed_pose: bool,
     /// If true, this observation's 3D point is held fixed during optimization
     /// — used for "motion-only" BA where pose is refined against a known map.
