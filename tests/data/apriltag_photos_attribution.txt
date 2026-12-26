@@ -1,0 +1,66 @@
+Photos of AprilTag cubes from the 2017 NASA Swarmathon, Kennedy Space Center, and the tag
+annotations that go with them.
+
+Source: https://github.com/AprilRobotics/apriltag/tree/8948f956fe271014948eeb87f7f9bbc25646fd0a/test/data
+
+
+PHOTOS
+
+Author:  NASA/Kim Shiflett (NASAKennedy on Flickr)
+Licence: CC BY-SA 2.0, https://creativecommons.org/licenses/by-sa/2.0/
+
+33369213973_9d9bb4cc96_c.jpg
+    Title: KSC-20170419-PH_KLS01_0052
+    https://www.flickr.com/photos/nasakennedy/33369213973/
+34085369442_304b6bafd9_c.jpg
+    Title: KSC-20170420-PH_KLS01_0027
+    https://www.flickr.com/photos/nasakennedy/34085369442/
+apriltags_tag36h11.jpg (34139872896_defdb2f8d9_c.jpg in the source, renamed here)
+    Title: KSC-20170419-PH_KLS01_0056
+    https://www.flickr.com/photos/nasakennedy/34139872896/
+
+The photos are unmodified copies of the files in the source above.
+
+
+ANNOTATIONS
+
+The .txt file with the same name as each photo lists one tag per line: its ID and four corners
+in pixels.
+
+- Lines above the "#" line are copied unchanged from the source, under the licence below.
+- Lines below the "#" line are not from the source. They were added in kornia-rs for tags that are
+  visible in the photo but missing from the source. Their corners are estimates measured with
+  kornia-apriltag; not every coordinate was verified by eye. One corner of the tag on line 16 of
+  apriltags_tag36h11.txt lies outside the photo (x = 802.6, photo width 799).
+
+Licence of the annotations copied from the source:
+
+BSD 2-Clause License
+
+Copyright (C) 2013-2016, The Regents of The University of Michigan.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are those
+of the authors and should not be interpreted as representing official policies,
+either expressed or implied, of the Regents of The University of Michigan.
