@@ -11,8 +11,7 @@ use kornia_image::{Image, ImageError};
 use {
     crate::cuda::dispatch::{device_slices, dims_u32, no_gpu_kernel_err, untyped_device_err},
     crate::cuda::remap::{
-        launch_remap_bilinear_cuda, launch_remap_bilinear_u8_cuda, launch_remap_nearest_cuda,
-        launch_remap_nearest_u8_cuda,
+        launch_remap_bilinear_u8_cuda, launch_remap_f32, launch_remap_nearest_u8_cuda,
     },
     cudarc::driver::CudaStream,
     std::sync::Arc,
@@ -22,9 +21,10 @@ use {
 ///
 /// Maps `map_x` and `map_y` give the floating-point source coordinate for
 /// each output pixel — one f32 per output pixel, shaped `(height, width, 1)`.
-/// When both `src`/`dst` and the maps are device-resident, the call is
-/// transparently dispatched to the CUDA bilinear/nearest kernels (bilinear and
-/// nearest only; bicubic and lanczos run on the CPU path for any residency).
+/// CUDA supports nearest and bilinear sampling for 1, 3 and 4 channels.
+/// All four images must reside on the same device or all on the host.
+/// For in-bounds bilinear samples, each missing neighbor takes the top-left
+/// sample's value. Out-of-bounds coordinates and NaNs give zero.
 ///
 /// # Arguments
 ///
@@ -42,6 +42,7 @@ use {
 ///
 /// * `map_x` and `map_y` must have the same size.
 /// * `dst` must have the same size as the maps.
+/// * Mixed residency or an unsupported CUDA mode or channel count returns an error.
 pub fn remap<const C: usize>(
     src: &Image<f32, C>,
     dst: &mut Image<f32, C>,
@@ -68,9 +69,7 @@ pub fn remap<const C: usize>(
 
     validate_interpolation(interpolation)?;
 
-    // Device pairs with device maps route to the CUDA kernels (bilinear/nearest
-    // only — bicubic/lanczos fall through to the CPU path below). Mixed residency
-    // is a typed error; there is no implicit host↔device transfer.
+    // All four images must have matching residency.
     #[cfg(feature = "cuda")]
     {
         use crate::cuda::dispatch::{is_device, pair_residency, Residency};
@@ -435,9 +434,7 @@ unsafe fn remap_u8_bilinear_c3_avx2<const C: usize>(
 /// Run the CUDA remap for a device-resident f32 triple (src, dst, maps).
 ///
 /// `map_x` and `map_y` are single-channel device images shaped like `dst` — one
-/// f32 source coordinate per output pixel.  Bilinear and nearest
-/// are hardware-accelerated; bicubic and lanczos must be handled by the CPU
-/// path (the caller, [`remap`], falls through for those modes).
+/// f32 source coordinate per output pixel.
 #[cfg(feature = "cuda")]
 fn remap_f32_cuda<const C: usize>(
     src: &Image<f32, C>,
@@ -447,8 +444,8 @@ fn remap_f32_cuda<const C: usize>(
     interpolation: InterpolationMode,
     stream: &Arc<CudaStream>,
 ) -> Result<(), ImageError> {
-    if C != 3 {
-        return Err(no_gpu_kernel_err("remap", "3-channel f32 images"));
+    if !matches!(C, 1 | 3 | 4) {
+        return Err(no_gpu_kernel_err("remap", "1-, 3- or 4-channel f32 images"));
     }
     let (src_w, src_h) = dims_u32(src)?;
     let (dst_w, dst_h) = dims_u32(dst)?;
@@ -461,17 +458,21 @@ fn remap_f32_cuda<const C: usize>(
     let ctx = stream.context();
     let (s, d) = device_slices!(src, dst);
 
-    match interpolation {
-        InterpolationMode::Bilinear => launch_remap_bilinear_cuda(
-            ctx, stream, s, map_x, map_y, d, src_w, src_h, dst_w, dst_h, None,
-        ),
-        InterpolationMode::Nearest => launch_remap_nearest_cuda(
-            ctx, stream, s, map_x, map_y, d, src_w, src_h, dst_w, dst_h, None,
-        ),
-        other => Err(crate::cuda::remap::CudaRemapError::Cuda(format!(
-            "remap CUDA: {other:?} is not GPU-accelerated — move images to host for this mode"
-        ))),
-    }
+    launch_remap_f32(
+        ctx,
+        stream,
+        s,
+        map_x,
+        map_y,
+        d,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        C as u32,
+        interpolation,
+        None,
+    )
     .map_err(|e| ImageError::Cuda(e.to_string()))
 }
 
@@ -795,24 +796,35 @@ mod cuda_tests {
         ))
     }
 
-    /// `remap` with device images and an identity map must be bit-identical to
-    /// the CPU path — the byte-exact contract for the remap kernel.
-    fn check_remap_mode(mode: InterpolationMode) -> Result<(), ImageError> {
+    fn check_remap_mode<const C: usize>(mode: InterpolationMode) -> Result<(), ImageError> {
         let stream = default_stream();
         let (w, h) = (65, 33);
-        let size = ImageSize {
-            width: w,
-            height: h,
-        };
+        let mut src = Image::<f32, C>::new([w, h].into(), pattern_f32(w * h * C))?;
+        // Sample through the last row and column, with an out-of-bounds
+        // band on each side. NaNs in either map must also write zero.
+        let (mut mx, mut my) = identity_maps(w + 2, h + 2)?;
+        for x in mx.as_slice_mut() {
+            *x -= 0.5;
+        }
+        for y in my.as_slice_mut() {
+            *y -= 0.75;
+        }
+        let second_row = mx.cols();
+        mx.as_slice_mut()[second_row + 1] = f32::NAN;
+        my.as_slice_mut()[second_row + 2] = f32::NAN;
 
-        let src = Image::<f32, 3>::new(size, pattern_f32(w * h * 3))?;
-        let (mx, my) = identity_maps(w, h)?;
+        // Negative zero is in bounds. Its fractional weight must be +0.0,
+        // or summing these four negative-zero samples changes the sign bit.
+        src.as_slice_mut()[..2 * C].fill(-0.0);
+        src.as_slice_mut()[w * C..(w + 2) * C].fill(-0.0);
+        mx.as_slice_mut()[..2].copy_from_slice(&[-0.0, 0.0]);
+        my.as_slice_mut()[..2].copy_from_slice(&[0.0, -0.0]);
 
-        let mut cpu_dst = Image::<f32, 3>::from_size_val(size, 0.0)?;
+        let mut cpu_dst = Image::<f32, C>::from_size_val(mx.size(), 0.0)?;
         remap(&src, &mut cpu_dst, &mx, &my, mode)?;
 
         let d_src = src.to_cuda(&stream)?;
-        let mut d_dst = Image::<f32, 3>::zeros_cuda(size, &stream)?;
+        let mut d_dst = Image::<f32, C>::from_size_val(mx.size(), -1.0)?.to_cuda(&stream)?;
         let d_mx = mx.to_cuda(&stream)?;
         let d_my = my.to_cuda(&stream)?;
         remap(&d_src, &mut d_dst, &d_mx, &d_my, mode)?;
@@ -821,7 +833,7 @@ mod cuda_tests {
         for (i, (c, g)) in cpu_dst.as_slice().iter().zip(back.as_slice()).enumerate() {
             assert!(
                 c.to_bits() == g.to_bits(),
-                "remap {mode:?} element {i}: cpu {c} ({:#010x}) gpu {g} ({:#010x})",
+                "remap {mode:?} C={C} element {i}: cpu {c} ({:#010x}) gpu {g} ({:#010x})",
                 c.to_bits(),
                 g.to_bits()
             );
@@ -831,13 +843,40 @@ mod cuda_tests {
 
     #[test]
     fn public_remap_device_equals_host() -> Result<(), ImageError> {
-        check_remap_mode(InterpolationMode::Bilinear)
+        check_remap_mode::<3>(InterpolationMode::Bilinear)?;
+        check_remap_mode::<1>(InterpolationMode::Bilinear)?;
+        check_remap_mode::<4>(InterpolationMode::Bilinear)
+    }
+
+    /// At x = 1.5 the missing diagonal takes the top-left value (0),
+    /// leaving only a quarter of the bottom-left value (8).
+    #[test]
+    fn remap_rgb_bilinear_right_border() -> Result<(), ImageError> {
+        let stream = default_stream();
+        let src = Image::<f32, 3>::new([2, 2].into(), [[0.0; 6], [8.0; 6]].concat())?;
+        let mx = Image::<f32, 1>::new([3, 1].into(), vec![0.5, 1.5, 2.0])?;
+        let my = Image::<f32, 1>::from_size_val(mx.size(), 0.5)?;
+        let mut dst = Image::<f32, 3>::from_size_val(mx.size(), -1.0)?.to_cuda(&stream)?;
+        remap(
+            &src.to_cuda(&stream)?,
+            &mut dst,
+            &mx.to_cuda(&stream)?,
+            &my.to_cuda(&stream)?,
+            InterpolationMode::Bilinear,
+        )?;
+        assert_eq!(
+            dst.to_host_image(&stream)?.as_slice(),
+            &[4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0]
+        );
+        Ok(())
     }
 
     /// Nearest-neighbor device path is bit-identical to host.
     #[test]
     fn public_remap_nearest_device_equals_host() -> Result<(), ImageError> {
-        check_remap_mode(InterpolationMode::Nearest)
+        check_remap_mode::<3>(InterpolationMode::Nearest)?;
+        check_remap_mode::<1>(InterpolationMode::Nearest)?;
+        check_remap_mode::<4>(InterpolationMode::Nearest)
     }
 
     /// Mixed residency — device src/dst but host maps — must be a typed error.
