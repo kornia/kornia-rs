@@ -42,9 +42,11 @@
     pixi run py-test
     ```
 
-    `py-test` rebuilds without the `gstreamer` feature, so it skips the video tests. To run them, repeat the `gstreamer` build above, then from `kornia-py/`:
+    `py-test` rebuilds without the `gstreamer` feature, so it skips the video tests. To run them, from the project root:
     ```sh
-    pixi run python -m pytest tests/test_video.py
+    cd kornia-py \
+    && pixi run maturin develop --uv -m Cargo.toml --features gstreamer --extras dev \
+    && pixi run python -m pytest tests/test_video.py
     ```
 
 You are now ready to start contributing to the Kornia-py package!

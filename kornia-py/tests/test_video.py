@@ -292,7 +292,9 @@ reader.start()
 assert reader.grab(timeout_sec=30.0) is not None
 reader.pause()
 errors = []
+started = threading.Event()
 def grab_until_closed():
+    started.set()
     try:
         while reader.grab(timeout_sec=None) is not None:
             pass
@@ -300,7 +302,8 @@ def grab_until_closed():
         errors.append(str(err))
 grabber = threading.Thread(target=grab_until_closed, daemon=True)
 grabber.start()
-grabber.join(0.5)
+assert started.wait(10.0)
+grabber.join(0.5)  # grabs the decoded frames, then blocks
 assert grabber.is_alive(), "grab() did not block on the paused reader"
 reader.close()
 grabber.join(10.0)
