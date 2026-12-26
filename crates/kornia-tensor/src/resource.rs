@@ -5,11 +5,27 @@
 //! - [`ForeignResource`]: memory owned externally (numpy, gstreamer, v4l, dlpack).
 //!
 //! The [`MemoryDomain`] enum describes where a buffer can be legally dereferenced.
+//! [`Backend`] identifies the runtime that can use the buffer.
 
 use alloc::sync::Arc;
 use core::{alloc::Layout, any::Any, ptr::NonNull};
 
 use crate::allocator::TensorAllocatorError;
+
+/// The runtime associated with a buffer, independent of its [`MemoryDomain`].
+///
+/// Device identifiers are local to a backend. Two buffers on device 0 can
+/// belong to different backends.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// Host memory used by the CPU.
+    Host,
+    /// CUDA device or managed memory.
+    Cuda,
+    /// Metal device or shared memory.
+    Metal,
+}
 
 /// Where a tensor's buffer can be legally dereferenced (the accessibility axis).
 ///
@@ -80,6 +96,17 @@ pub trait MemoryResource: Send + Sync {
 
     /// Accessibility of the backing buffer.
     fn domain(&self) -> MemoryDomain;
+
+    /// Returns the backend associated with the backing buffer.
+    ///
+    /// Device and unified memory default to CUDA for compatibility with
+    /// existing resources. Resources for other accelerators must override this.
+    fn backend(&self) -> Backend {
+        match self.domain() {
+            MemoryDomain::Host => Backend::Host,
+            MemoryDomain::Device { .. } | MemoryDomain::Unified { .. } => Backend::Cuda,
+        }
+    }
 
     /// Downcast hook — use to recover a concrete resource type from a type-erased handle.
     fn as_any(&self) -> &dyn Any;
@@ -332,8 +359,82 @@ unsafe impl Send for ForeignResource {}
 unsafe impl Sync for ForeignResource {}
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A host allocation used only to test device metadata and ownership.
+    pub(crate) struct MetalResource {
+        inner: HostResource,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl MetalResource {
+        pub(crate) fn new(drops: Arc<AtomicUsize>) -> Result<Self, TensorAllocatorError> {
+            Ok(Self {
+                inner: HostResource::from_layout(Layout::new::<u8>())?,
+                drops,
+            })
+        }
+    }
+
+    impl MemoryResource for MetalResource {
+        fn as_ptr(&self) -> *mut u8 {
+            self.inner.as_ptr()
+        }
+
+        fn len_bytes(&self) -> usize {
+            self.inner.len_bytes()
+        }
+
+        fn domain(&self) -> MemoryDomain {
+            MemoryDomain::Device { id: 0 }
+        }
+
+        fn backend(&self) -> Backend {
+            Backend::Metal
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    impl Drop for MetalResource {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn backend_defaults_to_domain_mapping() -> Result<(), TensorAllocatorError> {
+        let host = HostResource::from_layout(Layout::new::<u8>())?;
+        assert_eq!(host.backend(), Backend::Host);
+
+        for (domain, expected) in [
+            (MemoryDomain::Host, Backend::Host),
+            (MemoryDomain::Device { id: 0 }, Backend::Cuda),
+            (MemoryDomain::Unified { id: 1 }, Backend::Cuda),
+        ] {
+            // SAFETY: The zero-length buffer needs no allocation or dereference.
+            let foreign =
+                unsafe { ForeignResource::new(NonNull::dangling().as_ptr(), 0, domain, None)? };
+            assert_eq!(foreign.backend(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn device_resource_can_override_backend() -> Result<(), TensorAllocatorError> {
+        let resource = MetalResource::new(Arc::default())?;
+        assert_eq!(resource.domain(), MemoryDomain::Device { id: 0 });
+        assert_eq!(resource.backend(), Backend::Metal);
+        Ok(())
+    }
 
     #[test]
     fn domain_accessibility() {

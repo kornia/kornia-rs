@@ -69,7 +69,7 @@ use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
 use crate::{
     allocator::{host_alloc, AllocHandle, TensorAllocator, TensorAllocatorError},
-    resource::{MemoryDomain, MemoryResource},
+    resource::{Backend, MemoryDomain, MemoryResource},
     storage::TensorStorage,
     tensor::{get_strides_from_shape, Tensor, TensorError},
 };
@@ -192,6 +192,10 @@ impl<T: 'static> MemoryResource for CudaResource<T> {
             Backing::Device | Backing::Foreign(_) => MemoryDomain::Device { id: self.id },
             Backing::Managed => MemoryDomain::Unified { id: self.id },
         }
+    }
+
+    fn backend(&self) -> Backend {
+        Backend::Cuda
     }
 
     fn as_any(&self) -> &dyn Any {

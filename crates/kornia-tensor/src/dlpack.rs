@@ -13,7 +13,7 @@ use dlpack_rs::{
 };
 
 use crate::{
-    storage::MemoryDomain,
+    storage::{Backend, MemoryDomain},
     tensor::{Tensor, TensorError},
 };
 
@@ -68,11 +68,16 @@ impl_dlpack_elem!(f64, 2u32, 64, 1);
 ///
 /// # Panics
 ///
-/// Panics if `T` does not implement [`DlpackElem`] (compile-time, via trait bound).
+/// Panics if the storage backend is neither [`Backend::Host`] nor [`Backend::Cuda`].
 pub fn tensor_to_dlpack<T, const N: usize>(t: Tensor<T, N>) -> *mut DLManagedTensor
 where
     T: DlpackElem + 'static + Send,
 {
+    let backend = t.storage.backend();
+    assert!(
+        matches!(backend, Backend::Host | Backend::Cuda),
+        "tensor_to_dlpack does not support backend {backend:?}; only Host and Cuda are exported"
+    );
     let dtype = T::dl_dtype();
     let device = match t.storage.domain() {
         MemoryDomain::Host => safe::cpu_device(),
@@ -295,6 +300,39 @@ mod tests {
     use crate::Tensor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn export_rejects_metal_and_releases_resource_once() {
+        use crate::{
+            host_alloc, resource::tests::MetalResource, storage::TensorStorage, MemoryResource,
+        };
+        use core::{marker::PhantomData, ptr::NonNull};
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let result = std::panic::catch_unwind(|| {
+            let owner = Box::new(MetalResource::new(Arc::clone(&drops)).unwrap());
+            let storage = TensorStorage {
+                ptr: NonNull::new(owner.as_ptr()).unwrap(),
+                len: owner.len_bytes(),
+                owner,
+                alloc: host_alloc(),
+                _marker: PhantomData,
+            };
+            tensor_to_dlpack(Tensor {
+                storage,
+                shape: [1],
+                strides: [1],
+            })
+        });
+        let panic = result.expect_err("Metal export must fail before ownership transfer");
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some(
+                "tensor_to_dlpack does not support backend Metal; only Host and Cuda are exported"
+            )
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 
     // ── round-trip: owned CPU tensor ──────────────────────────────────────────
 
