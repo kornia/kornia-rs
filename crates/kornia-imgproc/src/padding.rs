@@ -79,7 +79,7 @@ impl PaddingMode {
     ///
     /// # Arguments
     /// - `i`: The (possibly out-of-range) coordinate index.
-    /// - `len`: The valid length of the dimension.
+    /// - `len`: The length of the dimension. It must be nonzero.
     ///
     /// # Returns
     /// A valid mapped index within `[0, len)`.
@@ -98,7 +98,7 @@ impl PaddingMode {
     ///
     /// # Arguments
     /// - `new_data`: Target image buffer (already containing the original image in the center).
-    /// - `old_width`, `old_height`: Dimensions of the original image.
+    /// - `old_width`, `old_height`: Both dimensions of the original image must be nonzero.
     /// - `new_width`, `new_height`: Dimensions of the padded image.
     /// - `padding`: `left`, `right`, `top` and `bottom` padding extents in pixels.
     ///
@@ -237,6 +237,10 @@ impl Padding2D {
 /// Creates a new image with spatial padding applied to reach target size,
 /// centering the original image and using the specified fill value and type.
 ///
+/// An image is empty if its width or height is zero. A correctly sized empty
+/// `dst` needs no work in any mode. For an empty `src`, [`PaddingMode::Constant`]
+/// fills the entire destination with `constant_value`.
+///
 /// # Arguments
 ///
 /// * `src` - The source image to pad.
@@ -247,8 +251,9 @@ impl Padding2D {
 ///
 /// # Errors
 ///
-/// Returns an error if the size of `dst` does not match with the expected size
-/// i.e. after applying padding specified in argument `padding` on `src`.
+/// Returns [`ImageError::InvalidImageSize`] and leaves `dst` unchanged if:
+/// - The destination size does not match the padded source size.
+/// - `src` is empty, `dst` is nonempty, and the mode is not [`PaddingMode::Constant`].
 ///
 /// # Example
 ///
@@ -305,15 +310,28 @@ where
     let new_width = dst.width();
     let new_height = dst.height();
 
-    let old_data = src.as_slice();
-    let new_data = dst.as_slice_mut();
+    if new_width == 0 || new_height == 0 {
+        return Ok(());
+    }
 
+    let src_empty = old_width == 0 || old_height == 0;
+    if src_empty && !matches!(padding_mode, PaddingMode::Constant) {
+        return Err(ImageError::InvalidImageSize(old_width, old_height, 1, 1));
+    }
+    // A zero-channel pixel has no samples to fill or copy.
+    if C == 0 {
+        return Ok(());
+    }
+
+    let new_data = dst.as_slice_mut();
     match padding_mode {
-        // if constant padding, fill with constant value
         PaddingMode::Constant => {
             new_data
                 .chunks_exact_mut(C)
                 .for_each(|chunk| chunk.copy_from_slice(&constant_value));
+            if src_empty {
+                return Ok(());
+            }
         }
         _ => {
             new_data.fill(T::default());
@@ -324,7 +342,8 @@ where
     let new_stride = new_width * C;
     let old_stride = old_width * C;
 
-    for (src_row, dst_row) in old_data
+    for (src_row, dst_row) in src
+        .as_slice()
         .chunks_exact(old_stride)
         .zip(new_data.chunks_exact_mut(new_stride).skip(padding.top))
     {
@@ -465,6 +484,93 @@ mod tests {
         left: 1,
         right: 1,
     };
+
+    const EMPTY_SIZES: [[usize; 2]; 3] = [[0, 2], [2, 0], [0, 0]];
+
+    #[test]
+    fn test_spatial_padding_empty_destination() -> Result<(), ImageError> {
+        const NO_PADDING: Padding2D = Padding2D {
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        };
+        for size in EMPTY_SIZES {
+            let src = Image::<u8, 1>::new(size.into(), vec![])?;
+            let mut dst = Image::new(size.into(), vec![])?;
+            for mode in [
+                PaddingMode::Constant,
+                PaddingMode::Replicate,
+                PaddingMode::Reflect,
+                PaddingMode::Reflect101,
+                PaddingMode::Wrap,
+            ] {
+                spatial_padding(&src, &mut dst, NO_PADDING, mode, [7])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spatial_padding_empty_source_constant() -> Result<(), ImageError> {
+        for [width, height] in EMPTY_SIZES {
+            let src = Image::<u8, 3>::new([width, height].into(), vec![])?;
+            let mut dst = Image::from_size_val([width + 2, height + 2].into(), 0)?;
+            spatial_padding(&src, &mut dst, PAD_1, PaddingMode::Constant, [7, 8, 9])?;
+            assert_eq!(dst.as_slice(), [7, 8, 9].repeat(dst.width() * dst.height()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spatial_padding_empty_source_zero_channels() -> Result<(), ImageError> {
+        let src = Image::<u8, 0>::new([0, 2].into(), vec![])?;
+        let mut dst = Image::new([2, 4].into(), vec![])?;
+        spatial_padding(&src, &mut dst, PAD_1, PaddingMode::Constant, [])?;
+        assert!(matches!(
+            spatial_padding(&src, &mut dst, PAD_1, PaddingMode::Replicate, []),
+            Err(ImageError::InvalidImageSize(0, 2, 1, 1))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_spatial_padding_empty_source_preserves_destination_on_error() -> Result<(), ImageError>
+    {
+        for [width, height] in EMPTY_SIZES {
+            let src = Image::<u8, 1>::new([width, height].into(), vec![])?;
+            for mode in [
+                PaddingMode::Replicate,
+                PaddingMode::Reflect,
+                PaddingMode::Reflect101,
+                PaddingMode::Wrap,
+            ] {
+                let mut dst = Image::from_size_val([width + 2, height + 2].into(), 42)?;
+                let result = spatial_padding(&src, &mut dst, PAD_1, mode, [7]);
+                assert!(matches!(result, Err(ImageError::InvalidImageSize(..))));
+                assert!(dst.as_slice().iter().all(|&v| v == 42));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_spatial_padding_validates_size_before_empty_destination() -> Result<(), ImageError> {
+        let src = Image::<u8, 1>::new([0, 2].into(), vec![])?;
+        let mut dst = Image::new([0, 2].into(), vec![])?;
+        // Both 0×2 and 0×4 have zero pixels, but only 0×4 has the padded shape.
+        let padding = Padding2D {
+            left: 0,
+            right: 0,
+            ..PAD_1
+        };
+        let result = spatial_padding(&src, &mut dst, padding, PaddingMode::Constant, [7]);
+        assert!(matches!(
+            result,
+            Err(ImageError::InvalidImageSize(0, 2, 0, 4))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn test_spatial_padding_constant() -> Result<(), ImageError> {
