@@ -101,3 +101,13 @@ fn pose_rejects_invalid_values_on_save() {
     );
     assert!(serde_json::to_string(&scaled).is_err());
 }
+
+#[test]
+fn pose_rejects_non_finite_values_on_load() {
+    let load =
+        |t: &str, q: &str| ron::from_str::<Pose3d>(&format!("(translation:{t},rotation:{q})"));
+    assert!(load("(0,0,0)", "(0,0,0,1)").is_ok());
+    assert!(load("(0,0,0)", "(NaN,0,0,1)").is_err());
+    assert!(load("(NaN,0,0)", "(0,0,0,1)").is_err());
+    assert!(load("(inf,0,0)", "(0,0,0,1)").is_err());
+}

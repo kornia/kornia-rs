@@ -16,6 +16,8 @@ const YAW_GIMBAL_LOCK_TOL: f64 = 1e-12;
 /// With the `serde` feature, a pose is stored as `translation: [x, y, z]` and
 /// `rotation: [x, y, z, w]` (a quaternion). On load, a quaternion whose length is
 /// within `1e-3` of 1 is normalized; otherwise it is rejected.
+/// Saving fails if the matrix is not a rotation (tolerance `1e-6`) or the
+/// translation is not finite. A round trip is equal within a tolerance, not bit for bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose3d {
     /// Rotation from world frame to camera frame.
