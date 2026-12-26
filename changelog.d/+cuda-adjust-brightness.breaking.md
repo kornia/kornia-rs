@@ -1,0 +1,1 @@
+`kornia_imgproc::enhance::adjust_brightness` now requires `T: 'static` to select the CUDA path for device-resident `f32` images of any channel count. Generic callers should add `'static` to their pixel type bounds. Mixed host and device images return an error.

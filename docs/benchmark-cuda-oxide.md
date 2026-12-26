@@ -15,6 +15,14 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599 | not recorded | 0.70 median (clocks locked) |
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
+| `adjust_brightness_f32` | PTX sm_75 | pending | pending | pending | new device path |
+
+## `adjust_brightness_f32`
+
+The brightness cases use one f32 channel, factor 0.25 and clipping enabled.
+They check the output against the CPU before timing and count eight bytes per
+value read and written. The parity tests compare NaNs by classification and
+all other values by bits, including signed zero. Jetson timing is pending.
 
 ## System
 

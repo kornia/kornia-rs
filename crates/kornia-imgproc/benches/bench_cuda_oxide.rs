@@ -1,5 +1,4 @@
-//! cuda-oxide kernels, through their public launchers, vs the CPU path they are
-//! byte-exact with. Adding a kernel = adding rows to `CASES`.
+//! Compare cuda-oxide kernels with their CPU paths using preallocated buffers.
 //!
 //! Protocol (docs/cuda-oxide.md): owned stream, GPU output verified equal to
 //! the CPU output first, then `CYCLES` cycles alternating which arm runs first.
@@ -21,6 +20,7 @@ use std::{hint::black_box, sync::Arc, time::Instant};
 
 use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
+use kornia_imgproc::enhance::adjust_brightness;
 use kornia_imgproc::{
     color::{
         apply_colormap, bgr_from_rgb, gray_from_rgb_u8, rgb_from_bgra, rgb_from_rgba,
@@ -275,10 +275,7 @@ fn gpu_mhz() -> u32 {
 fn time_gpu(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
-    case: &Case,
-    src: &CudaSlice<u8>,
-    dst: &mut CudaSlice<u8>,
-    size: ImageSize,
+    launch: &mut impl FnMut(),
 ) -> (f64, u32, u32) {
     let ev = || {
         ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))
@@ -289,13 +286,7 @@ fn time_gpu(
     for _ in 0..ROUNDS {
         start.record(stream).expect("record");
         for _ in 0..ITERS {
-            (case.gpu)(
-                black_box(stream),
-                black_box(src),
-                black_box(dst),
-                black_box(size),
-            )
-            .expect("launch");
+            launch();
         }
         end.record(stream).expect("record");
         stream.synchronize().expect("sync");
@@ -307,12 +298,12 @@ fn time_gpu(
 }
 
 /// Fastest per-call wall time (ms) over `ROUNDS`.
-fn time_cpu(cpu: &mut dyn CpuRun) -> f64 {
+fn time_cpu(cpu: &mut impl FnMut()) -> f64 {
     let mut best = f64::INFINITY;
     for _ in 0..ROUNDS {
         let t = Instant::now();
         for _ in 0..ITERS {
-            cpu.run();
+            cpu();
         }
         best = best.min(t.elapsed().as_secs_f64() * 1e3 / ITERS as f64);
     }
@@ -347,6 +338,12 @@ fn main() {
         path("rgb_from_bgra_u8"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
+    // The A/B script also compiles this bench against revisions with host-only brightness.
+    let brightness = "adjust_brightness_f32";
+    let has_brightness = kornia_oxide_kernels::ENTRIES.contains(&brightness);
+    if has_brightness {
+        println!("<!-- {brightness}: {} -->", path(brightness));
+    }
     println!();
     println!("| Op | Size | GPU min (ms) | GPU median | GPU spread | GB/s @ min | GPU MHz seen | CPU min (ms) | CPU median | CPU spread | CPU / GPU |");
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
@@ -369,32 +366,87 @@ fn main() {
         let out = stream.clone_dtoh(&dst).expect("dtoh");
         stream.synchronize().expect("sync");
         assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
-        for _ in 0..WARMUP {
-            (case.gpu)(&stream, &src, &mut dst, size).expect("warmup");
-        }
-        stream.synchronize().expect("sync");
-
-        let (mut g, mut c) = (Vec::new(), Vec::new());
-        let (mut lo, mut hi) = (u32::MAX, 0);
-        for cycle in 0..CYCLES {
-            let cpu_first = cycle % 2 == 1;
-            if cpu_first {
-                c.push(time_cpu(cpu.as_mut()));
-            }
-            let (t, l, hh) = time_gpu(&ctx, &stream, case, &src, &mut dst, size);
-            g.push(t);
-            (lo, hi) = (lo.min(l), hi.max(hh));
-            if !cpu_first {
-                c.push(time_cpu(cpu.as_mut()));
-            }
-        }
-        let (gmin, gmed, gspread) = stats(&mut g);
-        let (cmin, cmed, cspread) = stats(&mut c);
-        let gbps = (n * case.bytes_per_px) as f64 / (gmin * 1e-3) / 1e9;
-        println!(
-            "| {} | {w}x{h} | {gmin:.4} | {gmed:.4} | {gspread:.1}% | {gbps:.1} | {lo}-{hi} | {cmin:.4} | {cmed:.4} | {cspread:.1}% | {:.1}x |",
+        measure(
+            &ctx,
+            &stream,
             case.op,
-            cmin / gmin
+            case.size,
+            case.bytes_per_px,
+            || cpu.run(),
+            || {
+                (case.gpu)(
+                    black_box(&stream),
+                    black_box(&src),
+                    black_box(&mut dst),
+                    black_box(size),
+                )
+                .expect("launch");
+            },
         );
     }
+
+    if has_brightness {
+        for (w, h) in [(320, 240), (1920, 1080), (3840, 2160)] {
+            let data = (0..w * h).map(|i| (i % 256) as f32 / 255.0).collect();
+            let src = Image::<f32, 1>::new([w, h].into(), data).expect("src");
+            let mut dst = Image::from_size_val(src.size(), 0.0).expect("dst");
+            let x = src.to_cuda(&stream).expect("htod");
+            let mut y = Image::zeros_cuda(src.size(), &stream).expect("alloc");
+            let run = |input: &Image<f32, 1>, output: &mut Image<f32, 1>| {
+                adjust_brightness(black_box(input), black_box(output), 0.25, true)
+                    .expect("brightness");
+            };
+            run(&src, &mut dst);
+            run(&x, &mut y);
+            let actual = y.to_host_owned().expect("dtoh");
+            assert_eq!(actual.as_slice(), dst.as_slice(), "{brightness} at {w}x{h}");
+            measure(
+                &ctx,
+                &stream,
+                brightness,
+                (w, h),
+                2 * size_of::<f32>(),
+                || run(&src, &mut dst),
+                || run(&x, &mut y),
+            );
+        }
+    }
+}
+
+/// Apply the same event and wall-clock protocol to byte and float operations.
+fn measure(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    op: &str,
+    (w, h): (usize, usize),
+    bytes_per_px: usize,
+    mut cpu: impl FnMut(),
+    mut launch: impl FnMut(),
+) {
+    for _ in 0..WARMUP {
+        launch();
+    }
+    stream.synchronize().expect("sync");
+    let (mut g, mut c) = (Vec::new(), Vec::new());
+    let (mut lo, mut hi) = (u32::MAX, 0);
+    for cycle in 0..CYCLES {
+        let cpu_first = cycle % 2 == 1;
+        if cpu_first {
+            c.push(time_cpu(&mut cpu));
+        }
+        let (t, l, hh) = time_gpu(ctx, stream, &mut launch);
+        g.push(t);
+        (lo, hi) = (lo.min(l), hi.max(hh));
+        if !cpu_first {
+            c.push(time_cpu(&mut cpu));
+        }
+    }
+    let (gmin, gmed, gspread) = stats(&mut g);
+    let (cmin, cmed, cspread) = stats(&mut c);
+    let gbps = (w * h * bytes_per_px) as f64 / (gmin * 1e-3) / 1e9;
+    println!(
+        "| {} | {w}x{h} | {gmin:.4} | {gmed:.4} | {gspread:.1}% | {gbps:.1} | {lo}-{hi} | {cmin:.4} | {cmed:.4} | {cspread:.1}% | {:.1}x |",
+        op,
+        cmin / gmin
+    );
 }
