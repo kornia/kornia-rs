@@ -24,7 +24,6 @@ pub struct SmolVlmImagePreprocessor {
     buf_global_padded_mask: Option<Image<u8, 1>>,
 
     // buffers for tensors
-    buf_mask_tensor: Tensor,
     buf_mean_tensor: Tensor,
     buf_std_tensor: Tensor,
 }
@@ -45,7 +44,6 @@ impl SmolVlmImagePreprocessor {
             buf_padded_mask: None,
             buf_global_padded_img: None,
             buf_global_padded_mask: None,
-            buf_mask_tensor: (Tensor::ones((2048, 2048), DType::F32, device)? * 255.0)?,
             buf_mean_tensor: Tensor::from_slice(&MEAN, (3, 1, 1), device)?,
             buf_std_tensor: Tensor::from_slice(&STD, (3, 1, 1), device)?,
         })
@@ -236,8 +234,19 @@ impl SmolVlmImagePreprocessor {
                     width: new_width as usize,
                     height: new_height as usize,
                 },
-                255,
+                0,
             )?);
+        }
+
+        let padded_mask = mask_buffer.as_mut().ok_or_else(|| {
+            SmolVlmError::ImageProcessError("Tried to pad a None mask buffer".to_string())
+        })?;
+
+        padded_mask.as_slice_mut().fill(0);
+
+        for y in 0..height {
+            let row_start = y * new_width as usize;
+            padded_mask.as_slice_mut()[row_start..row_start + width].fill(255);
         }
 
         let padded_img = img_buffer.as_mut().ok_or_else(|| {
@@ -286,34 +295,17 @@ impl SmolVlmImagePreprocessor {
 
     /// Convert mask to tensor
     fn mask_to_tensor(
-        &mut self,
+        &self,
         mask: Image<u8, 1>, // Take ownership of the mask
         device: &Device,
     ) -> Result<Tensor, SmolVlmError> {
         let (width, height) = (mask.width(), mask.height());
+        let mask_data = mask.into_vec();
 
-        let (buf_height, buf_width) = self.buf_mask_tensor.dims2()?;
+        let tensor = Tensor::from_vec(mask_data, Shape::from_dims(&[height, width]), device)?
+            .to_dtype(DType::F32)?;
 
-        if height == buf_height && width == buf_width {
-            // No resize needed
-            Ok(self.buf_mask_tensor.clone())
-        } else if height > buf_height || width > buf_width {
-            // Resize the buffer if needed
-
-            let mask_data = mask.into_vec();
-
-            self.buf_mask_tensor =
-                Tensor::from_vec(mask_data, Shape::from_dims(&[height, width]), device)?
-                    .to_dtype(DType::F32)?;
-
-            Ok(self.buf_mask_tensor.clone())
-        } else {
-            // Slice the buffer to the required size
-            Ok(self
-                .buf_mask_tensor
-                .narrow(0, 0, height)?
-                .narrow(1, 0, width)?)
-        }
+        Ok(tensor)
     }
 
     /// Create patches from image and mask, then concatenate with global image
@@ -523,6 +515,19 @@ mod tests {
         let mut mask_buffer = None;
         SmolVlmImagePreprocessor::pad_image_in_place(&img, &mut img_buffer, &mut mask_buffer, 4)?;
 
+        let padded_mask_data = mask_buffer
+            .as_ref()
+            .expect("Failed to get padded mask data")
+            .as_slice();
+
+        for y in 0..4 {
+            let row_start = y * 8;
+
+            assert_eq!(&padded_mask_data[row_start..row_start + 6], &[255u8; 6]);
+
+            assert_eq!(&padded_mask_data[row_start + 6..row_start + 8], &[0u8; 2]);
+        }
+
         let padded_img_data = img_buffer
             .as_ref()
             .expect("Failed to get padded image data")
@@ -567,8 +572,72 @@ mod tests {
         assert_eq!(mask_patches.dims()[1], 4); // patch height
         assert_eq!(mask_patches.dims()[2], 4); // patch width
 
+        let mask_data = mask_patches.flatten_all()?.to_vec1::<f32>()?;
+
+        assert_eq!(mask_data.len(), 3 * 4 * 4);
+
+        // First local patch: entirely valid.
+        assert_eq!(&mask_data[0..16], &[255.0; 16]);
+
+        // Second local patch: two valid columns, two padded columns.
+        for y in 0..4 {
+            let row_start = 16 + y * 4;
+            assert_eq!(&mask_data[row_start..row_start + 2], &[255.0; 2]);
+            assert_eq!(&mask_data[row_start + 2..row_start + 4], &[0.0; 2]);
+        }
+
+        // Global patch: two valid rows, two padded rows.
+        assert_eq!(&mask_data[32..40], &[255.0; 8]);
+        assert_eq!(&mask_data[40..48], &[0.0; 8]);
+
         // Check channels
         assert_eq!(img_patches.dims()[1], 3); // RGB
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_padding_mask_resets_reused_buffer() -> Result<(), SmolVlmError> {
+        let first = Image::<u8, 3>::from_size_val(
+            ImageSize {
+                width: 6,
+                height: 4,
+            },
+            128,
+        )?;
+
+        let second = Image::<u8, 3>::from_size_val(
+            ImageSize {
+                width: 5,
+                height: 4,
+            },
+            128,
+        )?;
+
+        let mut img_buffer = None;
+        let mut mask_buffer = None;
+
+        SmolVlmImagePreprocessor::pad_image_in_place(
+            &first,
+            &mut img_buffer,
+            &mut mask_buffer,
+            4,
+        )?;
+
+        SmolVlmImagePreprocessor::pad_image_in_place(
+            &second,
+            &mut img_buffer,
+            &mut mask_buffer,
+            4,
+        )?;
+
+        let mask = mask_buffer.as_ref().unwrap().as_slice();
+
+        for y in 0..4 {
+            let row_start = y * 8;
+            assert_eq!(&mask[row_start..row_start + 5], &[255u8; 5]);
+            assert_eq!(&mask[row_start + 5..row_start + 8], &[0u8; 3]);
+        }
 
         Ok(())
     }
