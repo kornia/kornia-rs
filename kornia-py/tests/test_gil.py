@@ -86,6 +86,9 @@ def _longest_pause(call):
     return max(np.diff(marks)) / (end - start)
 
 
+@pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(), reason="there is no GIL to release"
+)
 def test_native_work_releases_the_gil(tmp_path):
     rng = np.random.default_rng(0)
     # The fast calls get the bigger image: a busy machine can pause any thread for 20 ms.
