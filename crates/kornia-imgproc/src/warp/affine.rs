@@ -152,6 +152,9 @@ pub fn warp_affine<const C: usize>(
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
     validate_interpolation(interpolation)?;
+    crate::try_metal!(src, dst, |ctx| {
+        crate::metal::warp::affine::warp_affine(src, dst, m, interpolation, ctx)
+    });
 
     // Device pairs route to the CUDA kernels (bit-identical output — the
     // byte-exact contract asserted in `cuda::warp_affine`). Mixed pairs are a
