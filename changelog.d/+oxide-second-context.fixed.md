@@ -1,0 +1,1 @@
+In a second CUDA context of a device, CUDA ops no longer try to launch the cuda-oxide kernel of the first context, which fails. Ops with an NVRTC fallback use it, unless another context compiled that fallback first; the CUDA TSDF types return an error at construction.
