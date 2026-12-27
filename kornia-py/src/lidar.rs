@@ -36,20 +36,24 @@ fn read_values<T: Element + Copy>(arr: &Bound<'_, PyArray1<T>>, what: &str) -> P
         .collect())
 }
 
-/// Read-only NumPy view of `data`, a buffer of the scan in `slf`.
-fn scan_view<'py, T: Element, S: PyClass<Frozen = True>>(
+/// Read-only NumPy view of the buffer that `data` borrows from `slf`, in rows of `cols` if given.
+fn scan_view<'py, T: Element, S: PyClass<Frozen = True> + Sync>(
     slf: &Bound<'py, S>,
-    data: &[T],
-    dims: &[usize],
+    data: fn(&S) -> &[T],
+    cols: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    debug_assert_eq!(dims.iter().product::<usize>(), data.len());
-    // SAFETY: callers pass a contiguous buffer of `slf`'s scan and its shape. `S` is frozen and
-    // its scan is never mutated, so the buffer stays put, and the view's base keeps `slf` alive.
+    let data = data(slf.get());
+    let dims = match cols {
+        Some(cols) => vec![data.len() / cols, cols],
+        None => vec![data.len()],
+    };
+    // SAFETY: `data` is a contiguous buffer borrowed from `slf`, and `dims` covers at most its
+    // length. `S` is frozen, so the borrow stays valid while the view's base keeps `slf` alive.
     unsafe {
         crate::numpy_view::view::<T>(
             slf.py(),
             data.as_ptr().cast_mut().cast(),
-            dims,
+            &dims,
             slf.clone().into_any().unbind(),
             true,
         )
@@ -101,23 +105,21 @@ impl PyScan {
     /// Read-only (N, 3) float64 view of the points, in metres.
     #[getter]
     fn points<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let points = slf.get().0.points();
-        scan_view(slf, points.as_flattened(), &[points.len(), 3])
+        scan_view(slf, |s| s.0.points().as_flattened(), Some(3))
     }
 
     /// Read-only (N,) float64 view of the capture times, in seconds.
     #[getter]
     fn times<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let times = slf.get().0.times();
-        scan_view(slf, times, &[times.len()])
+        scan_view(slf, |s| s.0.times(), None)
     }
 
     /// Read-only (N,) float32 view of the intensities, or None.
     #[getter]
     fn intensities<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let intensities = slf.get().0.intensities();
-        intensities
-            .map(|i| scan_view(slf, i, &[i.len()]))
+        let present = slf.get().0.intensities().is_some();
+        present
+            .then(|| scan_view(slf, |s| s.0.intensities().unwrap_or_default(), None))
             .transpose()
     }
 
@@ -244,8 +246,8 @@ impl PyScan {
     ///         sensor in the common frame. All times must share one clock.
     ///
     /// Returns:
-    ///     One Scan in the common frame, inputs in order. It has intensities when every non-empty
-    ///     input has them.
+    ///     One Scan in the common frame, inputs in order. It has intensities when it has points and
+    ///     every non-empty input has them.
     #[staticmethod]
     fn merge(py: Python<'_>, scans: Vec<(Py<PyScan>, Py<PySE3F64>)>) -> Self {
         let scans: Vec<(&Scan, SE3F64)> = scans
@@ -255,10 +257,11 @@ impl PyScan {
         Self(py.detach(|| Scan::merge(&scans)))
     }
 
-    /// Copy the points for the functions that take a point cloud, such as icp_vanilla.
+    /// Copy the points into an array that you may change. Functions that only read a point cloud,
+    /// such as icp_vanilla, take the points property without a copy.
     ///
     /// Returns:
-    ///     A new, writable (N, 3) float64 array. The points property is a view without a copy.
+    ///     A new, writable (N, 3) float64 array.
     fn to_pointcloud<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let points = py.detach(|| self.0.points().as_flattened().to_vec());
         rows_to_numpy(py, points, 3)
@@ -273,7 +276,7 @@ impl PyScan {
 ///
 /// Args:
 ///     ranges: (N,) float32 range of each beam in metres. Copied, may be strided.
-///     intensities: Optional (N,) float32 intensities. Empty means none.
+///     intensities: Optional (N,) float32 intensities. Empty means none. to_scan checks the length.
 ///     angle_min: Angle of the first beam in radians.
 ///     angle_increment: Angle between beams in radians.
 ///     time_increment: Time between beams in seconds.
@@ -316,16 +319,15 @@ impl PyLaserScan {
     /// Read-only (N,) float32 view of the ranges, in metres.
     #[getter]
     fn ranges<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let ranges = &slf.get().0.ranges;
-        scan_view(slf, ranges, &[ranges.len()])
+        scan_view(slf, |s| &s.0.ranges, None)
     }
 
     /// Read-only (N,) float32 view of the intensities, or None.
     #[getter]
     fn intensities<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let intensities = &slf.get().0.intensities;
-        (!intensities.is_empty())
-            .then(|| scan_view(slf, intensities, &[intensities.len()]))
+        let present = !slf.get().0.intensities.is_empty();
+        present
+            .then(|| scan_view(slf, |s| &s.0.intensities, None))
             .transpose()
     }
 
@@ -395,6 +397,7 @@ impl PyConstantVelocity {
 ///
 /// Returns:
 ///     A callable from a time in seconds to the SE3F64 pose relative to t0, for Scan.deskew.
+///     To deskew with this motion alone, Scan.deskew_constant_velocity is much faster.
 #[pyfunction]
 pub fn constant_velocity(delta: &PySE3F64, t0: f64, t1: f64) -> PyConstantVelocity {
     PyConstantVelocity(Box::new(lidar::constant_velocity(delta.0, t0, t1)))

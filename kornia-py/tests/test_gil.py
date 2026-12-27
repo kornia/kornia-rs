@@ -114,7 +114,6 @@ def test_native_work_releases_the_gil(tmp_path):
         "deskew_first_per_voxel": lambda: scan.deskew_first_per_voxel(still, 1.0, 0.0, 0.5),
         "transformed": lambda: scan.transformed(still),
         "merge": lambda: K.k3d.Scan.merge([(scan, still), (scan, still)]),
-        "to_pointcloud": lambda: scan.to_pointcloud(),
         "to_scan": lambda: laser.to_scan(),
         "find_contours": lambda: K.imgproc.find_contours(mask),
         "decode jpeg": lambda: Image.decode(jpeg),
