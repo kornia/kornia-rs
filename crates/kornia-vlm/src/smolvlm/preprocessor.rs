@@ -234,7 +234,7 @@ impl SmolVlmImagePreprocessor {
                     width: new_width as usize,
                     height: new_height as usize,
                 },
-                0,
+                255,
             )?);
         }
 
@@ -617,12 +617,7 @@ mod tests {
         let mut img_buffer = None;
         let mut mask_buffer = None;
 
-        SmolVlmImagePreprocessor::pad_image_in_place(
-            &first,
-            &mut img_buffer,
-            &mut mask_buffer,
-            4,
-        )?;
+        SmolVlmImagePreprocessor::pad_image_in_place(&first, &mut img_buffer, &mut mask_buffer, 4)?;
 
         SmolVlmImagePreprocessor::pad_image_in_place(
             &second,
