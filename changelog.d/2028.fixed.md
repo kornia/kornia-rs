@@ -1,0 +1,1 @@
+CUDA `remap` now supports grayscale and RGBA `f32` images with nearest and bilinear interpolation. For RGB `f32` images, bilinear sampling at fractional positions in the last row or column can now give different values. Missing neighbors take the top-left sample's value, matching the CPU.
