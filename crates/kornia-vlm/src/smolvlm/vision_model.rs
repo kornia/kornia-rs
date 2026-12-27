@@ -44,6 +44,34 @@ fn build_attention_mask(patch_attention_masks: &Tensor, dtype: DType) -> Result<
     inverted_mask.where_cond(&neg_infs, &zeros)
 }
 
+fn pixel_attention_mask_to_patch_attention_mask(pixel_attention_masks: &Tensor) -> Result<Tensor> {
+    let (batch, patch_h, patch_w) = pixel_attention_masks.dims3()?;
+
+    // The 384x384 input produces 27x27 patches from the first 378x378 pixels.
+    let truncated = pixel_attention_masks
+        .narrow(1, 0, patch_h - 3 * 2)?
+        .narrow(2, 0, patch_w - 3 * 2)?;
+
+    truncated
+        .unsqueeze(2)?
+        .unsqueeze(4)?
+        .reshape(&[
+            batch,
+            patch_h / SmolVision::SUB_PATCH_SIZE,
+            SmolVision::SUB_PATCH_SIZE,
+            patch_w / SmolVision::SUB_PATCH_SIZE,
+            SmolVision::SUB_PATCH_SIZE,
+        ])?
+        .permute([0, 1, 3, 2, 4])?
+        .sum_keepdim([3, 4])?
+        .squeeze(4)?
+        .squeeze(3)?
+        .gt(0.0)?
+        .reshape(&[batch, 27 * 27])?
+        .contiguous()?
+        .to_dtype(DType::U32)
+}
+
 struct Attention {
     q_proj: Linear,
     k_proj: Linear,
@@ -291,32 +319,9 @@ impl SmolVision {
         // B = patch rows x patch cols (x number of images)
         // pixel_values: B x 3 x PatchHeight x PatchWidth
         // pixel_attention_masks: B x PatchHeight x PatchWidth
-        let (batch, patch_h, patch_w) = pixel_attention_masks.dims3()?;
-
-        // the unfold operation (splitting patches into 27x27 subpatches of 14x14 pixels)
-        // 384x384 -> 378x378 where 378=14*27 (divisible by 14)
-        // truncate around the middle
-        let truncated = pixel_attention_masks
-            .narrow(1, 3, patch_h - 3 * 2)?
-            .narrow(2, 3, patch_w - 3 * 2)?;
-        let patch_attention_masks = truncated
-            .unsqueeze(2)?
-            .unsqueeze(4)?
-            .reshape(&[
-                batch,
-                patch_h / Self::SUB_PATCH_SIZE,
-                Self::SUB_PATCH_SIZE,
-                patch_w / Self::SUB_PATCH_SIZE,
-                Self::SUB_PATCH_SIZE,
-            ])?
-            .permute([0, 1, 3, 2, 4])?
-            .sum_keepdim([3, 4])?
-            .squeeze(4)?
-            .squeeze(3)?
-            .gt(0.0)?
-            .reshape(&[batch, 27 * 27])?
-            .contiguous()?
-            .to_dtype(DType::U32)?;
+        let (batch, _, _) = pixel_attention_masks.dims3()?;
+        let patch_attention_masks =
+            pixel_attention_mask_to_patch_attention_mask(pixel_attention_masks)?;
         // patch_attention_masks: B x PatchRows x PatchCols x 196
 
         let mut hidden_states = {
@@ -372,6 +377,30 @@ mod tests {
     /// over 500 input seeds that gave 0.0064-0.0145 (p99 0.0127). Ignoring the
     /// padding mask moves the output by 0.32-0.59, far above this bound.
     const F16_TOLERANCE: f32 = 3e-2;
+
+    #[test]
+    fn patch_attention_mask_handles_nearly_empty_tile() -> Result<()> {
+        let device = Device::Cpu;
+        let mut mask_data = vec![0f32; 2 * 384 * 384];
+
+        mask_data[..384 * 384].fill(255.0);
+
+        for y in 0..384 {
+            let row_start = 384 * 384 + y * 384;
+            mask_data[row_start..row_start + 2].fill(255.0);
+        }
+
+        let pixel_masks = Tensor::from_vec(mask_data, &[2, 384, 384], &device)?;
+        let patch_masks = pixel_attention_mask_to_patch_attention_mask(&pixel_masks)?;
+        let patches = patch_masks.to_vec2::<u32>()?;
+
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[0].iter().filter(|&&v| v == 1).count(), 27 * 27);
+        assert_eq!(patches[1].iter().filter(|&&v| v == 1).count(), 27);
+        assert!(patches.iter().all(|tile| tile.contains(&1)));
+
+        Ok(())
+    }
 
     /// `shape` filled with N(0, `std`) samples (Box-Muller) from `rng`.
     fn randn(rng: &mut StdRng, std: f32, shape: &[usize], device: &Device) -> Result<Tensor> {
