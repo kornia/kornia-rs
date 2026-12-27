@@ -8,6 +8,141 @@ use num_traits::{Float, Zero};
 
 use crate::error::TensorOpsError;
 
+// Walks every logical index in row-major order and passes it to `visit`.
+// Returns the total number of elements visited (1 for 0-D scalars).
+fn walk_shape<const N: usize, E>(
+    shape: &[usize; N],
+    mut visit: impl FnMut(&[usize; N]) -> Result<(), E>,
+) -> Result<usize, E>
+where
+    E: From<TensorError>,
+{
+    let numel = checked_numel(shape)?;
+    let mut index = [0usize; N];
+    for _ in 0..numel {
+        visit(&index)?;
+        for d in (0..N).rev() {
+            index[d] += 1;
+            if index[d] < shape[d] {
+                break;
+            }
+            index[d] = 0;
+        }
+    }
+    Ok(numel)
+}
+
+// Composes `is_standard_layout` and `checked_numel` so hot ops stay allocation-free on
+// tight row-major tensors while `check_layout()` still validates the cold strided path.
+#[inline(always)]
+fn is_tight_standard_layout<T, const N: usize>(tensor: &Tensor<T, N>) -> bool {
+    // 1-D has one stride and cannot overflow `numel`, avoiding the general loop on tiny vectors.
+    if N == 1 {
+        return tensor.strides[0] == 1 && tensor.shape[0] == tensor.as_slice().len();
+    }
+    tensor.is_standard_layout()
+        && checked_numel(&tensor.shape).is_ok_and(|numel| numel == tensor.as_slice().len())
+}
+
+#[cold]
+#[inline(never)]
+fn mean_strided<T, const N: usize>(tensor: &Tensor<T, N>) -> Result<T, TensorError>
+where
+    T: Float + Clone,
+{
+    tensor.check_layout()?;
+    let src = tensor.as_slice();
+    let mut acc = T::zero();
+    let numel = walk_shape::<N, TensorError>(&tensor.shape, |index| {
+        let offset = tensor.get_iter_offset_unchecked(*index);
+        let v = src
+            .get(offset)
+            .ok_or(TensorError::IndexOutOfBounds(offset))?;
+        acc = acc + *v;
+        Ok(())
+    })?;
+    Ok(acc / T::from(numel).ok_or(TensorError::CastError)?)
+}
+
+#[cold]
+#[inline(never)]
+fn dot_product1_strided<T>(a: &Tensor<T, 1>, b: &Tensor<T, 1>) -> Result<T, TensorOpsError>
+where
+    T: Zero + Clone + std::ops::Add<Output = T> + std::ops::Mul<Output = T> + Copy,
+{
+    a.check_layout()?;
+    b.check_layout()?;
+    let (src_a, src_b) = (a.as_slice(), b.as_slice());
+    let mut acc = T::zero();
+    walk_shape::<1, TensorOpsError>(&a.shape, |index| {
+        let off_a = a.get_iter_offset_unchecked(*index);
+        let off_b = b.get_iter_offset_unchecked(*index);
+        let va = src_a
+            .get(off_a)
+            .ok_or(TensorError::IndexOutOfBounds(off_a))?;
+        let vb = src_b
+            .get(off_b)
+            .ok_or(TensorError::IndexOutOfBounds(off_b))?;
+        acc = acc + *va * *vb;
+        Ok(())
+    })?;
+    Ok(acc)
+}
+
+#[cold]
+#[inline(never)]
+fn cosine_similarity_strided<T, const N: usize>(
+    a: &Tensor<T, N>,
+    b: &Tensor<T, N>,
+) -> Result<T, TensorOpsError>
+where
+    T: num_traits::Float,
+{
+    a.check_layout()?;
+    b.check_layout()?;
+    let (src_a, src_b) = (a.as_slice(), b.as_slice());
+    let (mut dot_product, mut magnitude_a, mut magnitude_b) = (T::zero(), T::zero(), T::zero());
+    walk_shape::<N, TensorOpsError>(&a.shape, |index| {
+        let off_a = a.get_iter_offset_unchecked(*index);
+        let off_b = b.get_iter_offset_unchecked(*index);
+        let va = *src_a
+            .get(off_a)
+            .ok_or(TensorError::IndexOutOfBounds(off_a))?;
+        let vb = *src_b
+            .get(off_b)
+            .ok_or(TensorError::IndexOutOfBounds(off_b))?;
+        dot_product = dot_product + va * vb;
+        magnitude_a = magnitude_a + va * va;
+        magnitude_b = magnitude_b + vb * vb;
+        Ok(())
+    })?;
+
+    if magnitude_a == T::zero() || magnitude_b == T::zero() {
+        return Ok(T::zero());
+    }
+
+    Ok(dot_product / (magnitude_a.sqrt() * magnitude_b.sqrt()))
+}
+
+fn checked_element_wise_op<T, const N: usize, F>(
+    tensor: &Tensor<T, N>,
+    other: &Tensor<T, N>,
+    op: F,
+) -> Result<Tensor<T, N>, TensorOpsError>
+where
+    F: Fn(&T, &T) -> T,
+{
+    if tensor.shape != other.shape {
+        return Err(TensorOpsError::ShapeMismatch(
+            tensor.shape.to_vec(),
+            other.shape.to_vec(),
+        ));
+    }
+    tensor.check_layout()?;
+    other.check_layout()?;
+    Ok(tensor.element_wise_op(other, op)?)
+}
+
 /// Compute the sum of the elements in the tensor along dimension `dim`
 ///
 /// # Arguments
@@ -43,7 +178,7 @@ where
     T: Zero + Clone + std::ops::Add<Output = T>,
 {
     if dim >= N {
-        return Err(TensorOpsError::DimOutOfBounds(dim, N - 1));
+        return Err(TensorOpsError::DimOutOfBounds(dim, N.saturating_sub(1)));
     }
 
     // `shape`/`strides` are public fields: make sure they only address elements that
@@ -61,15 +196,9 @@ where
     let out_numel = checked_numel(&out_shape)?;
     let mut data = vec![T::zero(); out_numel];
 
-    // Walk the *logical* shape of the input (not its storage) with an odometer index.
-    let in_numel = checked_numel(&tensor.shape)?;
     let src = tensor.as_slice();
-    let mut index = [0usize; N];
-    for _ in 0..in_numel {
-        let in_offset = index
-            .iter()
-            .zip(tensor.strides.iter())
-            .fold(0usize, |acc, (&i, &s)| acc + i * s);
+    walk_shape::<N, TensorError>(&tensor.shape, |index| {
+        let in_offset = tensor.get_iter_offset_unchecked(*index);
         let out_offset =
             index
                 .iter()
@@ -95,16 +224,8 @@ where
             .get_mut(out_offset)
             .ok_or(TensorError::IndexOutOfBounds(out_offset))?;
         *agg = agg.clone() + v.clone();
-
-        // advance the odometer
-        for d in (0..N).rev() {
-            index[d] += 1;
-            if index[d] < tensor.shape[d] {
-                break;
-            }
-            index[d] = 0;
-        }
-    }
+        Ok(())
+    })?;
 
     let storage = TensorStorage::from_vec(data, tensor.storage.alloc().clone());
 
@@ -162,9 +283,11 @@ fn min<T, const N: usize>(
 where
     T: PartialOrd + Clone,
 {
-    tensor
-        .element_wise_op(other, |a, b| if a < b { a.clone() } else { b.clone() })
-        .map_err(|_| TensorOpsError::ShapeMismatch(tensor.shape.to_vec(), other.shape.to_vec()))
+    checked_element_wise_op(
+        tensor,
+        other,
+        |a, b| if a < b { a.clone() } else { b.clone() },
+    )
 }
 
 /// Apply the power function to the pixel data.
@@ -200,12 +323,17 @@ where
 /// # Returns
 ///
 /// The mean of the pixel data.
+#[inline]
 fn mean<T, const N: usize>(tensor: &Tensor<T, N>) -> Result<T, TensorError>
 where
     T: Float + Clone,
 {
-    let data_acc = tensor.as_slice().iter().fold(T::zero(), |acc, &x| acc + x);
-    let mean = data_acc / T::from(tensor.as_slice().len()).ok_or(TensorError::CastError)?;
+    if !is_tight_standard_layout(tensor) {
+        return mean_strided(tensor);
+    }
+    let slice = tensor.as_slice();
+    let data_acc = slice.iter().fold(T::zero(), |acc, &x| acc + x);
+    let mean = data_acc / T::from(slice.len()).ok_or(TensorError::CastError)?;
 
     Ok(mean)
 }
@@ -241,9 +369,7 @@ fn add<T, const N: usize>(
 where
     T: std::ops::Add<Output = T> + Clone,
 {
-    tensor
-        .element_wise_op(other, |a, b| a.clone() + b.clone())
-        .map_err(|_| TensorOpsError::ShapeMismatch(tensor.shape.to_vec(), other.shape.to_vec()))
+    checked_element_wise_op(tensor, other, |a, b| a.clone() + b.clone())
 }
 
 /// Perform an element-wise subtraction on two tensors.
@@ -278,9 +404,7 @@ fn sub<T, const N: usize>(
 where
     T: std::ops::Sub<Output = T> + Clone,
 {
-    tensor
-        .element_wise_op(other, |a, b| a.clone() - b.clone())
-        .map_err(|_| TensorOpsError::ShapeMismatch(tensor.shape.to_vec(), other.shape.to_vec()))
+    checked_element_wise_op(tensor, other, |a, b| a.clone() - b.clone())
 }
 
 /// Perform an element-wise multiplication on two tensors.
@@ -315,9 +439,7 @@ fn mul<T, const N: usize>(
 where
     T: std::ops::Mul<Output = T> + Clone,
 {
-    tensor
-        .element_wise_op(other, |a, b| a.clone() * b.clone())
-        .map_err(|_| TensorOpsError::ShapeMismatch(tensor.shape.to_vec(), other.shape.to_vec()))
+    checked_element_wise_op(tensor, other, |a, b| a.clone() * b.clone())
 }
 
 /// Perform an element-wise division on two tensors.
@@ -352,9 +474,7 @@ fn div<T, const N: usize>(
 where
     T: std::ops::Div<Output = T> + Clone,
 {
-    tensor
-        .element_wise_op(other, |a, b| a.clone() / b.clone())
-        .map_err(|_| TensorOpsError::ShapeMismatch(tensor.shape.to_vec(), other.shape.to_vec()))
+    checked_element_wise_op(tensor, other, |a, b| a.clone() / b.clone())
 }
 /// Compute the dot product between two 1D tensors
 ///
@@ -382,6 +502,7 @@ where
 /// let result = Tensor::<i32,1>::dot_product1(&a, &b).unwrap();
 /// assert_eq!(result, 32); // 1*4 + 2*5 + 3*6 = 4 + 10 + 18 = 32
 /// ```
+#[inline]
 fn dot_product1<T>(a: &Tensor<T, 1>, b: &Tensor<T, 1>) -> Result<T, TensorOpsError>
 where
     T: Zero + Clone + std::ops::Add<Output = T> + std::ops::Mul<Output = T> + Copy,
@@ -393,7 +514,11 @@ where
         ));
     }
 
-    dot_product1_kernel(a.as_slice(), b.as_slice())
+    if is_tight_standard_layout(a) && is_tight_standard_layout(b) {
+        return dot_product1_kernel(a.as_slice(), b.as_slice());
+    }
+
+    dot_product1_strided(a, b)
 }
 
 /// Compute the cosine similarity between two tensors with optimized computation
@@ -423,6 +548,7 @@ where
 /// let result = Tensor::cosine_similarity(&a, &b).unwrap();
 /// assert!((result - 1.0).abs() < 1e-6);
 /// ```
+#[inline]
 fn cosine_similarity<T, const N: usize>(
     a: &Tensor<T, N>,
     b: &Tensor<T, N>,
@@ -437,7 +563,11 @@ where
         ));
     }
 
-    cosine_similarity_float_kernel(a.as_slice(), b.as_slice())
+    if is_tight_standard_layout(a) && is_tight_standard_layout(b) {
+        return cosine_similarity_float_kernel(a.as_slice(), b.as_slice());
+    }
+
+    cosine_similarity_strided(a, b)
 }
 
 /// Compute the cosine distance between two tensors with optimized computation
@@ -1030,6 +1160,121 @@ mod tests {
         let result = cosine_distance(&e, &f)?;
         assert!((result - 2.0).abs() < 1e-6);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_strided_metrics_and_mean_match_contiguous() -> Result<(), TensorOpsError> {
+        use kornia_tensor::{allocator::host_alloc, storage::TensorStorage};
+
+        // 1-D strided view selecting [1.0, 2.0] and skipping sentinel 100.0 entries.
+        let col_a = Tensor::<f32, 1> {
+            storage: TensorStorage::from_vec(vec![1.0, 100.0, 2.0, 100.0], host_alloc()),
+            shape: [2],
+            strides: [2],
+        };
+        let col_b = Tensor::<f32, 1>::from_shape_vec([2], vec![3.0, 4.0])?;
+        let col_a_contig = Tensor::<f32, 1>::from_shape_vec([2], vec![1.0, 2.0])?;
+
+        assert_eq!(col_a.mean()?, 1.5);
+        assert_eq!(dot_product1(&col_a, &col_b)?, 11.0);
+
+        let sim_strided = cosine_similarity(&col_a, &col_b)?;
+        let sim_contig = cosine_similarity(&col_a_contig, &col_b)?;
+        assert_eq!(sim_strided.to_bits(), sim_contig.to_bits());
+
+        let dist_strided = cosine_distance(&col_a, &col_b)?;
+        let dist_contig = cosine_distance(&col_a_contig, &col_b)?;
+        assert_eq!(dist_strided.to_bits(), dist_contig.to_bits());
+
+        // Transposed 2x2 matrix: logical [[1, 3], [2, 4]] vs [[1, 2], [3, 4]].
+        let t2d = Tensor::<f32, 2>::from_shape_vec([2, 2], vec![1.0, 2.0, 3.0, 4.0])?;
+        let t2d_t =
+            Tensor::<f32, 2>::from_shape_strides_vec([2, 2], [1, 2], vec![1.0, 2.0, 3.0, 4.0])?;
+        let t2d_t_contig = Tensor::<f32, 2>::from_shape_vec([2, 2], vec![1.0, 3.0, 2.0, 4.0])?;
+
+        let sim_t_strided = cosine_similarity(&t2d, &t2d_t)?;
+        let sim_t_contig = cosine_similarity(&t2d, &t2d_t_contig)?;
+        assert_eq!(sim_t_strided.to_bits(), sim_t_contig.to_bits());
+        assert!((sim_t_strided - (29.0 / 30.0)).abs() < 1e-6);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_zero_dim_scalar_and_empty_mean() -> Result<(), TensorOpsError> {
+        let scalar = Tensor::<f32, 0>::from_shape_vec([], vec![42.0])?;
+        assert!(matches!(
+            sum_elements(&scalar, 0),
+            Err(TensorOpsError::DimOutOfBounds(0, 0))
+        ));
+        assert_eq!(scalar.mean()?, 42.0);
+
+        let empty = Tensor::<f32, 2>::from_shape_vec([0, 3], vec![])?;
+        assert!(empty.mean()?.is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn test_out_of_bounds_layout_errors_everywhere() -> Result<(), TensorError> {
+        let mut oob_1d = Tensor::<f32, 1>::from_shape_vec([4], vec![1.0; 4])?;
+        oob_1d.shape = [2];
+        oob_1d.strides = [4]; // reads index 4 >= len 4
+        let valid_1d = Tensor::<f32, 1>::from_shape_vec([2], vec![1.0, 2.0])?;
+
+        assert!(matches!(
+            sum_elements(&oob_1d, 0),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
+        assert!(matches!(oob_1d.mean(), Err(TensorError::InvalidLayout(_))));
+        assert!(matches!(
+            dot_product1(&oob_1d, &valid_1d),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
+        assert!(matches!(
+            dot_product1(&valid_1d, &oob_1d),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
+        assert!(matches!(
+            cosine_similarity(&oob_1d, &valid_1d),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
+        assert!(matches!(
+            cosine_distance(&oob_1d, &valid_1d),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
+
+        for res in [
+            min(&oob_1d, &oob_1d),
+            min(&oob_1d, &valid_1d),
+            add(&oob_1d, &oob_1d),
+            add(&oob_1d, &valid_1d),
+            sub(&oob_1d, &oob_1d),
+            mul(&oob_1d, &oob_1d),
+            div(&oob_1d, &oob_1d),
+        ] {
+            assert!(
+                matches!(
+                    res,
+                    Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+                ),
+                "expected InvalidLayout instead of {:?}",
+                res.err()
+            );
+        }
+
+        // Standard strides with too-short storage must also fail instead of running on truncated slice.
+        let mut short_2d = Tensor::<f32, 2>::from_shape_vec([1, 3], vec![1.0, 2.0, 3.0])?;
+        short_2d.shape = [2, 2];
+        short_2d.strides = [2, 1];
+        assert!(matches!(
+            short_2d.mean(),
+            Err(TensorError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            add(&short_2d, &short_2d),
+            Err(TensorOpsError::TensorError(TensorError::InvalidLayout(_)))
+        ));
         Ok(())
     }
 }
