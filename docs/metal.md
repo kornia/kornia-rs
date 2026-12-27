@@ -56,10 +56,6 @@ exists on every target regardless of features. `MemoryDomain` is unchanged.
 
 ## Dispatch rules and adding a Metal kernel
 
-Place `try_metal!` on its own line above any existing `try_device!` call.
-Leave CUDA lines untouched. In [the grayscale entry point](../crates/kornia-imgproc/src/color/gray/mod.rs),
-the `u8` implementation calls `try_metal!` before accessing host slices.
-
 | Source and destination | [`metal::dispatch::pair_residency`](../crates/kornia-imgproc/src/metal/dispatch.rs) |
 | --- | --- |
 | `(Metal, Metal)` | `Residency::Metal(&MetalContext)` using the source context |
@@ -81,24 +77,56 @@ a re-export of `cuda::dispatch::pair_residency`, before reaching `gray_from_rgb`
 A Metal pair returns `ImageError::Metal("operation has no Metal kernel".into())`.
 Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
 
-Use [the pilot launcher](../crates/kornia-imgproc/src/metal/color/gray.rs) as a template.
+1. **Wire the kernel into the public operation.** Put the shader in
+   `crates/kornia-imgproc/src/metal/<family>/<op>.metal` and its launcher in
+   `crates/kornia-imgproc/src/metal/<family>/<op>.rs`, as in
+   [`color/gray.metal`](../crates/kornia-imgproc/src/metal/color/gray.metal) and
+   [`color/gray.rs`](../crates/kornia-imgproc/src/metal/color/gray.rs).
+   Add `pub(crate) mod <op>;` to
+   [`crates/kornia-imgproc/src/metal/<family>/mod.rs`](../crates/kornia-imgproc/src/metal/color/mod.rs).
+   For a new family, also add `pub(crate) mod <family>;` to
+   [`crates/kornia-imgproc/src/metal/mod.rs`](../crates/kornia-imgproc/src/metal/mod.rs).
 
-1. Before launch, validate dimensions with `check_size`, compute the pixel count
-   with `checked_len(1)` and narrow it with `u32::try_from`. For each image,
+   In the supported dtype's implementation, place `try_metal!` on its own line
+   before any host slice access and above any existing `try_device!` call.
+   Leave CUDA lines untouched. The following call comes from the
+   [`u8` grayscale entry point](../crates/kornia-imgproc/src/color/gray/mod.rs).
+
+   ```rust
+   crate::try_metal!(src, dst, |ctx| crate::metal::color::gray::gray_from_rgb_u8(
+       src, dst, ctx
+   ));
+   ```
+
+2. **Validate inputs in the launcher.** Check dimensions with `check_size`,
+   compute the pixel count with `checked_len(1)` and narrow it with
+   `u32::try_from`. For each image,
    check `shape[2] == C`, require `is_standard_layout()` and call `check_layout()`
    to verify the storage covers the layout.
-2. `MetalKernel::compile` caches pipelines per context by source and function
-   name. It prepends `#include <metal_stdlib>`, `using namespace metal;` and
-   `#pragma METAL fp contract(off)`. For #2013, also keep that pragma on line 1
-   of the kernel file, as in [`gray.metal`](../crates/kornia-imgproc/src/metal/color/gray.metal).
-3. Bind `MetalArg::read`, `MetalArg::write` and `MetalArg::bytes` in shader order.
-   Justify bounds, types, alignment and disjoint writes before calling
-   `unsafe { kernel.dispatch_1d(&args, npixels) }`.
+3. **Compile the shader.** Load the source with `include_str!("<op>.metal")`
+   and pass it with the context and shader function name to `MetalKernel::compile`.
+   It caches pipelines per context by source and function name and prepends
+   `#include <metal_stdlib>`, `using namespace metal;` and
+   `#pragma METAL fp contract(off)`. Keep that pragma on line 1 of every
+   kernel file, as in [`gray.metal`](../crates/kornia-imgproc/src/metal/color/gray.metal).
+4. **Bind and dispatch.** Build `args` with `MetalArg::read`, `MetalArg::write` and
+   `MetalArg::bytes` in shader order. Immediately above
+   `unsafe { kernel.dispatch_1d(&args, npixels) }`, add a `// SAFETY:` comment
+   justifying bounds, types, alignment and disjoint writes.
 
-`MetalContext` has no public `PartialEq` or `same_context`. Let
-`MetalKernel::dispatch_1d` check every buffer against the kernel's context.
-It rejects foreign buffers even when `threads == 0`, so do not return early
-for empty images.
+   `MetalContext` has no public `PartialEq` or `same_context`. Let
+   `MetalKernel::dispatch_1d` check every buffer against the kernel's context.
+   It rejects foreign buffers even when `threads == 0`, so do not return early
+   for empty images.
+5. **Add a parity test** under `crates/kornia-imgproc/tests/`, following
+   [`metal_gray.rs`](../crates/kornia-imgproc/tests/metal_gray.rs). Start the file
+   with `#![cfg(all(feature = "metal", target_vendor = "apple"))]`. Call the
+   public function on CPU and Metal images, using the CPU output as the reference
+   for odd sizes, `1xN`, `Nx1`, `1920x1080` and empty images. Check that a 64-byte
+   output guard stays intact. Verify that the operation rejects shape mismatches,
+   mixed residency, oversized grids, short storage and foreign contexts (even
+   on empty grids). For an unsupported dtype or operation, assert that the
+   slice guard panics before the CPU reads Metal pixels.
 
 ## Pilot kernel (`gray_from_rgb` `u8`)
 
@@ -115,14 +143,14 @@ Unsupported `f32` input panics at the slice guard before the CPU reads pixels.
 
 ## Testing and CI
 
-Run locally on a Mac with a Metal device and dependencies already fetched.
+Run locally on a Mac with a Metal device.
 
 ```sh
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --offline --locked -p kornia-tensor --features metal,dlpack
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --offline --locked -p kornia-image --features metal,dlpack
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --offline --locked -p kornia-imgproc --features metal --test metal_gray
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --offline --locked -p kornia-imgproc --features metal --lib metal::dispatch::tests
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --offline --locked -p kornia-imgproc --features cuda,metal --lib cuda::dispatch::tests
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p kornia-tensor --features metal,dlpack
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p kornia-image --features metal,dlpack
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p kornia-imgproc --features metal --test metal_gray
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p kornia-imgproc --features metal --lib metal::dispatch::tests
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p kornia-imgproc --features cuda,metal --lib cuda::dispatch::tests
 ```
 
 In [`.github/workflows/rust_lint.yml`](../.github/workflows/rust_lint.yml),
@@ -141,21 +169,16 @@ for Off. For On, insert `--features metal` before the pipe. Unique versions incl
 the root crate while unique dependencies exclude it. Clean release builds alternated
 off/on for three runs each, using fresh target directories.
 
-| Metal | Tree lines | Unique versions | Unique deps | Wall times (s) | Median wall | Median user CPU |
-| --- | ---: | ---: | ---: | --- | ---: | ---: |
-| Off | 16 | 14 | 13 | 5.46, 3.18, 2.31 | 3.18 s | 4.55 s |
-| On | 24 | 20 | 19 | 3.76, 7.03, 3.02 | 3.76 s | 6.84 s |
+| Metal | Tree lines | Unique versions | Unique deps | Median wall | Median user CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 16 | 14 | 13 | 3.18 s | 4.55 s |
+| On | 24 | 20 | 19 | 3.76 s | 6.84 s |
 
 Cargo's `(*)` duplicate-edge markers account for the extra lines (two off, four on).
 Median wall time rose by 0.58 s (+18.2%). The ranges overlap and the machine
 had moderate background load. The default tree was unchanged from `14f1a31a`.
+Enabling `metal` adds six normal dependencies on Apple targets.
 The supplemental Linux check found zero added normal dependencies with `--features metal`.
-
-On Apple targets the six added crates are `bitflags 2.13.0`, `block2 0.6.2`,
-`objc2 0.6.5`, `objc2-encode 4.1.0`, `objc2-foundation 0.3.2` and `objc2-metal 0.3.2`.
-
-At `a5667fbe`, locked `cargo tree` diffs for `kornia-image` and `kornia-imgproc`
-showed only the same six additions as `kornia-tensor` on Apple targets and none with Metal off.
 
 [@edgarriba accepted G1's dependency and build-cost measurements](https://github.com/kornia/kornia-rs/issues/1586#issuecomment-8101125368).
 
