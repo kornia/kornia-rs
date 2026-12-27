@@ -247,7 +247,8 @@ fn apply_hue(src: Option<&[u8]>, dst: &mut [u8], hue: f32) {
 
 /// Apply the operations one after another in the given order, like the separate
 /// `Image.adjust_*` calls. Contrast pivots on the mean of its own input. Saturation
-/// can differ by 1 from `adjust_saturation` (2 with NEON): they round differently.
+/// can differ slightly from `adjust_saturation`, more so for large factors: they
+/// round differently.
 /// Alpha never reaches this function, while `adjust_brightness` and `adjust_contrast`
 /// also process it.
 #[allow(clippy::too_many_arguments)]
