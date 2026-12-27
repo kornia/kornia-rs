@@ -1,6 +1,7 @@
 //! The interface shared by all camera models.
 
 use super::{Fisheye624Camera, FisheyeCamera, PinholeCamera};
+use crate::pose::Pose3d;
 use kornia_algebra::{Vec2F64, Vec3F64};
 
 /// Maps between camera-frame points and pixels of the raw, distorted image.
@@ -123,6 +124,86 @@ impl CameraModel for Camera {
             Self::Fisheye624(camera) => camera.unproject(pixel),
         }
     }
+}
+
+/// Errors returned by batch camera projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProjectPointsError {
+    /// Input points and output pixel slices have different lengths.
+    #[error("Mismatched slice lengths: points has {points_len} elements, dst has {dst_len}")]
+    LengthMismatch {
+        /// Number of input 3D world points.
+        points_len: usize,
+        /// Length of the caller-supplied output slice.
+        dst_len: usize,
+    },
+}
+
+/// Projects a slice of world-frame 3D points into raw image pixels.
+///
+/// Each point is transformed into the camera frame via `pose`
+/// (`p_cam = R_cw * p_world + t_cw`) and projected with [`CameraModel::project`].
+/// Points that the camera model cannot image are written as `None`.
+///
+/// # Arguments
+///
+/// * `camera` - Camera model implementing [`CameraModel`].
+/// * `pose` - World-to-camera rigid pose.
+/// * `points` - Input points in the world frame.
+/// * `dst` - Caller-supplied output slice receiving one `Option<Vec2F64>` per point.
+///
+/// # Returns
+///
+/// `Ok(())` once every entry of `dst` has been written.
+///
+/// # Errors
+///
+/// Returns [`ProjectPointsError::LengthMismatch`] if `points.len() != dst.len()`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::{project_points, PinholeCamera};
+/// use kornia_3d::pose::Pose3d;
+/// use kornia_algebra::Vec3F64;
+///
+/// let camera = PinholeCamera {
+///     fx: 500.0,
+///     fy: 500.0,
+///     cx: 320.0,
+///     cy: 240.0,
+///     k1: 0.0,
+///     k2: 0.0,
+///     p1: 0.0,
+///     p2: 0.0,
+/// };
+/// let points = [Vec3F64::new(0.0, 0.0, 2.0), Vec3F64::new(0.0, 0.0, -1.0)];
+/// let mut pixels = [None; 2];
+/// project_points(&camera, &Pose3d::IDENTITY, &points, &mut pixels).unwrap();
+///
+/// let center = pixels[0].unwrap();
+/// assert!((center.x - 320.0).abs() < 1e-12);
+/// assert!((center.y - 240.0).abs() < 1e-12);
+/// assert!(pixels[1].is_none());
+/// ```
+pub fn project_points<C: CameraModel + ?Sized>(
+    camera: &C,
+    pose: &Pose3d,
+    points: &[Vec3F64],
+    dst: &mut [Option<Vec2F64>],
+) -> Result<(), ProjectPointsError> {
+    if points.len() != dst.len() {
+        return Err(ProjectPointsError::LengthMismatch {
+            points_len: points.len(),
+            dst_len: dst.len(),
+        });
+    }
+    for (point, out) in points.iter().zip(dst.iter_mut()) {
+        let p_cam = pose.transform_point(point);
+        *out = camera.project(&p_cam);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,5 +403,103 @@ mod tests {
                 model.project_with_jacobian(&p)
             );
         }
+    }
+
+    #[test]
+    fn project_points_matches_formula_for_undistorted_pinhole() {
+        let camera = PinholeCamera {
+            fx: 500.0,
+            fy: 400.0,
+            cx: 320.0,
+            cy: 240.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        // 90-degree rotation about +Z: (x, y, z) -> (-y, x, z), then translate by (0.5, -0.25, 1.0).
+        let rot = kornia_algebra::Mat3F64::from_cols_array(&[
+            0.0, 1.0, 0.0, // col 0
+            -1.0, 0.0, 0.0, // col 1
+            0.0, 0.0, 1.0, // col 2
+        ]);
+        let pose = Pose3d::new(rot, Vec3F64::new(0.5, -0.25, 1.0));
+        let points = [
+            // p_cam = (-0.5 + 0.5, 0.25 - 0.25, 1.0 + 1.0) = (0.0, 0.0, 2.0) -> (cx, cy) = (320, 240)
+            Vec3F64::new(0.25, 0.5, 1.0),
+            // p_cam = (-(-0.5) + 0.5, -0.25 - 0.25, 1.0 + 1.0) = (1.0, -0.5, 2.0) -> (500 * 0.5 + 320, 400 * -0.25 + 240) = (570, 140)
+            Vec3F64::new(-0.25, -0.5, 1.0),
+            // p_cam = (0.5, -0.25, -1.0) -> behind camera (z <= 0)
+            Vec3F64::new(0.0, 0.0, -2.0),
+        ];
+        let mut dst = [None; 3];
+        project_points(&camera, &pose, &points, &mut dst).unwrap();
+
+        let p0 = dst[0].unwrap();
+        assert!((p0.x - 320.0).abs() < 1e-12);
+        assert!((p0.y - 240.0).abs() < 1e-12);
+        let p1 = dst[1].unwrap();
+        assert!((p1.x - 570.0).abs() < 1e-12);
+        assert!((p1.y - 140.0).abs() < 1e-12);
+        assert!(dst[2].is_none());
+    }
+
+    #[test]
+    fn project_points_matches_single_point_across_camera_models() {
+        let pose = Pose3d::new(
+            kornia_algebra::Mat3F64::IDENTITY,
+            Vec3F64::new(0.1, -0.2, 0.5),
+        );
+        let points = [
+            Vec3F64::new(0.0, 0.0, 1.5),
+            Vec3F64::new(0.4, -0.3, 1.0),
+            Vec3F64::new(-0.5, 0.2, -1.0),
+        ];
+        let pinhole = radtan();
+        let fisheye = kannala_brandt();
+        let f624 = fisheye624();
+        let camera = Camera::from(pinhole.clone());
+        let models: [&dyn CameraModel; 4] = [&pinhole, &fisheye, &f624, &camera];
+
+        for model in models {
+            let mut dst = vec![None; points.len()];
+            project_points(model, &pose, &points, &mut dst).unwrap();
+            for (point, got) in points.iter().zip(dst.iter()) {
+                let expected = model.project(&pose.transform_point(point));
+                assert_eq!(*got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn project_points_handles_empty_slices_and_overwrites_dst() {
+        let camera = radtan();
+        let pose = Pose3d::IDENTITY;
+
+        let mut empty = [];
+        assert_eq!(project_points(&camera, &pose, &[], &mut empty), Ok(()));
+
+        let points = [Vec3F64::new(0.0, 0.0, -1.0)];
+        let mut dst = [Some(Vec2F64::new(123.0, 456.0))];
+        project_points(&camera, &pose, &points, &mut dst).unwrap();
+        assert_eq!(dst, [None]);
+    }
+
+    #[test]
+    fn project_points_length_mismatch_returns_error() {
+        let camera = radtan();
+        let pose = Pose3d::IDENTITY;
+        let points = [Vec3F64::new(0.0, 0.0, 1.0), Vec3F64::new(0.1, 0.2, 2.0)];
+        let sentinel = Vec2F64::new(9.0, 9.0);
+        let mut dst = [Some(sentinel)];
+        let err = project_points(&camera, &pose, &points, &mut dst).unwrap_err();
+        assert_eq!(
+            err,
+            ProjectPointsError::LengthMismatch {
+                points_len: 2,
+                dst_len: 1,
+            }
+        );
+        assert_eq!(dst, [Some(sentinel)]);
     }
 }

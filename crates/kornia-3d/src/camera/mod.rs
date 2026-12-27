@@ -19,7 +19,7 @@ pub use affine::AffineCamera;
 pub use fisheye::FisheyeCamera;
 pub(crate) use fisheye::{roots_between, roots_in};
 pub use fisheye624::Fisheye624Camera;
-pub use model::{Camera, CameraModel, Ray};
+pub use model::{project_points, Camera, CameraModel, ProjectPointsError, Ray};
 pub(crate) use pinhole::polynomial_distortion_jacobian;
 pub use pinhole::{PinholeCamera, ProjectionReject};
 
