@@ -440,3 +440,98 @@ def test_quat_rejects_mismatched_dtype_and_matmul():
             _ = lhs @ rhs
     with pytest.raises(ValueError):
         _ = q32 @ np.array([1.0, 2.0, 3.0], dtype=np.float32)
+
+
+def test_so3_identity_and_difficult_log_roundtrips():
+    SO3F64 = kornia_rs.algebra.SO3F64
+    Vec3F64 = kornia_rs.algebra.Vec3F64
+
+    np.testing.assert_array_equal(SO3F64.identity().matrix().as_numpy(), np.eye(3))
+    np.testing.assert_array_equal(SO3F64.identity().log().as_numpy(), np.zeros(3))
+
+    for axis_angle in (
+        [0.0, 0.0, 0.0],
+        [0.3, -0.5, 0.8],
+        [np.pi - 1e-8, 0.0, 0.0],
+        [np.pi, 0.0, 0.0],
+    ):
+        rotation = SO3F64.exp(Vec3F64(*axis_angle))
+        roundtrip = SO3F64.exp(rotation.log())
+        np.testing.assert_allclose(
+            roundtrip.matrix().as_numpy(),
+            rotation.matrix().as_numpy(),
+            rtol=0,
+            atol=1e-12,
+        )
+
+
+def test_so3_matrix_quaternion_composition_and_vector():
+    SO3F64 = kornia_rs.algebra.SO3F64
+    Vec3F64 = kornia_rs.algebra.Vec3F64
+    q_xyzw = _distinct_unit_quat_xyzw(np.float64)
+    quaternion = kornia_rs.algebra.QuatF64.from_numpy(q_xyzw)
+    a = SO3F64.from_quaternion(quaternion)
+    a_mat = a.matrix().as_numpy()
+    np.testing.assert_allclose(
+        a_mat, quaternion.to_matrix().as_numpy(), rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        SO3F64.from_matrix(a_mat).matrix().as_numpy(),
+        a_mat,
+        rtol=0,
+        atol=1e-12,
+    )
+
+    b = SO3F64.exp(Vec3F64(0.1, -0.2, 0.4))
+    v = Vec3F64(1.5, -2.0, 0.75)
+    assert isinstance(a @ b, SO3F64)
+    assert isinstance(a @ v, Vec3F64)
+    np.testing.assert_allclose(
+        (a @ b).matrix().as_numpy(), a_mat @ b.matrix().as_numpy(), rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        (a @ v).as_numpy(), a_mat @ v.as_numpy(), rtol=0, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        (a @ a.inverse()).matrix().as_numpy(), np.eye(3), rtol=0, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        np.diag([1.0, 1.0, -1.0]),
+        np.diag([1.0, 1.0, 1.01]),
+        np.diag([np.nan, 1.0, 1.0]),
+        np.diag([np.inf, 1.0, 1.0]),
+    ],
+)
+def test_so3_from_matrix_rejects_non_rotations(matrix):
+    with pytest.raises(ValueError):
+        kornia_rs.algebra.SO3F64.from_matrix(matrix)
+
+
+def test_so3_rejects_bad_arrays_vectors_and_operands():
+    SO3F64 = kornia_rs.algebra.SO3F64
+    Vec3F64 = kornia_rs.algebra.Vec3F64
+    with pytest.raises(ValueError, match=r"\(3, 3\)"):
+        SO3F64.from_matrix(np.eye(4))
+    with pytest.raises(TypeError):
+        SO3F64.from_matrix(np.eye(3, dtype=np.float32))
+    with pytest.raises(TypeError):
+        SO3F64.from_quaternion(kornia_rs.algebra.QuatF32.identity())
+
+    for vector in (
+        Vec3F64(np.nan, 0.0, 0.0),
+        Vec3F64(np.inf, 0.0, 0.0),
+        Vec3F64(1e308, 0.0, 0.0),
+    ):
+        with pytest.raises(ValueError):
+            SO3F64.exp(vector)
+    for wrong in (
+        2.0,
+        kornia_rs.algebra.Vec3F32(1.0, 2.0, 3.0),
+        kornia_rs.algebra.QuatF64.identity(),
+    ):
+        with pytest.raises(TypeError):
+            _ = SO3F64.identity() @ wrong
