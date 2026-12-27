@@ -4,6 +4,9 @@
 //! for device memory and launches. The whole module is gated on the `cuda`
 //! feature at its declaration in `lib.rs`.
 
+/// Elementwise image enhancement kernels.
+pub mod enhance;
+
 /// Fused Harris response on shared-memory tiles.
 pub mod harris;
 
