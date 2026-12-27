@@ -1351,7 +1351,7 @@ fn parser_reads_parameter_values() -> TestResult {
         ),
     ] {
         let text = call_text(&format!("<parameter=v>\n{raw}\n</parameter>\n"));
-        let output = parse_tool_calls(&text).map_err(|e| format!("{raw:?}: {e}"))?;
+        let output = parse_tool_calls(&text, &[]).map_err(|e| format!("{raw:?}: {e}"))?;
         assert_eq!(output.tool_calls.len(), 1);
         assert_eq!(output.tool_calls[0].arguments["v"], expected, "{raw:?}");
         assert_eq!(
@@ -1362,17 +1362,125 @@ fn parser_reads_parameter_values() -> TestResult {
     Ok(())
 }
 
+/// Tool `name` with a single parameter `v` of the given type, without the `"function"` wrapper.
+fn bare_tool(name: &str, parameter_type: Value) -> ToolDefinition {
+    ToolDefinition(json!({
+        "name": name,
+        "parameters": {"type": "object", "properties": {"v": {"type": parameter_type}}},
+    }))
+}
+
+/// `tool` inside the `"function"` wrapper.
+fn wrapped(tool: &ToolDefinition) -> ToolDefinition {
+    ToolDefinition(json!({"type": "function", "function": tool.0}))
+}
+
+#[test]
+fn parser_keeps_the_text_of_string_parameters() -> TestResult {
+    let other = bare_tool("other", json!("number"));
+    let act = bare_tool("act", json!("string"));
+    for tools in [
+        [wrapped(&other), wrapped(&act)],
+        [other.clone(), act.clone()],
+    ] {
+        for raw in [
+            "1.10",
+            "123",
+            "true",
+            "True",
+            "false",
+            "False",
+            "null",
+            "None",
+            "12345678901234567890123",
+            r#"{"a": 1.10}"#,
+            "[1, 2]",
+            r#""quoted""#,
+            "red cup",
+            "",
+            " 1\n\n",
+        ] {
+            let text = call_text(&format!("<parameter=v>\n{raw}\n</parameter>\n"));
+            let output = parse_tool_calls(&text, &tools)?;
+            assert_eq!(
+                output.tool_calls[0].arguments["v"],
+                Value::String(raw.into()),
+                "{raw:?} with {tools:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parser_types_values_that_no_schema_declares_as_strings() -> TestResult {
+    let nullable = bare_tool("act", json!(["string", "null"]));
+    let number = bare_tool("act", json!("number"));
+    let wrong_case = bare_tool("act", json!("String"));
+    let padded = bare_tool("act", json!(" string "));
+    let unknown_function = bare_tool("other", json!("string"));
+    let unknown_parameter = ToolDefinition(json!({
+        "name": "act",
+        "parameters": {"type": "object", "properties": {"other": {"type": "string"}}},
+    }));
+    for tools in [
+        vec![],
+        vec![wrapped(&nullable)],
+        vec![nullable],
+        vec![wrapped(&number)],
+        vec![number],
+        vec![wrapped(&wrong_case)],
+        vec![wrong_case],
+        vec![wrapped(&padded)],
+        vec![padded],
+        vec![wrapped(&unknown_function)],
+        vec![unknown_function],
+        vec![wrapped(&unknown_parameter)],
+        vec![unknown_parameter],
+        // Malformed schemas.
+        vec![ToolDefinition(json!(null))],
+        vec![ToolDefinition(json!({"function": "act"}))],
+        vec![ToolDefinition(json!({"name": "act"}))],
+        vec![ToolDefinition(
+            json!({"name": "act", "parameters": {"properties": ["v"]}}),
+        )],
+        vec![ToolDefinition(
+            json!({"name": "act", "parameters": {"properties": {"v": "string"}}}),
+        )],
+    ] {
+        for (raw, expected) in [
+            ("1.10", json!(1.1)),
+            ("123", json!(123)),
+            ("true", json!(true)),
+            ("True", json!(true)),
+            ("false", json!(false)),
+            ("False", json!(false)),
+            ("null", json!(null)),
+            ("None", json!(null)),
+            ("red cup", json!("red cup")),
+        ] {
+            let text = call_text(&format!("<parameter=v>\n{raw}\n</parameter>\n"));
+            let output = parse_tool_calls(&text, &tools)?;
+            assert_eq!(
+                output.tool_calls[0].arguments["v"], expected,
+                "{raw:?} with {tools:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn parser_splits_text_and_several_calls() -> TestResult {
     let first = call_text("<parameter=z>\n1\n</parameter>\n<parameter=a>\n2\n</parameter>\n");
-    let output = parse_tool_calls(&format!("Moving now.\n\n{first}\n{}", call_text("")))?;
+    let output = parse_tool_calls(&format!("Moving now.\n\n{first}\n{}", call_text("")), &[])?;
     assert_eq!(output.content, "Moving now.");
     let calls = &output.tool_calls;
     assert_eq!((calls.len(), calls[0].name.as_str()), (2, "act"));
     assert!(calls[0].arguments.keys().eq(["z", "a"]));
     assert!(calls[1].arguments.is_empty());
 
-    let output = parse_tool_calls(" Just text. ")?;
+    let output = parse_tool_calls(" Just text. ", &[])?;
     assert_eq!(
         (output.content.as_str(), output.tool_calls.len()),
         ("Just text.", 0)
@@ -1464,7 +1572,7 @@ fn parser_splits_reasoning_with_or_without_its_opening_tag() -> TestResult {
             0,
         ),
     ] {
-        let output = parse_tool_calls(&text)?;
+        let output = parse_tool_calls(&text, &[])?;
         assert_eq!(output.reasoning_content.as_deref(), reasoning, "{text}");
         assert_eq!(
             (output.content.as_str(), output.tool_calls.len()),
@@ -1479,7 +1587,7 @@ fn parser_splits_reasoning_with_or_without_its_opening_tag() -> TestResult {
 #[test]
 fn parser_keeps_a_closing_tag_in_a_value_after_a_mentioned_call_tag() -> TestResult {
     let call = call_text("<parameter=v>\nsay </think> x\n</parameter>\n");
-    let output = parse_tool_calls(&format!("Use <tool_call> now.\n</think>\n\n{call}"))?;
+    let output = parse_tool_calls(&format!("Use <tool_call> now.\n</think>\n\n{call}"), &[])?;
     let reasoning = output.reasoning_content.as_deref();
     assert_eq!(reasoning, Some("Use <tool_call> now."));
     assert_eq!((output.content.as_str(), output.tool_calls.len()), ("", 1));
@@ -1510,6 +1618,7 @@ fn parser_rejects_malformed_tags() {
         call_text("<parameter=v>\n1\n"),
         format!("<tool_call>\n<function=a<b >\n{value}</function>\n</tool_call>"),
         format!("<tool_call>\n<function=a<b>\n{value}</function>\n</tool_call>"),
+        format!("<tool_call>\n<function=a\nb>\n{value}</function>\n</tool_call>"),
         call_text("<parameter=a<b>\n1\n</parameter>\n"),
         call_text("<parameter=>\n1\n</parameter>\n"),
         call_text("<parameter=   >\n1\n</parameter>\n"),
@@ -1523,7 +1632,7 @@ fn parser_rejects_malformed_tags() {
         call_text(&format!("{value}{value}")),
         format!("{}\n{}", call_text("<parameter=u>\n1\n"), call_text(value)),
     ] {
-        let result = parse_tool_calls(&text);
+        let result = parse_tool_calls(&text, &[]);
         assert!(
             matches!(result, Err(Qwen35Error::InvalidToolCall(_))),
             "{text}: {result:?}"
@@ -1538,13 +1647,40 @@ fn parsed_calls_format_back_to_the_same_text() -> TestResult {
          <parameter=fast>\nTrue\n</parameter>\n<parameter=note>\na\n\nb\n</parameter>\n",
     );
     let text = format!("Moving.\n\n{call}\n{call}");
-    let output = parse_tool_calls(&format!("<think>\nwhy\n</think>\n\n{text}"))?;
+    let output = parse_tool_calls(&format!("<think>\nwhy\n</think>\n\n{text}"), &[])?;
     let mut message = Message::new(Role::Assistant, output.content);
     message.reasoning_content = output.reasoning_content;
     message.tool_calls = output.tool_calls;
     let prompt = format_turns(&[Message::new(Role::User, "q"), message])?;
     assert!(
         prompt.ends_with(&format!("<think>\nwhy\n</think>\n\n{text}<|im_end|>\n")),
+        "{prompt}"
+    );
+    Ok(())
+}
+
+/// A string argument goes back into the next prompt as the model wrote it.
+#[test]
+fn string_arguments_keep_their_text_in_the_next_prompt() -> TestResult {
+    let parameter = "<parameter=v>\n1.10\n</parameter>";
+    let text = call_text(&format!("{parameter}\n"));
+    let format_next = |tools: &[ToolDefinition]| -> Result<String, Qwen35Error> {
+        let output = parse_tool_calls(&text, tools)?;
+        let mut message = Message::new(Role::Assistant, output.content);
+        message.tool_calls = output.tool_calls;
+        let messages = [Message::new(Role::User, "q"), message];
+        Qwen35Tokenizer::format_chat(&messages, tools, &Default::default())
+    };
+    let tool = bare_tool("act", json!("string"));
+    for tools in [[wrapped(&tool)], [tool]] {
+        let prompt = format_next(&tools)?;
+        assert!(prompt.contains(parameter), "{prompt}");
+    }
+
+    // Without the schema the value is a number, which loses the trailing zero.
+    let prompt = format_next(&[])?;
+    assert!(
+        prompt.contains("<parameter=v>\n1.1\n</parameter>"),
         "{prompt}"
     );
     Ok(())

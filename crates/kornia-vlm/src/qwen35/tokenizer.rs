@@ -247,7 +247,11 @@ impl Qwen35Tokenizer {
 }
 
 fn when(condition: bool, text: &str) -> &str {
-    ["", text][usize::from(condition)]
+    if condition {
+        text
+    } else {
+        ""
+    }
 }
 
 fn assistant_turn(message: &Message, mut content: &str, keep_reasoning: bool) -> String {
@@ -298,21 +302,29 @@ pub(super) fn json(value: &Value) -> String {
 
 /// Splits a completion into reasoning, text and tool calls.
 /// The reasoning may lack its `<think>` tag, which ends a thinking prompt; prepend it if drafts may
-/// leave calls open. Without `</think>` it is returned as content. Values are read as JSON, even if
-/// meant as strings (`1.10` becomes the number 1.1), then as `True`, `False` or `None`, else as
-/// strings, like integers over 64 bits (nested ones are floats).
+/// leave calls open. Without `</think>` it is returned as content.
+///
+/// `tools` are the definitions the prompt was formatted with, each with or without its `"function"`
+/// wrapper. They decide how the values are read, and do not restrict which functions may be called:
+///
+/// - A parameter that the called function declares as exactly `"type": "string"` keeps its text as a
+///   string, so `1.10`, `123`, `true` and `None` are not converted.
+/// - Any other value is read as JSON, even if meant as a string (`1.10` becomes the number 1.1), then
+///   as `True`, `False` or `None`, else as a string, like integers over 64 bits (nested ones are
+///   floats). This covers other types, lists of types such as `["string", "null"]`, functions and
+///   parameters that `tools` does not describe, and empty `tools`.
 ///
 /// # Errors
 ///
 /// Returns [`Qwen35Error::InvalidToolCall`] on a malformed, unclosed or repeated tag, or a value that
 /// contains `<parameter=` or `</function>`.
-pub fn parse_tool_calls(text: &str) -> Result<ParsedOutput, Qwen35Error> {
+pub fn parse_tool_calls(text: &str, tools: &[ToolDefinition]) -> Result<ParsedOutput, Qwen35Error> {
     // Without an opening tag, a `</think>` in a parameter value of an unclosed call belongs to it.
     let is_thought = |head: &str| {
         let (mut call, mut rest) = ("", head);
         while let Some((_, next)) = rest.split_once("<tool_call>") {
             let open = split_tag(next, "<function=", ">").map_or(("", next), |_| (next, ""));
-            (call, rest) = parse_call(next, &mut Vec::new()).map_or(open, |rest| ("", rest));
+            (call, rest) = parse_call(next, tools, &mut Vec::new()).map_or(open, |rest| ("", rest));
         }
         head.trim_start().starts_with("<think>")
             || call.rfind("<parameter=") <= call.rfind("</parameter>")
@@ -323,7 +335,7 @@ pub fn parse_tool_calls(text: &str) -> Result<ParsedOutput, Qwen35Error> {
     let mut out = ParsedOutput::default();
     while let Some((before, call)) = rest.split_once("<tool_call>") {
         out.content += before;
-        rest = parse_call(call, &mut out.tool_calls)?;
+        rest = parse_call(call, tools, &mut out.tool_calls)?;
     }
     out.content = (out.content + rest).trim().to_string();
     let has_end_tag = out.content.contains("</tool_call>") || out.content.contains("</think>");
@@ -335,7 +347,11 @@ pub fn parse_tool_calls(text: &str) -> Result<ParsedOutput, Qwen35Error> {
 }
 
 /// Adds the call after a `<tool_call>` tag to `calls` and returns the text after its closing tag.
-fn parse_call<'a>(text: &'a str, calls: &mut Vec<ToolCall>) -> Result<&'a str, Qwen35Error> {
+fn parse_call<'a>(
+    text: &'a str,
+    tools: &[ToolDefinition],
+    calls: &mut Vec<ToolCall>,
+) -> Result<&'a str, Qwen35Error> {
     let (name, mut rest) = split_tag(text, "<function=", ">")?;
     let (name, mut arguments) = (name.to_string(), Map::new());
     while let Ok((key, body)) = split_tag(rest, "<parameter=", ">") {
@@ -345,14 +361,11 @@ fn parse_call<'a>(text: &'a str, calls: &mut Vec<ToolCall>) -> Result<&'a str, Q
         }
         let raw = raw.strip_prefix('\n').unwrap_or(raw);
         let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        let is_exact = |v: &Value| !v.is_f64() || *v == -0.0 || raw.contains(['.', 'e', 'E']);
-        let value = serde_json::from_str(raw).ok().filter(is_exact);
-        let value = value.unwrap_or_else(|| match raw {
-            "True" => Value::Bool(true),
-            "False" => Value::Bool(false),
-            "None" => Value::Null,
-            _ => Value::from(raw),
-        });
+        let value = if is_string_parameter(tools, &name, key) {
+            Value::from(raw)
+        } else {
+            parse_value(raw)
+        };
         if arguments.insert(key.to_string(), value).is_some() {
             return Err(InvalidToolCall(format!("parameter {key} is repeated")));
         }
@@ -360,6 +373,28 @@ fn parse_call<'a>(text: &'a str, calls: &mut Vec<ToolCall>) -> Result<&'a str, Q
     }
     calls.push(ToolCall { name, arguments });
     Ok(split_tag(split_tag(rest, "</function>", "")?.1, "</tool_call>", "")?.1)
+}
+
+/// Whether `tools` declare parameter `key` of `function` as exactly `"type": "string"`.
+fn is_string_parameter(tools: &[ToolDefinition], function: &str, key: &str) -> bool {
+    tools.iter().any(|tool| {
+        let schema = tool.0.get("function").unwrap_or(&tool.0);
+        // Indexing a missing field gives null, so an incomplete schema declares nothing.
+        schema["name"] == function && schema["parameters"]["properties"][key]["type"] == "string"
+    })
+}
+
+/// Reads a parameter value as JSON, then as a Python literal, else as a string.
+fn parse_value(raw: &str) -> Value {
+    // An integer that JSON can only hold as a rounded float stays a string.
+    let is_exact = |v: &Value| !v.is_f64() || *v == -0.0 || raw.contains(['.', 'e', 'E']);
+    let value = serde_json::from_str(raw).ok().filter(is_exact);
+    value.unwrap_or_else(|| match raw {
+        "True" => Value::Bool(true),
+        "False" => Value::Bool(false),
+        "None" => Value::Null,
+        _ => Value::from(raw),
+    })
 }
 
 /// Skips whitespace and `tag`, and splits the rest after a name that is followed by `end`.

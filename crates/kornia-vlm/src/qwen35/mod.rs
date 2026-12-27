@@ -10,7 +10,7 @@
 //! let chat = [Message::new(Role::User, "Hello")];
 //! let prompt = Qwen35Tokenizer::format_chat(&chat, &[], &Default::default())?;
 //! let ids = Qwen35Tokenizer::from_hub("Qwen/Qwen3.5-0.8B", None)?.encode(&prompt)?;
-//! let _ = parse_tool_calls("<tool_call>\n<function=ping>\n</function>\n</tool_call>")?;
+//! let _ = parse_tool_calls("<tool_call>\n<function=ping>\n</function>\n</tool_call>", &[])?;
 //! # Ok::<(), Qwen35Error>(())
 //! ```
 
