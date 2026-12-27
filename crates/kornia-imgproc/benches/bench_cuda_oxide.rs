@@ -35,6 +35,8 @@ use kornia_imgproc::{
         CudaColorError,
     },
     flip::horizontal_flip,
+    interpolation::InterpolationMode,
+    warp::{get_rotation_matrix2d, warp_affine_u8},
 };
 use kornia_oxide_kernels::ENTRIES;
 use kornia_tensor::Tensor;
@@ -215,13 +217,14 @@ const fn rgb_from_bgra_case(size: (usize, usize)) -> Case {
     }
 }
 
-/// GPU arm: `horizontal_flip`, which has no public launcher, on images that
-/// borrow the device buffers.
-fn hflip_gpu<const C: usize>(
+/// GPU arm of an op without a public launcher: `f` on images that borrow the
+/// device buffers.
+fn run_on_images<const C: usize>(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
     dst: &mut CudaSlice<u8>,
     size: ImageSize,
+    f: fn(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError>,
 ) -> Result<(), CudaColorError> {
     let shape = [size.height, size.width, C];
     let borrow = |ptr| {
@@ -238,7 +241,7 @@ fn hflip_gpu<const C: usize>(
     };
     let src = borrow(src.device_ptr(stream).0);
     let mut dst = borrow(dst.device_ptr_mut(stream).0);
-    horizontal_flip(&src, &mut dst).map_err(|e| CudaColorError::Cuda(e.to_string()))
+    f(&src, &mut dst).map_err(|e| CudaColorError::Cuda(e.to_string()))
 }
 
 /// `horizontal_flip` at `size`: `C` bytes read and `C` written per pixel.
@@ -249,7 +252,29 @@ const fn hflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
         in_ch: C,
         bytes_per_px: 2 * C,
         cpu: |size, input| cpu_op::<C, C>(size, input, horizontal_flip),
-        gpu: hflip_gpu::<C>,
+        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, horizontal_flip),
+    }
+}
+
+/// `warp_affine_u8` with nearest sampling: a rotation by 30 degrees about the center.
+fn rotate_nearest<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+) -> Result<(), ImageError> {
+    let center = (src.width() as f32 / 2.0, src.height() as f32 / 2.0);
+    let m = get_rotation_matrix2d(center, 30.0, 1.0);
+    warp_affine_u8(src, dst, &m, InterpolationMode::Nearest)
+}
+
+/// [`rotate_nearest`] at `size`: `C` bytes written and at most `C` read per pixel.
+const fn warp_nearest<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
+    Case {
+        op,
+        size,
+        in_ch: C,
+        bytes_per_px: 2 * C,
+        cpu: |size, input| cpu_op::<C, C>(size, input, rotate_nearest),
+        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, rotate_nearest),
     }
 }
 
@@ -281,6 +306,15 @@ const CASES: &[Case] = &[
     hflip::<4>("horizontal_flip_u8_c4", (320, 240)),
     hflip::<4>("horizontal_flip_u8_c4", (1920, 1080)),
     hflip::<4>("horizontal_flip_u8_c4", (3840, 2160)),
+    warp_nearest::<1>("warp_affine_u8_nearest_c1", (320, 240)),
+    warp_nearest::<1>("warp_affine_u8_nearest_c1", (1920, 1080)),
+    warp_nearest::<1>("warp_affine_u8_nearest_c1", (3840, 2160)),
+    warp_nearest::<3>("warp_affine_u8_nearest_c3", (320, 240)),
+    warp_nearest::<3>("warp_affine_u8_nearest_c3", (1920, 1080)),
+    warp_nearest::<3>("warp_affine_u8_nearest_c3", (3840, 2160)),
+    warp_nearest::<4>("warp_affine_u8_nearest_c4", (320, 240)),
+    warp_nearest::<4>("warp_affine_u8_nearest_c4", (1920, 1080)),
+    warp_nearest::<4>("warp_affine_u8_nearest_c4", (3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.
@@ -381,7 +415,7 @@ fn main() {
         Err(_) => "NVRTC fallback",
     };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  warp: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
         path("gray_from_rgb_u8"),
         path("bgr_from_rgb_u8"),
@@ -389,6 +423,7 @@ fn main() {
         path("rgb_from_rgba_u8"),
         path("rgb_from_bgra_u8"),
         path("horizontal_flip_u8_c3"),
+        path("warp_affine_u8_nearest_c3"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     // The A/B script also compiles this bench against revisions with host-only brightness.

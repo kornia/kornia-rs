@@ -386,4 +386,19 @@ pub(crate) mod test_utils {
             .expect("CUDA device 0 must be available for cuda tests")
             .default_stream()
     }
+
+    /// A second context on device 0, next to the one of [`default_stream`].
+    pub fn separate_context() -> Arc<CudaContext> {
+        use cudarc::driver::{result, sys};
+
+        let device = result::device::get(0).unwrap();
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the driver symbol has this ABI; device is valid and ownership transfers below.
+        unsafe {
+            // As in `harris_separate_contexts`: cudarc's safe constructor omits CUDA 13.2.
+            let create = sys::culib().get::<unsafe extern "C" fn(*mut sys::CUcontext, u32, sys::CUdevice) -> sys::CUresult>(b"cuCtxCreate_v2\0").unwrap();
+            create(&mut raw, 0, device).result().unwrap();
+            CudaContext::from_raw_context(0, device, raw).unwrap()
+        }
+    }
 }

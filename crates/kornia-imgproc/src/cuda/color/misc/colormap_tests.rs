@@ -1,7 +1,7 @@
 //! `launch_apply_colormap_u8` and device `apply_colormap` vs the CPU path.
 
 use super::*;
-use crate::cuda::color::test_utils::{default_stream, pattern_u8};
+use crate::cuda::color::test_utils::{default_stream, pattern_u8, separate_context};
 use cudarc::driver::DevicePtr;
 use kornia_image::{Image, ImageError, ImageSize};
 
@@ -230,6 +230,15 @@ fn apply_colormap_u8_kernel_selection() {
     if oxide::IS_STUB {
         assert!(std::ptr::eq(auto, nvrtc), "stub PTX must use NVRTC");
     }
+}
+
+/// Each context gets its own LUT: a buffer of one is not valid in another.
+#[test]
+fn apply_colormap_u8_lut_per_context() {
+    let (first, second) = (default_stream(), separate_context().default_stream());
+    let lut = |stream| device_lut(stream, ColormapType::Jet).unwrap();
+    assert!(Arc::ptr_eq(&lut(&first), &lut(&first)));
+    assert!(!Arc::ptr_eq(&lut(&first), &lut(&second)));
 }
 
 /// Slices aliasing allocations at unaligned offsets (as `from_dlpack`

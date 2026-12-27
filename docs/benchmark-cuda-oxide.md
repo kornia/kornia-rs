@@ -17,6 +17,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
 | `adjust_brightness_f32` | sm_87 (Orin), PTX sm_75 | yes | 0.891-0.894 | 1.57-1.61 (6 threads) | new op, no kernel on main |
+| `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.101, 0.445, 0.532 | not recorded | 0.97, 1.00, 1.00 median (unlocked) |
 
 ## System
 
@@ -392,3 +393,21 @@ all other values by bits, including signed zero.
 
   At 320x240 the GPU stayed at its lowest clock, so that row does not show what the kernel can do.
   At 4K the kernel moves 74 GB/s; `gray_from_rgb_u8` moved 95-96 GB/s in the same runs.
+
+## `warp_affine_u8_nearest_c1`, `_c3` and `_c4`
+
+Per-pixel f32 coordinate, bounds test and rounded index of the CPU path, 1 px/thread in blocks of
+32x8. Replaces main's NVRTC kernels of the same names, which stay as the fallback.
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 14, 18 and 14 registers, 0 bytes stack, 0 spills.
+- **Against main's NVRTC kernels** (2026-12-27, RTX 4050 Laptop, driver clocks): this bench built at
+  `823c32a0` and at the port, cut to these rows with the CPU timed once, six alternating runs each.
+  Median of the runs' medians, ms, NVRTC / cuda-oxide:
+
+  | Channels | 1920x1080 | 3840x2160 |
+  |---:|---:|---:|
+  | 1 | 0.0275 / 0.0268 | 0.1058 / 0.1028 |
+  | 3 | 0.0422 / 0.0406 | 0.4572 / 0.4559 |
+  | 4 | 0.0536 / 0.0527 | 0.5429 / 0.5414 |
+
+- **Not measured:** Jetson Orin and other libraries.
