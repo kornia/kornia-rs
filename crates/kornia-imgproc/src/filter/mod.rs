@@ -1,6 +1,7 @@
 //! Filter operations
 //!
-//! This module provides filter operations for image processing.
+//! With `cuda`, [`separable_filter`] runs arbitrary horizontal and vertical
+//! taps on `f32` images already in device or unified memory.
 
 /// Filter kernels
 pub mod kernels;

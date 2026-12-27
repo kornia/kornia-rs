@@ -155,7 +155,57 @@ impl SeparableFilter {
     }
 }
 
-/// Apply a separable filter to an image.
+/// Check the launch grid and the signed coordinate arithmetic in `cuda/filter.rs`.
+#[cfg(feature = "cuda")]
+fn validate_cuda_shape(
+    width: usize,
+    height: usize,
+    channels: usize,
+    kx: usize,
+    ky: usize,
+) -> Result<(), ImageError> {
+    use crate::depth::cuda_host::MAX_GRID_DIM_Y;
+
+    if channels == 0 || u32::try_from(channels).is_err() {
+        return Err(ImageError::UnsupportedChannelCount(channels));
+    }
+    let max = i32::MAX as usize;
+    if kx > max || ky > max {
+        return Err(ImageError::InvalidKernelLength(kx, ky));
+    }
+    // For nonempty images and taps the largest intermediate is
+    // (extent - 1) + (taps - 1), before subtracting the anchor.
+    if height.div_ceil(crate::cuda::BLOCK_H as usize) > MAX_GRID_DIM_Y
+        || width > max // The kernel also compares against (int)cols.
+        || width - 1 > max - (kx - 1)
+        || height - 1 > max - (ky - 1)
+    {
+        return Err(ImageError::Cuda(
+            "separable_filter exceeds CUDA grid or signed tap index limits".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply horizontal then vertical taps in slice order with an `f32` intermediate.
+///
+/// Each axis uses `len / 2` as its anchor, including for even lengths. Taps
+/// outside the image are skipped without renormalizing the remaining weights.
+///
+/// With `cuda`, two `f32` images in device or unified memory run on the GPU
+/// without implicit image transfers. Synchronize the CUDA context before the
+/// CPU reads a unified `dst` or reuses a unified `src`. Other pixel types in
+/// unified memory now return an error. The `'static` bound enables pixel type
+/// selection at runtime. Empty images with valid taps require no launch.
+///
+/// # Errors
+///
+/// Empty taps return [`ImageError::InvalidKernelLength`]. Different image sizes
+/// return [`ImageError::InvalidImageSize`]. Mixed host/device pairs return
+/// [`ImageError::MixedResidency`], unsupported device types [`ImageError::UnsupportedDevice`],
+/// and different CUDA devices [`ImageError::DeviceMismatch`]. CUDA requires
+/// width, tap counts and coordinate sums to fit in `i32`, a nonzero channel count
+/// fitting in `u32`, and at most 524,280 rows.
 ///
 /// # Arguments
 ///
@@ -163,6 +213,20 @@ impl SeparableFilter {
 /// * `dst` - The destination image with shape (H, W, C).
 /// * `kernel_x` - The horizontal kernel.
 /// * `kernel_y` - The vertical kernel.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageError};
+/// use kornia_imgproc::filter::separable_filter;
+/// # fn main() -> Result<(), ImageError> {
+/// let src = Image::<f32, 1>::new([3, 1].into(), vec![1.0, 3.0, 6.0])?;
+/// let mut dst = Image::from_size_val(src.size(), 0.0)?;
+/// separable_filter(&src, &mut dst, &[-1.0, 1.0], &[1.0])?;
+/// assert_eq!(dst.as_slice(), &[1.0, 2.0, 3.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn separable_filter<T, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -170,7 +234,7 @@ pub fn separable_filter<T, const C: usize>(
     kernel_y: &[f32],
 ) -> Result<(), ImageError>
 where
-    T: FloatConversion + Clone + Zero,
+    T: FloatConversion + Clone + Zero + 'static,
 {
     if kernel_x.is_empty() || kernel_y.is_empty() {
         return Err(ImageError::InvalidKernelLength(
@@ -186,6 +250,32 @@ where
             dst.cols(),
             dst.rows(),
         ));
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        use crate::cuda::dispatch::is_device;
+        use std::any::Any;
+
+        match (is_device(src), is_device(dst)) {
+            (false, false) => {}
+            (true, true) => {
+                let (Some(src), Some(dst)) = (
+                    (src as &dyn Any).downcast_ref::<Image<f32, C>>(),
+                    (dst as &mut dyn Any).downcast_mut::<Image<f32, C>>(),
+                ) else {
+                    return Err(ImageError::UnsupportedDevice);
+                };
+                crate::try_device!(src, dst, |stream| {
+                    if src.cols() == 0 || src.rows() == 0 {
+                        return Ok(());
+                    }
+                    validate_cuda_shape(src.cols(), src.rows(), C, kernel_x.len(), kernel_y.len())?;
+                    super::cuda::separable_filter_f32_cuda(src, dst, kernel_x, kernel_y, stream)
+                });
+            }
+            _ => return Err(ImageError::MixedResidency),
+        }
     }
 
     let filter = SeparableFilter::new(kernel_x, kernel_y);
@@ -256,10 +346,47 @@ pub(crate) fn fast_horizontal_filter<const C: usize>(
     Ok(())
 }
 
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kornia_image::ImageSize;
+
+    #[test]
+    fn separable_filter_validation_order() -> Result<(), ImageError> {
+        let src = Image::<f32, 1>::from_size_val([3, 5].into(), 1.0)?;
+        let mut dst = Image::from_size_val([5, 3].into(), 7.0)?;
+        for (x, y) in [(&[][..], &[1.0][..]), (&[1.0][..], &[][..])] {
+            assert!(matches!(
+                separable_filter(&src, &mut dst, x, y),
+                Err(ImageError::InvalidKernelLength(..))
+            ));
+        }
+        assert!(matches!(
+            separable_filter(&src, &mut dst, &[1.0], &[1.0]),
+            Err(ImageError::InvalidImageSize(..))
+        ));
+        assert_eq!(dst.as_slice(), &[7.0; 15]);
+        Ok(())
+    }
+
+    #[test]
+    fn separable_filter_even_anchor_and_skipped_borders() -> Result<(), ImageError> {
+        let src = Image::<f64, 1>::new([2, 2].into(), vec![1., 2., 3., 4.])?;
+        let mut dst = Image::from_size_val(src.size(), 0.)?;
+        // Horizontal [2, 5, 6, 11], then a vertical difference with zero outside.
+        separable_filter(&src, &mut dst, &[1., 2.], &[-1., 0., 1.])?;
+        assert_eq!(dst.as_slice(), &[6., 11., -2., -5.]);
+        for size in [[0, 1], [1, 0]] {
+            let empty = Image::<f32, 1>::from_size_val(size.into(), 0.)?;
+            let mut out = Image::from_size_val(empty.size(), 0.)?;
+            separable_filter(&empty, &mut out, &[1.], &[1.])?;
+            assert!(out.as_slice().is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_separable_filter_f32() -> Result<(), ImageError> {

@@ -279,10 +279,57 @@ fn sobel_cases(c: &mut Criterion) -> Result<(), ImageError> {
     Ok(())
 }
 
+/// Public f32 filter latency with preallocated images and asymmetric taps.
+/// The CUDA arm includes stream synchronization, with image transfers outside timing.
+fn bench_separable_filter(c: &mut Criterion) {
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("separable_filter_f32");
+    let (w, h) = (640, 480);
+    let data = (0..w * h * 3).map(|i| (i % 251) as f32 / 251.0).collect();
+    let src = Image::<f32, 3>::new([w, h].into(), data).unwrap();
+    let mut dst = Image::from_size_val(src.size(), 0.0).unwrap();
+    let taps: Vec<_> = (0..33).map(|i| (i as f32 - 11.0) / 37.0).collect();
+    group.throughput(criterion::Throughput::Elements((w * h) as u64));
+
+    for (kx, ky) in [(3, 5), (32, 33), (33, 32)] {
+        let id = format!("rgb_{w}x{h}_{kx}x{ky}");
+        let (x, y) = (&taps[..kx], &taps[..ky]);
+        group.bench_function(BenchmarkId::new("cpu", &id), |b| {
+            b.iter(|| separable_filter(black_box(&src), black_box(&mut dst), x, y).unwrap())
+        });
+
+        #[cfg(feature = "cuda")]
+        {
+            let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+            let stream = ctx.new_stream().unwrap();
+            let device = src.to_cuda(&stream).unwrap();
+            let mut out = Image::zeros_cuda(src.size(), &stream).unwrap();
+            // Warm the tap cache and check the result even if Criterion filtered out the CPU arm.
+            separable_filter(&src, &mut dst, x, y).unwrap();
+            separable_filter(&device, &mut out, x, y).unwrap();
+            let actual = out.to_host_owned().unwrap();
+            assert!(actual
+                .as_slice()
+                .iter()
+                .zip(dst.as_slice())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            group.bench_function(BenchmarkId::new("cuda", &id), |b| {
+                b.iter(|| {
+                    separable_filter(black_box(&device), black_box(&mut out), x, y).unwrap();
+                    stream.synchronize().unwrap();
+                })
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_filters,
     bench_gaussian_blur_u8_lib,
-    bench_sobel
+    bench_sobel,
+    bench_separable_filter
 );
 criterion_main!(benches);
