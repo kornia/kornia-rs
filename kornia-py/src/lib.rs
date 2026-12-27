@@ -646,6 +646,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<stereo_matcher::PyStereoMatcher>()?;
     k3d_mod.add("LidarError", py.get_type::<lidar::LidarError>())?;
     k3d_mod.add_class::<lidar::PyScan>()?;
+    k3d_mod.add_class::<lidar::PyLaserScan>()?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar::constant_velocity, &k3d_mod)?)?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;

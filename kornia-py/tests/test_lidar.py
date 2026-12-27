@@ -15,6 +15,12 @@ TIMES = ((I * 7) % 1000) / 1024
 INTENSITIES = (I % 256).astype(np.float32)
 SCAN = k3d.Scan(POINTS, TIMES, INTENSITIES)
 SHIFT = algebra.SE3F64.from_array([0, 0, 0, 1, 1.25, -0.5, 0.125])
+# 10k beams, some invalid. The angles are so small that every platform has sin(a) = a, cos(a) = 1.
+RANGES = ((I * 37) % 401 / 8).astype(np.float32)
+RANGES[::77] = np.inf
+RANGES[::50] = np.nan
+BEAMS = dict(angle_min=-(2.0**-30), angle_increment=2.0**-42, time_increment=2.0**-14)
+LIMITS = dict(range_min=2.0, range_max=40.0)
 
 
 def pose_at(t):
@@ -28,7 +34,11 @@ def digest(array):
     return hashlib.sha256(array.astype(array.dtype.newbyteorder("<")).tobytes()).hexdigest()[:16]
 
 
-# The digests are of the results of `kornia_3d::lidar::Scan` in Rust on the same scan and poses.
+def digests(scan):
+    return [digest(a) for a in (scan.points, scan.times, scan.intensities)]
+
+
+# The digests are of the results of `kornia_3d::lidar` in Rust on the same scans and poses.
 def test_deskew_matches_rust_bits():
     out = SCAN.deskew(0.5, pose_at)
     assert digest(out.points) == "94eba2016acbae50"
@@ -39,14 +49,111 @@ def test_deskew_matches_rust_bits():
 def test_deskew_constant_velocity_matches_rust_bits():
     out = SCAN.deskew_constant_velocity(SHIFT, 1.0, 0.5, min_range=2.0, max_range=20.0)
     assert len(out) == 6391
-    digests = [digest(a) for a in (out.points, out.times, out.intensities)]
-    assert digests == ["79744c9cd8c36903", "767f4536875f6cf0", "efedf7f822eed002"]
+    assert digests(out) == ["79744c9cd8c36903", "767f4536875f6cf0", "efedf7f822eed002"]
 
 
 def test_deskew_first_per_voxel_matches_rust_bits():
     out = SCAN.deskew_first_per_voxel(SHIFT, 1.0, 0.5, 1.0, min_range=2.0, max_range=20.0)
     assert out.shape == (2860, 3)
     assert digest(out) == "22e360f1fff0eec2"
+
+
+def test_transformed_matches_rust_bits():
+    out = SCAN.transformed(pose_at(1.0))
+    assert digest(out.points) == "37007e363be5d342"
+    np.testing.assert_array_equal(out.times, TIMES)
+    np.testing.assert_array_equal(out.intensities, INTENSITIES)
+
+
+def test_merge_matches_rust_bits():
+    empty = k3d.Scan(np.empty((0, 3)), np.empty(0))  # does not drop the others' intensities
+    out = k3d.Scan.merge([(SCAN, pose_at(1.0)), (empty, SHIFT), (SCAN, pose_at(3.0))])
+    assert len(out) == 20_000
+    assert digests(out) == ["9952e7fbd67cfe16", "52fb2989a71c8031", "25b2a1a66fda9fd9"]
+
+
+def test_laser_scan_matches_rust_bits():
+    out = k3d.LaserScan(RANGES, INTENSITIES, **BEAMS, **LIMITS).to_scan()
+    assert len(out) == 7358
+    assert digests(out) == ["10e5c6f7b90718ae", "ed2d0264eae4a576", "eea43acf2a75aa90"]
+
+
+def test_constant_velocity_matches_rust_bits():
+    pose = k3d.constant_velocity(SHIFT, 0.25, 0.75)
+    assert digest(np.array([pose(i / 1024).to_array() for i in range(1024)])) == "db82f50fd4ef9473"
+
+
+def test_constant_velocity_turns_the_sensor():
+    delta = pose_at(1.0)
+    out = SCAN.deskew(0.25, k3d.constant_velocity(delta, 0.25, 0.75))
+    expected = SCAN.deskew_constant_velocity(delta, 0.5, 0.25)
+    np.testing.assert_allclose(out.points, expected.points, rtol=0, atol=1e-12)
+    still = k3d.constant_velocity(delta, 0.75, 0.25)(1.0)
+    np.testing.assert_array_equal(still.to_array(), algebra.SE3F64.identity().to_array())
+    with pytest.raises(TypeError):
+        k3d.constant_velocity(delta, 0.0, 1.0)()
+
+
+def test_merge_without_all_intensities():
+    bare = k3d.Scan(POINTS, TIMES)
+    out = k3d.Scan.merge(((SCAN, SHIFT), (bare, SHIFT)))
+    assert (len(out), out.intensities) == (20_000, None)
+    assert len(k3d.Scan.merge([])) == 0
+    for wrong in ([SCAN], [(SCAN, np.eye(4))]):
+        with pytest.raises(TypeError):
+            k3d.Scan.merge(wrong)
+
+
+def test_to_pointcloud_is_a_writable_copy():
+    cloud = SCAN.to_pointcloud()
+    np.testing.assert_array_equal(cloud, POINTS)
+    cloud[:] = 0
+    np.testing.assert_array_equal(SCAN.points, POINTS)
+
+
+def test_laser_scan_beam_directions():
+    # Sine 0.6 and cosine 0.8 at the first beam, then quarter turns counter-clockwise.
+    start, quarter = np.float32(math.atan2(0.6, 0.8)), np.float32(math.pi / 2)
+    laser = k3d.LaserScan(
+        np.array([5, 5, 5, 10], np.float32),
+        angle_min=start,
+        angle_increment=quarter,
+        time_increment=0.25,
+        **LIMITS,
+    )
+    out = laser.to_scan()
+    expected = [[4, 3, 0], [-3, 4, 0], [-4, -3, 0], [6, -8, 0]]
+    np.testing.assert_allclose(out.points, expected, rtol=0, atol=3e-6)
+    np.testing.assert_array_equal(out.times, [0, 0.25, 0.5, 0.75])
+    assert out.intensities is None
+
+
+def test_laser_scan_accessors():
+    laser = k3d.LaserScan(RANGES[::-1], INTENSITIES[::-1], **BEAMS, **LIMITS)
+    np.testing.assert_array_equal(laser.ranges, RANGES[::-1])
+    np.testing.assert_array_equal(laser.intensities, INTENSITIES[::-1])
+    assert {name: getattr(laser, name) for name in {**BEAMS, **LIMITS}} == {**BEAMS, **LIMITS}
+    view = laser.ranges
+    assert view.base is laser and not view.flags.writeable
+    for none in (None, np.empty(0, np.float32)):
+        assert k3d.LaserScan(RANGES, none, **BEAMS, **LIMITS).intensities is None
+
+
+@pytest.mark.parametrize("field", list(BEAMS))
+def test_laser_scan_rejects_non_finite_steps(field):
+    laser = k3d.LaserScan(RANGES, **{**BEAMS, field: np.nan}, **LIMITS)
+    with pytest.raises(k3d.LidarError, match="time of point 0" if field[0] == "t" else field):
+        laser.to_scan()
+
+
+def test_laser_scan_rejects_bad_arrays():
+    with pytest.raises(k3d.LidarError, match="intensities has 3 values for 10000 points"):
+        k3d.LaserScan(RANGES, INTENSITIES[:3], **BEAMS, **LIMITS).to_scan()
+    with pytest.raises(TypeError):
+        k3d.LaserScan(RANGES.astype(np.float64), **BEAMS, **LIMITS)
+    misaligned = np.frombuffer(bytes(9), np.uint8)[1:].view(np.float32)
+    with pytest.raises(ValueError, match="ranges data pointer is not aligned"):
+        k3d.LaserScan(misaligned, **BEAMS, **LIMITS)
 
 
 def test_rotating_sensor_agrees_with_pose_callback():

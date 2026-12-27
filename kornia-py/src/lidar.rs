@@ -1,10 +1,12 @@
-//! `kornia_rs.k3d.Scan`: lidar sweeps and their motion compensation.
+//! `kornia_rs.k3d.Scan` and `LaserScan`: lidar sweeps, their motion compensation and merging.
 
-use kornia_3d::lidar::{LidarError as RsLidarError, Scan};
+use kornia_3d::lidar::{self, LaserScan, LidarError as RsLidarError, Scan};
 use kornia_algebra::SE3F64;
 use numpy::{Element, PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pyclass::boolean_struct::True;
+use pyo3::PyClass;
 use rayon::prelude::*;
 
 use crate::algebra::PySE3F64;
@@ -14,8 +16,8 @@ pyo3::create_exception!(
     kornia_rs.k3d,
     LidarError,
     PyValueError,
-    "Scan data does not fit together: a per-point array of the wrong length, or a time that is \
-     not finite."
+    "Scan data does not fit together: a per-point array of the wrong length, or a time or angle \
+     that is not finite."
 );
 
 fn lidar_err(e: RsLidarError) -> PyErr {
@@ -34,20 +36,24 @@ fn read_values<T: Element + Copy>(arr: &Bound<'_, PyArray1<T>>, what: &str) -> P
         .collect())
 }
 
-/// Read-only NumPy view of `data`, a buffer of the scan in `slf`.
-fn scan_view<'py, T: Element>(
-    slf: &Bound<'py, PyScan>,
-    data: &[T],
-    dims: &[usize],
+/// Read-only NumPy view of the buffer that `data` borrows from `slf`, in rows of `cols` if given.
+fn scan_view<'py, T: Element, S: PyClass<Frozen = True> + Sync>(
+    slf: &Bound<'py, S>,
+    data: fn(&S) -> &[T],
+    cols: Option<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    debug_assert_eq!(dims.iter().product::<usize>(), data.len());
-    // SAFETY: callers pass a contiguous buffer of `slf`'s scan and its shape. `PyScan` is frozen,
-    // so the buffer never moves or changes, and the view's base keeps `slf` alive.
+    let data = data(slf.get());
+    let dims = match cols {
+        Some(cols) => vec![data.len() / cols, cols],
+        None => vec![data.len()],
+    };
+    // SAFETY: `data` is a contiguous buffer borrowed from `slf`, and `dims` covers at most its
+    // length. `S` is frozen, so the borrow stays valid while the view's base keeps `slf` alive.
     unsafe {
         crate::numpy_view::view::<T>(
             slf.py(),
             data.as_ptr().cast_mut().cast(),
-            dims,
+            &dims,
             slf.clone().into_any().unbind(),
             true,
         )
@@ -99,23 +105,21 @@ impl PyScan {
     /// Read-only (N, 3) float64 view of the points, in metres.
     #[getter]
     fn points<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let points = slf.get().0.points();
-        scan_view(slf, points.as_flattened(), &[points.len(), 3])
+        scan_view(slf, |s| s.0.points().as_flattened(), Some(3))
     }
 
     /// Read-only (N,) float64 view of the capture times, in seconds.
     #[getter]
     fn times<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        let times = slf.get().0.times();
-        scan_view(slf, times, &[times.len()])
+        scan_view(slf, |s| s.0.times(), None)
     }
 
     /// Read-only (N,) float32 view of the intensities, or None.
     #[getter]
     fn intensities<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        let intensities = slf.get().0.intensities();
-        intensities
-            .map(|i| scan_view(slf, i, &[i.len()]))
+        let present = slf.get().0.intensities().is_some();
+        present
+            .then(|| scan_view(slf, |s| s.0.intensities().unwrap_or_default(), None))
             .transpose()
     }
 
@@ -129,9 +133,9 @@ impl PyScan {
     ///
     /// Args:
     ///     t_ref: Reference time in seconds, finite.
-    ///     pose_at: Callable from a time to the sensor's SE3F64 pose in any fixed frame. It is
-    ///         called once per distinct time (t_ref included), in increasing order; the points
-    ///         move after that, without the GIL.
+    ///     pose_at: Callable from a time to the sensor's SE3F64 pose in any fixed frame, such as
+    ///         the result of constant_velocity. It is called once per distinct time (t_ref
+    ///         included), in increasing order; the points move after that, without the GIL.
     ///
     /// Returns:
     ///     The deskewed Scan, one point per input point, with its times and intensities.
@@ -223,4 +227,178 @@ impl PyScan {
             .map_err(value_err)?;
         rows_to_numpy(py, points.into_flattened(), 3)
     }
+
+    /// Express the scan in another frame. Releases the GIL.
+    ///
+    /// Args:
+    ///     base_t_sensor: SE3F64 pose of the scan's frame in the target frame.
+    ///
+    /// Returns:
+    ///     A Scan of the mapped points, with the same times and intensities.
+    fn transformed(&self, py: Python<'_>, base_t_sensor: &PySE3F64) -> Self {
+        Self(py.detach(|| self.0.transformed(base_t_sensor.0)))
+    }
+
+    /// Join the scans of several sensors in one frame. Releases the GIL.
+    ///
+    /// Args:
+    ///     scans: Sequence of (scan, base_t_sensor) pairs: a Scan and the SE3F64 pose of its
+    ///         sensor in the common frame. All times must share one clock.
+    ///
+    /// Returns:
+    ///     One Scan in the common frame, inputs in order. It has intensities when it has points and
+    ///     every non-empty input has them.
+    #[staticmethod]
+    fn merge(py: Python<'_>, scans: Vec<(Py<PyScan>, Py<PySE3F64>)>) -> Self {
+        let scans: Vec<(&Scan, SE3F64)> = scans
+            .iter()
+            .map(|(scan, base_t_sensor)| (&scan.get().0, base_t_sensor.get().0))
+            .collect();
+        Self(py.detach(|| Scan::merge(&scans)))
+    }
+
+    /// Copy the points into an array that you may change. Functions that only read a point cloud,
+    /// such as icp_vanilla, take the points property without a copy.
+    ///
+    /// Returns:
+    ///     A new, writable (N, 3) float64 array.
+    fn to_pointcloud<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let points = py.detach(|| self.0.points().as_flattened().to_vec());
+        rows_to_numpy(py, points, 3)
+    }
+}
+
+/// One sweep of a planar lidar: a range per beam. Immutable.
+///
+/// Beam i points at angle_min + i * angle_increment, counter-clockwise from +x in the sensor's xy
+/// plane, and is taken i * time_increment after the start of the scan. The numbers are kept as
+/// float32.
+///
+/// Args:
+///     ranges: (N,) float32 range of each beam in metres. Copied, may be strided.
+///     intensities: Optional (N,) float32 intensities. Empty means none. to_scan checks the length.
+///     angle_min: Angle of the first beam in radians.
+///     angle_increment: Angle between beams in radians.
+///     time_increment: Time between beams in seconds.
+///     range_min: Shortest valid range in metres.
+///     range_max: Longest valid range in metres.
+///
+/// Raises:
+///     ValueError: An array is misaligned.
+#[pyclass(name = "LaserScan", module = "kornia_rs.k3d", frozen)]
+pub struct PyLaserScan(LaserScan);
+
+#[pymethods]
+impl PyLaserScan {
+    #[new]
+    #[pyo3(signature = (ranges, intensities=None, *, angle_min, angle_increment, time_increment, range_min, range_max))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ranges: &Bound<'_, PyArray1<f32>>,
+        intensities: Option<&Bound<'_, PyArray1<f32>>>,
+        angle_min: f32,
+        angle_increment: f32,
+        time_increment: f32,
+        range_min: f32,
+        range_max: f32,
+    ) -> PyResult<Self> {
+        let intensities = intensities
+            .map(|i| read_values(i, "intensities"))
+            .transpose()?;
+        Ok(Self(LaserScan {
+            angle_min,
+            angle_increment,
+            time_increment,
+            range_min,
+            range_max,
+            ranges: read_values(ranges, "ranges")?,
+            intensities: intensities.unwrap_or_default(),
+        }))
+    }
+
+    /// Read-only (N,) float32 view of the ranges, in metres.
+    #[getter]
+    fn ranges<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        scan_view(slf, |s| &s.0.ranges, None)
+    }
+
+    /// Read-only (N,) float32 view of the intensities, or None.
+    #[getter]
+    fn intensities<'py>(slf: &Bound<'py, Self>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let present = !slf.get().0.intensities.is_empty();
+        present
+            .then(|| scan_view(slf, |s| &s.0.intensities, None))
+            .transpose()
+    }
+
+    /// Angle of the first beam, in radians.
+    #[getter]
+    fn angle_min(&self) -> f32 {
+        self.0.angle_min
+    }
+
+    /// Angle between beams, in radians.
+    #[getter]
+    fn angle_increment(&self) -> f32 {
+        self.0.angle_increment
+    }
+
+    /// Time between beams, in seconds.
+    #[getter]
+    fn time_increment(&self) -> f32 {
+        self.0.time_increment
+    }
+
+    /// Shortest valid range, in metres.
+    #[getter]
+    fn range_min(&self) -> f32 {
+        self.0.range_min
+    }
+
+    /// Longest valid range, in metres.
+    #[getter]
+    fn range_max(&self) -> f32 {
+        self.0.range_max
+    }
+
+    /// Convert the valid beams to points at z = 0. Releases the GIL.
+    ///
+    /// Returns:
+    ///     A Scan with one point per beam whose range is finite and in [range_min, range_max], in
+    ///     beam order, with times from the start of the scan and the intensities, if any.
+    ///
+    /// Raises:
+    ///     LidarError: intensities does not have one value per beam, or angle_min,
+    ///         angle_increment or (with any beams) time_increment is not finite.
+    fn to_scan(&self, py: Python<'_>) -> PyResult<PyScan> {
+        py.detach(|| self.0.to_scan())
+            .map(PyScan)
+            .map_err(lidar_err)
+    }
+}
+
+/// The callable that constant_velocity returns.
+#[pyclass(name = "ConstantVelocity", module = "kornia_rs.k3d", frozen)]
+pub struct PyConstantVelocity(Box<dyn Fn(f64) -> SE3F64 + Send + Sync>);
+
+#[pymethods]
+impl PyConstantVelocity {
+    fn __call__(&self, t: f64) -> PySE3F64 {
+        PySE3F64((self.0)(t))
+    }
+}
+
+/// Motion of a sensor with a constant twist, from the identity at t0 to delta at t1.
+///
+/// Args:
+///     delta: SE3F64 pose at t1 in the frame of the pose at t0.
+///     t0: Start time in seconds.
+///     t1: End time in seconds. Unless t1 > t0, both finite, there is no motion.
+///
+/// Returns:
+///     A callable from a time in seconds to the SE3F64 pose relative to t0, for Scan.deskew.
+///     To deskew with this motion alone, Scan.deskew_constant_velocity is much faster.
+#[pyfunction]
+pub fn constant_velocity(delta: &PySE3F64, t0: f64, t1: f64) -> PyConstantVelocity {
+    PyConstantVelocity(Box::new(lidar::constant_velocity(delta.0, t0, t1)))
 }
