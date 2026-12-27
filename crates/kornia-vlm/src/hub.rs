@@ -110,6 +110,20 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_commit_needs_the_cache_layout() {
+        for (path, commit) in [
+            ("/cache/snapshots/abc/model.safetensors", Some("abc")),
+            ("snapshots/abc/model.safetensors", Some("abc")),
+            ("/cache/other/abc/model.safetensors", None),
+            ("/cache/snapshots/model.safetensors", None),
+            ("/tmp/model.safetensors", None),
+            ("model.safetensors", None),
+        ] {
+            assert_eq!(snapshot_commit(Path::new(path)), commit, "{path}");
+        }
+    }
+
+    #[test]
     fn test_download_file_uses_cache_without_network() -> Result<(), Box<dyn Error>> {
         let tempdir = tempfile::tempdir()?;
         let repo_dir = tempdir.path().join("models--owner--name");

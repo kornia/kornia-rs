@@ -110,7 +110,9 @@ impl Qwen35Weights {
 
     /// Indexes the checkpoint of a Hub repository, downloading files missing from the cache.
     ///
-    /// `revision` is a branch, tag or commit; `None` is the default branch.
+    /// `revision` is a branch, tag or commit; `None` is the default branch. If
+    /// `model.safetensors.index.json` cannot be downloaded for any reason, `model.safetensors` is
+    /// tried instead.
     ///
     /// # Errors
     ///

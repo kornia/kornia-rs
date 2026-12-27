@@ -151,6 +151,19 @@ fn other_model_types_are_rejected_before_their_fields() {
 }
 
 #[test]
+fn validate_rejects_a_directly_deserialized_model_type() -> TestResult {
+    let mut json: Value = serde_json::from_str(CONFIG_0_8B)?;
+    json["model_type"] = json!("qwen3_vl");
+    let config: Qwen35Config = serde_json::from_str(&json.to_string())?;
+    let result = config.validate();
+    assert!(
+        matches!(&result, Err(Qwen35Error::InvalidConfig(reason)) if reason.contains("qwen3_vl")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn config_rejects_each_broken_invariant() -> TestResult {
     let cases = [
         ("/model_type", json!("qwen3_vl"), "model_type"),
