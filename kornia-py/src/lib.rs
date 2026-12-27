@@ -726,11 +726,13 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let modules =
         unsafe { pyo3::Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
     for (name, submod) in [
+        ("kornia_rs.algebra", &algebra_mod),
         ("kornia_rs.image", &image_mod),
         ("kornia_rs.io", &io_mod),
         ("kornia_rs.imgproc", &imgproc_mod),
         ("kornia_rs.k3d", &k3d_mod),
         ("kornia_rs.apriltag", &apriltag_mod),
+        ("kornia_rs.apriltag.family", &apriltag_family_mod),
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),
         ("kornia_rs.features", &features_mod),
