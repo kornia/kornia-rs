@@ -725,6 +725,90 @@ class AdaptiveThreshold:
     def threshold(self) -> float: ...
     def update(self, deviation: SE3F64) -> None: ...
 
+class CorrelativeError(ValueError):
+    """A likelihood grid cannot be built, or a scan cannot be matched against it."""
+
+class LikelihoodGrid2d:
+    """Map points of a planar lidar, blurred onto a grid with a cell centre on
+    ``anchor``, for ``correlative_match``."""
+
+    def __init__(
+        self,
+        points: npt.NDArray[np.float64],
+        resolution: float,
+        sigma: float,
+        anchor: Sequence[float] | npt.NDArray[np.float64],
+    ) -> None: ...
+    def rebuild(
+        self,
+        points: npt.NDArray[np.float64],
+        anchor: Sequence[float] | npt.NDArray[np.float64],
+    ) -> None: ...
+    def snap(
+        self, point: Sequence[float] | npt.NDArray[np.float64]
+    ) -> tuple[float, float]: ...
+
+class CorrelativeParams:
+    """Search windows and odometry penalty of ``correlative_match``, in metres
+    and radians. Immutable."""
+
+    def __init__(
+        self,
+        *,
+        linear_window: float = 0.15,
+        angular_window: float = ...,
+        coarse_angle_step: float = ...,
+        fine_angle_step: float = ...,
+        penalize: bool = True,
+        distance_variance: float = 0.09,
+        angle_variance: float = ...,
+        min_distance_penalty: float = 0.5,
+        min_angle_penalty: float = 0.9,
+        beam_count: Optional[int] = None,
+    ) -> None: ...
+    @property
+    def linear_window(self) -> float: ...
+    @property
+    def angular_window(self) -> float: ...
+    @property
+    def coarse_angle_step(self) -> float: ...
+    @property
+    def fine_angle_step(self) -> float: ...
+    @property
+    def penalize(self) -> bool: ...
+    @property
+    def distance_variance(self) -> float: ...
+    @property
+    def angle_variance(self) -> float: ...
+    @property
+    def min_distance_penalty(self) -> float: ...
+    @property
+    def min_angle_penalty(self) -> float: ...
+    @property
+    def beam_count(self) -> Optional[int]: ...
+
+class CorrelativeResult:
+    """Result of ``correlative_match``. Immutable."""
+
+    @property
+    def pose(self) -> SE3F64: ...
+    @property
+    def response(self) -> float: ...
+    @property
+    def covariance(self) -> npt.NDArray[np.float64]: ...
+
+def correlative_match(
+    grid: LikelihoodGrid2d,
+    scan: npt.NDArray[np.float64],
+    guess: SE3F64,
+    params: Optional[CorrelativeParams] = None,
+) -> CorrelativeResult: ...
+
+def facing_points(
+    points: npt.NDArray[np.float64],
+    viewpoint: Sequence[float] | npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]: ...
+
 class TsdfVolume:
     """Sparse TSDF volume (8^3 voxel blocks) fused from pinhole depth images.
     ``stream`` (a ``kornia_rs.cuda.Stream``) runs it on the GPU with the CPU's
