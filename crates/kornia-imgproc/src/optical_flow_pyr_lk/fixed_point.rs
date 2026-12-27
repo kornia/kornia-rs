@@ -1059,8 +1059,7 @@ fn track_point(
 /// The error of a tracked point is the mean absolute difference between the
 /// two windows in pixel values. Status-0 points keep their last estimate.
 ///
-/// With two CUDA pyramids, points and optional guesses come from the host.
-/// Returning the results to the host waits for the GPU to finish.
+/// CUDA reads points and optional guesses from the host and returns results synchronously.
 ///
 /// # Arguments
 ///
@@ -1134,6 +1133,7 @@ pub fn calc_optical_flow_pyr_lk_u8(
     })
 }
 
+/// Checks pyramid compatibility from level zero, previous-frame derivatives and initial guesses.
 fn check_inputs(
     prev: &LkPyramidU8,
     next: &LkPyramidU8,
@@ -1145,7 +1145,6 @@ fn check_inputs(
     if prev.device.is_empty() != next.device.is_empty() {
         return Err(kornia_image::ImageError::UnsupportedDevice.into());
     }
-    // level_sizes determines every subsequent size from level zero.
     if prev.win_size != next.win_size
         || prev.num_levels() != next.num_levels()
         || prev.size() != next.size()

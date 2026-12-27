@@ -16,6 +16,7 @@ struct Patch {
         return (p[0]*a + p[1]*b + p[s]*c + p[s+1]*d + (1 << (bits-1))) >> bits;
     }
 };
+/// Returns the sum of all 32 lanes to every lane in the warp.
 __device__ long long sum(long long v) {
     for (int i=16; i; i>>=1) v += __shfl_xor_sync(0xffffffff, v, i);
     return v;
