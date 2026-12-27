@@ -414,6 +414,9 @@ pub(super) fn checked_intrinsics(k: &Mat3AF32) -> Result<(f32, f32, f32, f32), P
             "the intrinsics are not finite".to_string(),
         ));
     }
+    if fx == 0.0 || fy == 0.0 {
+        return Err(PnPError::InvalidInput("a focal length is zero".to_string()));
+    }
     Ok((fx, fy, cx, cy))
 }
 
@@ -447,7 +450,8 @@ pub(super) fn checked_intrinsics(k: &Mat3AF32) -> Result<(f32, f32, f32, f32), P
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
 /// or [`PnPError::InsufficientCorrespondences`] for fewer than 3 points.
 /// Returns [`PnPError::InvalidInput`] if a world point, an image point, the initial pose
-/// or `fx`, `fy`, `cx`, `cy` is not finite, or most points sit on the initial camera.
+/// or `fx`, `fy`, `cx`, `cy` is not finite, most points sit on the initial camera,
+/// or a focal length is zero.
 /// With a finite `robust_scale_sq`, this error also covers Tukey and non-positive
 /// scales for Huber or Cauchy.
 /// Returns [`PnPError::RefinementFailed`] if setting up the problem, optimizing it

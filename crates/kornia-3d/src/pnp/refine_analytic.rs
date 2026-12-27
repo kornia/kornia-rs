@@ -241,8 +241,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
 /// [`PnPError::InsufficientCorrespondences`] for fewer than 3 points,
 /// [`PnPError::InvalidInput`] if a world point, an image point, the initial
-/// pose or `fx`, `fy`, `cx`, `cy` is not finite, or if the robust kernel or
-/// scale fails [`refine_pose_lm_analytic_supports`],
+/// pose or `fx`, `fy`, `cx`, `cy` is not finite, the robust kernel or scale
+/// fails [`refine_pose_lm_analytic_supports`], or a focal length is zero,
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
@@ -964,6 +964,30 @@ mod tests {
                 assert!(
                     matches!(&result, Err(PnPError::InvalidInput(reason))
                         if reason == "the intrinsics are not finite"),
+                    "{k:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_focal_lengths_are_invalid_even_without_iterations() {
+        let (world, image, k, _) = scene(false);
+        let params = params().with_max_iterations(0);
+        let (r, t) = (Mat3AF32::IDENTITY, Vec3AF32::ZERO);
+        let distortion = Default::default();
+        let mut zero_fx = k;
+        zero_fx.x_axis.x = 0.0;
+        let mut zero_fy = k;
+        zero_fy.y_axis.y = 0.0;
+        for k in [&zero_fx, &zero_fy] {
+            for result in [
+                refine_pose_lm(&world, &image, k, &r, &t, Some(&distortion), &params),
+                refine_pose_lm_analytic(&world, &image, k, &r, &t, &params, false),
+            ] {
+                assert!(
+                    matches!(&result, Err(PnPError::InvalidInput(reason))
+                        if reason == "a focal length is zero"),
                     "{k:?}: {result:?}"
                 );
             }
