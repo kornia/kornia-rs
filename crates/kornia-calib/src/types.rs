@@ -182,14 +182,11 @@ pub struct ReconstructionConfig {
     /// bookkeeping is overhead with nothing to save. [`crate::CalibConfig`]'s rig path is
     /// unaffected: this flag only reaches [`crate::reconstruct`].
     pub sparse_reduced_system: bool,
-    /// Re-admit observations the reprojection filter removed, once the poses that condemned them
-    /// have improved (COLMAP's `CompleteTracks`). **`true` by default.**
+    /// Re-admit sightings rejected at camera registration or removed by the reprojection filter
+    /// once they fit the current camera pose and 3D point. **`true` by default.**
     ///
-    /// Filtering judges a sighting against the geometry of the moment, and the first filter fires
-    /// three cameras in — so without this a sighting rejected against an early, raw PnP pose is
-    /// gone for the rest of the run even after the solve that would have vindicated it, and track
-    /// length erodes monotonically over a long capture. Costs one retained copy of the original
-    /// observations.
+    /// With `false`, removed sightings stay excluded for the rest of reconstruction. Completion
+    /// retains a copy of the original observation rows.
     pub complete_tracks: bool,
     /// Called after each view is registered, as `(registered_so_far, total_views)`. `None` by
     /// default.
