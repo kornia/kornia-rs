@@ -3717,11 +3717,15 @@ mod tests {
     }
 
     #[test]
-    fn registration_rejections_wait_for_track_completion() -> Result<(), CalibError> {
+    fn local_completion_supplies_the_next_periodic_solve() -> Result<(), CalibError> {
         let (cams, _, mut tracks) = converging_rig(500.0, 1.0);
         tracks.retain(|t| t.obs.len() == 3);
-        // Between the registration gate (5 px) and the completion gate (10 px).
-        tracks[0].obs[2].1.x += 7.5;
+        // All six miss registration (5 px). Only the first five fit completion (10 px)
+        // after local BA. The periodic solve needs those five to bring the sixth into range.
+        for track in &mut tracks[..5] {
+            track.obs[2].1.x += 8.0;
+        }
+        tracks[5].obs[2].1.x += 11.0;
         let mut config = ReconstructionConfig::new(0.0);
         for enabled in [false, true] {
             config.complete_tracks = enabled;
@@ -3730,9 +3734,11 @@ mod tests {
             let seen = map
                 .observations
                 .iter()
-                .any(|o| o.view == 2 && map.points[o.point].track_id == 0);
-            assert_eq!(seen, enabled);
-            assert_eq!(map.stats.completed_obs, usize::from(enabled));
+                .filter(|o| o.view == 2 && map.points[o.point].track_id < 6)
+                .count();
+            let expected = if enabled { 6 } else { 0 };
+            assert_eq!(seen, expected);
+            assert_eq!(map.stats.completed_obs, expected);
         }
         Ok(())
     }
@@ -3751,6 +3757,7 @@ mod tests {
         norm[0][1].1.x += 0.1;
         let gate = 0.01;
         prune_registration_outliers(1, &Pose3d::IDENTITY, &points, &mut norm, &mut depths, gate);
+        assert_eq!(norm[0], [(0, uv)]);
         assert_eq!(depths[0], [Some(2.0)]);
         assert_eq!(
             fit_depth_scales(&poses, &points, &ids, &norm, &depths, poses.len())[1],
