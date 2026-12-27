@@ -268,13 +268,13 @@ impl Scan {
         F: Fn(f64) -> SE3F64 + Sync,
     {
         self.reset_like(dst);
-        let ref_inv = pose_at(t_ref).inverse();
+        let to_ref = motion_to(t_ref, pose_at);
         dst.points.par_extend(
             self.points
                 .par_iter()
                 .zip(self.times.par_iter())
                 .with_min_len(PAR_CHUNK)
-                .map(|(p, &t)| ((ref_inv * pose_at(t)) * Vec3F64::from_array(*p)).to_array()),
+                .map(|(p, &t)| (to_ref(t) * Vec3F64::from_array(*p)).to_array()),
         );
         dst.times.extend_from_slice(&self.times);
         if let (Some(d), Some(src)) = (&mut dst.intensities, &self.intensities) {
@@ -591,6 +591,17 @@ fn transform_into(dst: &mut Vec<[f64; 3]>, points: &[[f64; 3]], pose: SE3F64) {
             .with_min_len(PAR_CHUNK)
             .map(|p| (pose * Vec3F64::from_array(*p)).to_array()),
     );
+}
+
+/// The rigid motion `t ↦ pose_at(t_ref)⁻¹ · pose_at(t)`: it takes what a moving
+/// sensor saw at time `t` to where the sensor would have seen it at `t_ref`.
+/// The convention of [`Scan::deskew`] and of [`crate::rolling_shutter`].
+pub(crate) fn motion_to<F>(t_ref: f64, pose_at: F) -> impl Fn(f64) -> SE3F64
+where
+    F: Fn(f64) -> SE3F64,
+{
+    let ref_inv = pose_at(t_ref).inverse();
+    move |t| ref_inv * pose_at(t)
 }
 
 /// Pose at time `t` for a constant twist that moves the sensor from the
