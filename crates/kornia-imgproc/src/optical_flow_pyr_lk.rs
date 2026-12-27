@@ -1,4 +1,5 @@
-/// Lucas–Kanade optical flow with pyramids.
+//! Lucas–Kanade optical flow with pyramids.
+//! With `cuda`, [`LkPyramidU8`] builds device-resident levels from CUDA images.
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
 use crate::parallel::prelude::*;
