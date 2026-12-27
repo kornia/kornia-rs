@@ -22,18 +22,14 @@ use kornia_image::{Image, ImageError, ImageSize};
 use wide::{i16x8, i32x4, i32x8};
 
 use super::fixed_point::{
-    corner, descale, q14_weights, FLT_SCALE, MAX_DERIV, MAX_DIFF, OSCILLATION_TOL, SAMPLE_SHIFT,
-    SAMPLE_UNIT, W_BITS,
+    corner, descale, q14_weights, FLT_SCALE, MISMATCH_FLUSH, OSCILLATION_TOL, SAMPLE_SHIFT,
+    SAMPLE_UNIT, TENSOR_FLUSH, W_BITS,
 };
 use crate::pyramid::{pyrdown_u8, reflect_101};
 use crate::simd::lanes::{load8_i16, LANES};
 
 /// [`super::PyrLKParams::default`]'s `min_eigen_threshold`.
 const MIN_EIGEN_THRESHOLD: f32 = 1e-4;
-/// Chunks summed into i32 lanes before they spill to i64: each chunk adds
-/// two products per lane.
-const TENSOR_FLUSH: usize = (i32::MAX as i64 / (2 * MAX_DERIV * MAX_DERIV)) as usize;
-const MISMATCH_FLUSH: usize = (i32::MAX as i64 / (2 * MAX_DIFF * MAX_DERIV)) as usize;
 
 /// A frame [`track_template`] reads: the level-0 plane, with coarse levels
 /// built only on request.
