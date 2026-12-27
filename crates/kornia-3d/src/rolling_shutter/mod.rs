@@ -70,6 +70,9 @@ use crate::lidar::motion_to;
 
 #[cfg(test)]
 mod tests;
+mod velocity;
+
+pub use velocity::{refine_pose_velocity, PoseVelocity};
 
 /// Errors of the rolling-shutter functions.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
