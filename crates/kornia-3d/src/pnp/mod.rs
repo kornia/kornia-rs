@@ -46,7 +46,10 @@ pub use ransac::{
     solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
-pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
+pub use refine_analytic::{
+    refine_pose_lm_analytic, refine_pose_lm_analytic_supports, refine_rig_pose_lm_analytic,
+    RigObservation, RigRefineResult,
+};
 pub use sqpnp::SQPnP;
 use thiserror::Error;
 pub use up2p::UP2PParams;

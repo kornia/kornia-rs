@@ -1,13 +1,16 @@
-//! Heap-allocation guards for the successful EPnP and analytic LM paths.
+//! Heap-allocation guards for the successful EPnP and analytic LM paths (single camera and rig).
 //!
 //! The global allocator's count is per thread so the harness's other threads
 //! cannot affect it.
 
+use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pnp::{
-    epnp::solve_epnp, refine_pose_lm_analytic, EPnPParams, LMRefineParams, PnPError,
+    epnp::solve_epnp, refine_pose_lm_analytic, refine_rig_pose_lm_analytic, EPnPParams,
+    LMRefineParams, PnPError, RigObservation,
 };
+use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -90,6 +93,60 @@ fn refine_pose_lm_analytic_does_not_allocate() {
     let used = allocs() - before;
     assert!(result.is_ok());
     assert_eq!(used, 0, "refine_pose_lm_analytic allocated {used} times");
+}
+
+#[test]
+fn refine_rig_pose_lm_analytic_does_not_allocate() -> Result<(), PnPError> {
+    let camera = PinholeCamera {
+        fx: 450.0,
+        fy: 450.0,
+        cx: 376.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    // A second camera turned 0.5 rad and 12 cm to the side of the primary.
+    let side_from_primary = Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.5, 0.0)).matrix(),
+        Vec3F64::new(-0.12, 0.0, 0.0),
+    );
+    let observations: Vec<RigObservation> = (0..60)
+        .map(|i| {
+            let p = Vec3F64::new(
+                ((i * 37) % 17) as f64 * 0.1 - 0.8,
+                ((i * 11) % 13) as f64 * 0.08 - 0.5,
+                2.0 + ((i * 7) % 5) as f64 * 0.3,
+            );
+            // Half the points are seen by the side camera; the primary sits at the origin.
+            let extrinsic = (i % 2 == 1).then_some(&side_from_primary);
+            let pc = extrinsic.map_or(p, |e| e.transform_point(&p));
+            RigObservation {
+                point_world: p,
+                pixel: [450.0 * pc.x / pc.z + 376.0, 450.0 * pc.y / pc.z + 240.0],
+                camera: &camera,
+                camera_from_primary: extrinsic,
+            }
+        })
+        .collect();
+    let params = LMRefineParams {
+        robust: RobustKernelKind::Huber,
+        robust_scale_sq: 25.0,
+        ..LMRefineParams::default()
+    };
+    let start = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.05, -0.02, 0.1));
+
+    let before = allocs();
+    let result = refine_rig_pose_lm_analytic(&observations, &start, &params, false)?;
+    let used = allocs() - before;
+    assert!(result.num_iterations > 1);
+    assert!(result.pose.translation.length() < 1e-6);
+    assert_eq!(
+        used, 0,
+        "refine_rig_pose_lm_analytic allocated {used} times"
+    );
+    Ok(())
 }
 
 #[test]
