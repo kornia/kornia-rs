@@ -47,6 +47,7 @@ fn build_attention_mask(patch_attention_masks: &Tensor, dtype: DType) -> Result<
 fn pixel_attention_mask_to_patch_attention_mask(pixel_attention_masks: &Tensor) -> Result<Tensor> {
     let (batch, patch_h, patch_w) = pixel_attention_masks.dims3()?;
 
+    // The 384x384 input produces 27x27 patches from the first 378x378 pixels.
     let truncated = pixel_attention_masks
         .narrow(1, 0, patch_h - 3 * 2)?
         .narrow(2, 0, patch_w - 3 * 2)?;
@@ -396,7 +397,7 @@ mod tests {
         assert_eq!(patches.len(), 2);
         assert_eq!(patches[0].iter().filter(|&&v| v == 1).count(), 27 * 27);
         assert_eq!(patches[1].iter().filter(|&&v| v == 1).count(), 27);
-        assert!(patches.iter().all(|tile| tile.iter().any(|&v| v == 1)));
+        assert!(patches.iter().all(|tile| tile.contains(&1)));
 
         Ok(())
     }
