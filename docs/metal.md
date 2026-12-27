@@ -88,7 +88,11 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
    [`crates/kornia-imgproc/src/metal/mod.rs`](../crates/kornia-imgproc/src/metal/mod.rs).
 
    In the supported dtype's implementation, place `try_metal!` on its own line
-   before any host slice access and above any existing `try_device!` call.
+   before any host slice access and **every** CUDA residency check, whether
+   through `try_device!` or a direct call to `cuda::dispatch::pair_residency`.
+   [`resize`](../crates/kornia-imgproc/src/resize/mod.rs#L137) and
+   [`warp_affine`](../crates/kornia-imgproc/src/warp/affine.rs#L161) call
+   `cuda::dispatch::pair_residency` directly without `try_device!`.
    Leave CUDA lines untouched. The following call comes from the
    [`u8` grayscale entry point](../crates/kornia-imgproc/src/color/gray/mod.rs).
 
@@ -98,9 +102,11 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
    ));
    ```
 
-2. **Validate inputs in the launcher.** Check dimensions with `check_size`,
-   compute the pixel count with `checked_len(1)` and narrow it with
-   `u32::try_from`. For each image,
+2. **Validate inputs in the launcher.** Validate the dimensions the operation
+   requires. Use `check_size` for same-size operations such as `gray_from_rgb`.
+   For resize or warp, check source and destination dimensions independently.
+   Compute the grid size from the output with `dst.size().checked_len(1)`
+   and narrow it with `u32::try_from`. For each image,
    check `shape[2] == C`, require `is_standard_layout()` and call `check_layout()`
    to verify the storage covers the layout.
 3. **Compile the shader.** Load the source with `include_str!("<op>.metal")`
@@ -123,7 +129,9 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
    with `#![cfg(all(feature = "metal", target_vendor = "apple"))]`. Call the
    public function on CPU and Metal images, using the CPU output as the reference
    for odd sizes, `1xN`, `Nx1`, `1920x1080` and empty images. Check that a 64-byte
-   output guard stays intact. Verify that the operation rejects shape mismatches,
+   output guard stays intact. Verify that the operation rejects violations of its
+   size contract, such as unequal sizes for `gray_from_rgb` or invalid dimensions
+   for resize or warp. Also verify that it rejects
    mixed residency, oversized grids, short storage and foreign contexts (even
    on empty grids). For an unsupported dtype or operation, assert that the
    slice guard panics before the CPU reads Metal pixels.
