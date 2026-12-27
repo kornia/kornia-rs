@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hf_hub::{split_id, HFClientSync, HFError};
 
@@ -37,6 +37,12 @@ impl HubClient {
         HFClientSync::new().map(Self).map_err(HubError::new)
     }
 
+    /// Wraps a client that a test configured, for example with its own cache and endpoint.
+    #[cfg(test)]
+    pub(crate) fn from_raw(client: HFClientSync) -> Self {
+        Self(client)
+    }
+
     /// Resolves `filename` from `repo_id` using cache-first semantics.
     ///
     /// Checks the local Hugging Face cache first (`local_files_only(true)`) and falls
@@ -70,11 +76,38 @@ impl HubClient {
     }
 }
 
+/// Whether `file`, which remote content names, stays below its base directory on every platform:
+/// names joined by `/`, without `.` or `..`, a root, a drive prefix, a backslash or a NUL.
+pub(crate) fn is_plain_path(file: &str) -> bool {
+    !file.contains(['\\', ':', '\0'])
+        && file.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Commit of a cached file at the root of a repository, `snapshots/<commit>/<file>`.
+pub(crate) fn snapshot_commit(path: &Path) -> Option<&str> {
+    let dir = path.parent()?;
+    let is_snapshot = dir.parent()?.ends_with("snapshots");
+    dir.file_name()?.to_str().filter(|_| is_snapshot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::error::Error;
     use std::fs;
+
+    #[test]
+    fn plain_paths_stay_below_their_base() {
+        for path in ["model.safetensors", "sub/model.safetensors", "..a/b..c"] {
+            assert!(is_plain_path(path), "{path:?}");
+        }
+        // Splitting also yields the empty path, from the leading space.
+        let unsafe_paths = " . .. / /a a/ a//b ./a a/./b ../a a/../b a/.. a\\b ..\\a C:/a \
+                            C:outside.safetensors x\0.safetensors";
+        for path in unsafe_paths.split(' ') {
+            assert!(!is_plain_path(path), "{path:?}");
+        }
+    }
 
     #[test]
     fn test_download_file_uses_cache_without_network() -> Result<(), Box<dyn Error>> {

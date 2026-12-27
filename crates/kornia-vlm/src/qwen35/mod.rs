@@ -12,6 +12,11 @@
 mod config;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by Qwen35Model in PR 2 (#1950)")
+)]
+mod weights;
 
 use std::path::{Path, PathBuf};
 

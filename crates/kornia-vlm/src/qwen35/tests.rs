@@ -1,9 +1,17 @@
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 
+use hf_hub::{HFClientSync, HFError};
+use safetensors::{Dtype, SafeTensorError};
 use serde_json::{json, Value};
 
+use super::weights::{Qwen35Weights, WeightsError};
 use super::*;
+use crate::hub::{HubClient, HubError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 /// Name and accessor of a dimension of `T`.
@@ -12,6 +20,8 @@ type Dimension<T> = (&'static str, fn(&mut T) -> &mut usize);
 const CONFIG_0_8B: &str = include_str!("../../tests/fixtures/qwen35/config_0.8b.json");
 const CONFIG_2B: &str = include_str!("../../tests/fixtures/qwen35/config_2b.json");
 const CONFIG_9B: &str = include_str!("../../tests/fixtures/qwen35/config_9b.json");
+const INDEX: &str = "model.safetensors.index.json";
+const SINGLE: &str = "model.safetensors";
 
 #[test]
 fn config_reads_the_published_sizes() -> TestResult {
@@ -372,5 +382,548 @@ fn config_rejects_wrong_json_and_missing_files() -> TestResult {
         Qwen35Config::from_file(&path)?.text_config.hidden_size,
         2048
     );
+    Ok(())
+}
+
+/// Weights file with `header` and `data`.
+fn shard(header: &Value, data: &[u8]) -> Vec<u8> {
+    let header = header.to_string();
+    let len = (header.len() as u64).to_le_bytes();
+    [&len[..], header.as_bytes(), data].concat()
+}
+
+fn tensor(dtype: &str, shape: &[usize], start: usize, end: usize) -> Value {
+    json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]})
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn single_file(bytes: &[u8]) -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join(SINGLE), bytes)?;
+    Ok(dir)
+}
+
+fn write_index(dir: &Path, weight_map: Value) -> std::io::Result<()> {
+    let index = json!({"metadata": {}, "weight_map": weight_map});
+    fs::write(dir.join(INDEX), index.to_string())
+}
+
+#[test]
+fn single_file_converts_bf16_and_f32_exactly() -> TestResult {
+    let bf16: [u16; 7] = [0x3f80, 0xc020, 0x0000, 0x8000, 0x7f80, 0x0001, 0x7fc1];
+    let header = json!({
+        "__metadata__": {"format": "pt"},
+        "b": tensor("F32", &[2], 14, 22),
+        "a": tensor("BF16", &[7, 1], 0, 14),
+        "scalar": tensor("F32", &[], 22, 26),
+        "empty": tensor("F32", &[0, 4], 26, 26),
+        "mtp.norm.weight": tensor("I32", &[1], 26, 30),
+    });
+    let mut data: Vec<u8> = bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    data.extend(f32_bytes(&[0.1, -3.5, 6.0]));
+    data.extend(7i32.to_le_bytes());
+    let dir = single_file(&shard(&header, &data))?;
+    let weights = Qwen35Weights::from_dir(dir.path())?;
+
+    assert_eq!(weights.len(), 5);
+    assert_eq!(
+        weights.tensor_names().collect::<Vec<_>>(),
+        ["a", "b", "empty", "mtp.norm.weight", "scalar"]
+    );
+    assert!(weights.has_mtp());
+    let info = weights.tensor_info("a").ok_or("a")?;
+    assert_eq!(
+        (info.dtype, &info.shape[..], info.num_bytes),
+        (Dtype::BF16, &[7, 1][..], 14)
+    );
+    assert!(weights.tensor_info("c").is_none());
+
+    let mut a = [0.0; 7];
+    weights.read_f32_into("a", &mut a)?;
+    // One, a negative, both zeros, infinity, a subnormal and a NaN payload.
+    let expected = [
+        0x3f80_0000,
+        0xc020_0000,
+        0x0000_0000,
+        0x8000_0000,
+        0x7f80_0000,
+        0x0001_0000,
+        0x7fc1_0000,
+    ];
+    assert_eq!(a.map(f32::to_bits), expected);
+    let mut b = [0.0; 2];
+    weights.read_f32_into("b", &mut b)?;
+    assert_eq!(b, [0.1, -3.5]);
+    let mut scalar = [0.0];
+    weights.read_f32_into("scalar", &mut scalar)?;
+    assert_eq!(scalar, [6.0]);
+    weights.read_f32_into("empty", &mut [])?;
+    let mut raw = [0; 14];
+    weights.read_bytes_into("a", &mut raw)?;
+    assert_eq!(raw, data[..14]);
+    Ok(())
+}
+
+#[test]
+fn reads_reject_bad_requests_without_writing() -> TestResult {
+    let header = json!({"a": tensor("BF16", &[2], 0, 4), "mtp": tensor("F16", &[2], 4, 8)});
+    let dir = single_file(&shard(&header, &[1; 8]))?;
+    let weights = Qwen35Weights::from_dir(dir.path())?;
+    assert!(!weights.has_mtp());
+
+    for len in [0, 1, 3] {
+        let mut dst = vec![9.0; len];
+        assert!(matches!(
+            weights.read_f32_into("a", &mut dst),
+            Err(WeightsError::ShapeMismatch { name, expected: 2, got }) if name == "a" && got == len
+        ));
+        assert!(dst.iter().all(|v| *v == 9.0));
+    }
+    let mut bytes = [9; 5];
+    let err = weights.read_bytes_into("a", &mut bytes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "tensor `a` has length 4, destination has 5"
+    );
+    assert_eq!(bytes, [9; 5]);
+    let err = weights.read_f32_into("mtp", &mut [0.0; 2]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cannot read tensor `mtp` of dtype F16 as f32"
+    );
+    for result in [
+        weights.read_f32_into("missing", &mut []),
+        weights.read_bytes_into("missing", &mut []),
+    ] {
+        assert!(matches!(result, Err(WeightsError::MissingTensor(name)) if name == "missing"));
+    }
+    Ok(())
+}
+
+#[test]
+fn conversion_crosses_chunk_boundaries() -> TestResult {
+    // Neither length is a multiple of the conversion buffer.
+    let bf16: Vec<u16> = (0..20_001u32).map(|i| (i % 0x7f80) as u16).collect();
+    let floats: Vec<f32> = (0..10_001).map(|i| i as f32 * 0.37).collect();
+    let mut data: Vec<u8> = bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let split = data.len();
+    data.extend(f32_bytes(&floats));
+    let header = json!({
+        "half": tensor("BF16", &[bf16.len()], 0, split),
+        "full": tensor("F32", &[floats.len()], split, data.len()),
+    });
+    let dir = single_file(&shard(&header, &data))?;
+    let weights = Qwen35Weights::from_dir(dir.path())?;
+
+    let mut half = vec![0.0; bf16.len()];
+    weights.read_f32_into("half", &mut half)?;
+    assert!(half
+        .iter()
+        .zip(&bf16)
+        .all(|(f, b)| f.to_bits() == u32::from(*b) << 16));
+    let mut full = vec![0.0; floats.len()];
+    weights.read_f32_into("full", &mut full)?;
+    assert_eq!(full, floats);
+    Ok(())
+}
+
+#[test]
+fn index_resolves_tensors_across_shards() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (one, two) = (
+        "model-00001-of-00002.safetensors",
+        "sub/model-00002-of-00002.safetensors",
+    );
+    fs::create_dir(dir.path().join("sub"))?;
+    let header = json!({"a": tensor("F32", &[1], 0, 4), "both": tensor("F32", &[1], 4, 8)});
+    let file = shard(&header, &f32_bytes(&[1.0, 2.0]));
+    fs::write(dir.path().join(one), file)?;
+    let header = json!({
+        "both": tensor("F32", &[1], 0, 4),
+        "extra": tensor("F32", &[1], 4, 8),
+        "unlisted": tensor("F32", &[1], 8, 12),
+    });
+    let file = shard(&header, &f32_bytes(&[3.0, 4.0, 5.0]));
+    fs::write(dir.path().join(two), file)?;
+    // An index takes precedence over a single file.
+    fs::write(dir.path().join(SINGLE), b"unused")?;
+
+    // `a` and `extra` make both shards open, so the index alone picks the copy of `both`,
+    // whether the other copy is read before or after it. It also leaves out `unlisted`.
+    for (file, expected) in [(one, 2.0), (two, 3.0)] {
+        write_index(dir.path(), json!({"a": one, "both": file, "extra": two}))?;
+        let weights = Qwen35Weights::from_dir(dir.path())?;
+        let names: Vec<_> = weights.tensor_names().collect();
+        assert_eq!(names, ["a", "both", "extra"]);
+        let mut value = [0.0];
+        weights.read_f32_into("both", &mut value)?;
+        assert_eq!(value, [expected]);
+    }
+
+    write_index(dir.path(), json!({"a": one, "c": two}))?;
+    let result = Qwen35Weights::from_dir(dir.path());
+    assert!(matches!(result, Err(WeightsError::MissingTensor(name)) if name == "c"));
+    write_index(dir.path(), json!({"a": "absent.safetensors"}))?;
+    let result = Qwen35Weights::from_dir(dir.path());
+    assert!(
+        matches!(result, Err(WeightsError::Io { path, .. }) if path.ends_with("absent.safetensors"))
+    );
+    fs::write(dir.path().join(INDEX), "{}")?;
+    let result = Qwen35Weights::from_dir(dir.path());
+    assert!(matches!(result, Err(WeightsError::Json(_))));
+    Ok(())
+}
+
+#[test]
+fn index_cannot_leave_the_model_directory() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("model");
+    fs::create_dir(&dir)?;
+    let file = shard(&json!({"a": tensor("U8", &[1], 0, 1)}), &[0]);
+    let outside = root.path().join("outside.safetensors");
+    fs::write(&outside, &file)?;
+    fs::write(dir.join("inside.safetensors"), &file)?;
+
+    let absolute = outside.to_str().ok_or("path")?;
+    for path in [
+        "../outside.safetensors",
+        "x/../../outside.safetensors",
+        "..",
+        "./inside.safetensors",
+        "x//inside.safetensors",
+        "",
+        absolute,
+        r"..\outside.safetensors",
+        r"\\host\share\outside.safetensors",
+        "C:/outside.safetensors",
+        "C:outside.safetensors",
+        "inside.safetensors\0",
+    ] {
+        // A bad path is found before any shard is opened.
+        write_index(&dir, json!({"a": path, "b": "absent.safetensors"}))?;
+        let result = Qwen35Weights::from_dir(&dir);
+        assert!(
+            matches!(&result, Err(WeightsError::InvalidShardPath(p)) if p == path),
+            "{path}: {result:?}"
+        );
+    }
+    write_index(&dir, json!({"a": "inside.safetensors"}))?;
+    assert_eq!(Qwen35Weights::from_dir(&dir)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn corrupt_files_are_rejected() -> TestResult {
+    use SafeTensorError as E;
+
+    const MAX_HEADER_LEN: u64 = 100_000_000;
+    let valid = shard(&json!({"a": tensor("F32", &[2], 0, 8)}), &[0; 8]);
+    let header = |tensor: Value| shard(&json!({"a": tensor}), &[0; 8]);
+    let huge = |len: u64| [&len.to_le_bytes()[..], b"{}"].concat();
+    let is_json = |e: &E| matches!(e, E::InvalidHeaderDeserialization(_));
+    let is_size = |e: &E| matches!(e, E::MetadataIncompleteBuffer);
+    let is_large = |e: &E| matches!(e, E::HeaderTooLarge);
+    let is_small = |e: &E| matches!(e, E::HeaderTooSmall);
+    let is_len = |e: &E| matches!(e, E::InvalidHeaderLength);
+    type Check<'a> = &'a dyn Fn(&E) -> bool;
+    let cases: [(&str, Vec<u8>, Check); 13] = [
+        ("empty file", vec![], &is_small),
+        ("truncated length", vec![0; 7], &is_small),
+        ("truncated header", valid[..20].to_vec(), &is_len),
+        (
+            "truncated data",
+            valid[..valid.len() - 1].to_vec(),
+            &is_size,
+        ),
+        ("trailing data", [&valid[..], &[0]].concat(), &is_size),
+        ("header over the limit", huge(MAX_HEADER_LEN + 1), &is_large),
+        ("header length overflow", huge(u64::MAX), &is_large),
+        ("header longer than file", huge(MAX_HEADER_LEN), &is_len),
+        ("not a JSON object", shard(&json!("x"), &[]), &is_json),
+        (
+            "shape and bytes disagree",
+            header(tensor("F32", &[3], 0, 8)),
+            &is_json,
+        ),
+        (
+            "gap before the data",
+            header(tensor("F32", &[1], 4, 8)),
+            &is_json,
+        ),
+        (
+            "reversed range",
+            header(tensor("F32", &[1], 8, 4)),
+            &is_json,
+        ),
+        (
+            "shape overflow",
+            header(tensor("F32", &[usize::MAX, 2], 0, 8)),
+            &is_json,
+        ),
+    ];
+    for (name, bytes, expected) in cases {
+        let dir = single_file(&bytes)?;
+        match Qwen35Weights::from_dir(dir.path()) {
+            Err(WeightsError::SafeTensors { path, source }) => {
+                assert!(path.ends_with(SINGLE), "{name}");
+                assert!(expected(&source), "{name}: {source:?}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let result = Qwen35Weights::from_dir(dir.path());
+    assert!(matches!(result, Err(WeightsError::Io { path, .. }) if path.ends_with(SINGLE)));
+    Ok(())
+}
+
+#[test]
+fn checkpoints_without_tensors_are_rejected() -> TestResult {
+    let expect_empty = |dir: &Path, file: &str| {
+        let result = Qwen35Weights::from_dir(dir);
+        assert!(
+            matches!(&result, Err(WeightsError::EmptyCheckpoint(f)) if *f == file),
+            "{result:?}"
+        );
+    };
+    for header in [json!({}), json!({"__metadata__": {"format": "pt"}})] {
+        expect_empty(single_file(&shard(&header, &[]))?.path(), SINGLE);
+    }
+    // An empty index does not fall back to a valid single file.
+    let dir = single_file(&shard(&json!({"a": tensor("U8", &[1], 0, 1)}), &[0]))?;
+    write_index(dir.path(), json!({}))?;
+    expect_empty(dir.path(), INDEX);
+    Ok(())
+}
+
+/// Hub error for a file that the repository does not have.
+fn entry_not_found(file: &str) -> HubError {
+    HubError::new(HFError::EntryNotFound {
+        path: file.to_string(),
+        repo_id: "owner/name".to_string(),
+        context: None,
+    })
+}
+
+/// Hub error other than a missing file.
+fn unreachable(file: &str) -> HubError {
+    HubError::new(HFError::Io(std::io::Error::other(file.to_string())))
+}
+
+#[test]
+fn hub_falls_back_to_a_single_file() -> TestResult {
+    let dir = single_file(&shard(&json!({"a": tensor("U8", &[1], 0, 1)}), &[0]))?;
+    let single = dir.path().join(SINGLE);
+    for index_error in [entry_not_found, unreachable] {
+        let requests = RefCell::new(Vec::new());
+        let weights = Qwen35Weights::from_downloads(|file, _| {
+            requests.borrow_mut().push(file.to_string());
+            match file {
+                SINGLE => Ok(single.clone()),
+                _ => Err(index_error(file)),
+            }
+        })?;
+        assert_eq!(weights.len(), 1);
+        assert_eq!(requests.into_inner(), [INDEX, SINGLE]);
+    }
+
+    // With no single file either, an unreachable index stays the reported cause, while a
+    // repository known to have no index reports the file it lacks.
+    for (index_error, expected) in [
+        (unreachable as fn(&str) -> HubError, INDEX),
+        (entry_not_found, SINGLE),
+    ] {
+        let result = Qwen35Weights::from_downloads(|file, _| match file {
+            INDEX => Err(index_error(file)),
+            _ => Err(entry_not_found(file)),
+        });
+        match result {
+            Err(WeightsError::Hub(err)) => {
+                let err = err.to_string();
+                assert!(err.contains(expected), "{err}");
+                assert_eq!(err.contains(INDEX), expected == INDEX, "{err}");
+            }
+            other => panic!("{expected}: {other:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn offline_hub_loads_a_cached_single_file() -> TestResult {
+    let cache = tempfile::tempdir()?;
+    let repo = cache.path().join("models--owner--name");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let snapshot = repo.join("snapshots").join(sha);
+    fs::create_dir_all(repo.join("refs"))?;
+    fs::create_dir_all(&snapshot)?;
+    fs::write(repo.join("refs/main"), sha)?;
+    // Nothing listens on this port, so every request fails.
+    let inner = hf_hub::HFClient::builder()
+        .cache_dir(cache.path())
+        .endpoint("http://127.0.0.1:1")
+        .retry_max_attempts(0)
+        .build()?;
+    let client = HubClient::from_raw(HFClientSync::from_inner(inner)?);
+    let requests = RefCell::new(Vec::new());
+    let load = || {
+        requests.borrow_mut().clear();
+        Qwen35Weights::from_downloads(|file, commit| {
+            requests.borrow_mut().push(file.to_string());
+            client.download_file("owner/name", file, commit)
+        })
+    };
+
+    // Without cached files the error is the failed request.
+    match load() {
+        Err(WeightsError::Hub(err)) => {
+            let source = err.source().and_then(|e| e.downcast_ref());
+            assert!(matches!(source, Some(HFError::Request { .. })), "{err:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let file = shard(&json!({"a": tensor("F32", &[1], 0, 4)}), &f32_bytes(&[1.5]));
+    fs::write(snapshot.join(SINGLE), file)?;
+    let mut value = [0.0];
+    load()?.read_f32_into("a", &mut value)?;
+    assert_eq!(value, [1.5]);
+    assert_eq!(*requests.borrow(), [INDEX, SINGLE]);
+
+    // A cached record that the repository has no index does not change the result.
+    let absent = repo.join(".no_exist").join(sha);
+    fs::create_dir_all(&absent)?;
+    fs::write(absent.join(INDEX), "")?;
+    assert_eq!(load()?.len(), 1);
+    Ok(())
+}
+
+/// Serves `/owner/name/resolve/<revision>/<file>` from `repo/<commit>/<file>` on a local port,
+/// where `commits` maps a revision to its commit. Returns the endpoint and the requested paths.
+fn mock_hub(
+    repo: PathBuf,
+    commits: Vec<(&'static str, &'static str)>,
+) -> std::io::Result<(String, Arc<Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let mut parts = request.split(' ');
+            let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+            let path = path.trim_start_matches("/owner/name/resolve/");
+            log.lock().unwrap().push(path.to_string());
+            let (revision, file) = path.split_once('/').unwrap();
+            let found = commits.iter().find(|(r, _)| *r == revision);
+            let commit = found.map_or("", |(_, commit)| *commit);
+            let (status, body) = match fs::read(repo.join(commit).join(file)) {
+                Ok(body) => ("200 OK", body),
+                Err(_) => ("404 Not Found", Vec::new()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nX-Repo-Commit: {commit}\r\nETag: \"{commit}-{}\"\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                file.replace('/', "-"),
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            if method == "GET" {
+                stream.write_all(&body).unwrap();
+            }
+        }
+    });
+    Ok((endpoint, requests))
+}
+
+#[test]
+fn hub_shards_come_from_the_commit_of_the_index() -> TestResult {
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (one, two) = ("one.safetensors", "sub/two.safetensors");
+    let one_value =
+        |v: f32, name: &str| shard(&json!({name: tensor("F32", &[1], 0, 4)}), &f32_bytes(&[v]));
+    let hub = tempfile::tempdir()?;
+    for (commit, [x, y]) in [(A, [1.0, 2.0]), (B, [10.0, 20.0])] {
+        let dir = hub.path().join(commit);
+        fs::create_dir_all(dir.join("sub"))?;
+        write_index(&dir, json!({"x": one, "y": two}))?;
+        fs::write(dir.join(one), one_value(x, "x"))?;
+        fs::write(dir.join(two), one_value(y, "y"))?;
+    }
+
+    // `main` moved from A to B after the index and the first shard were cached at A. A Hub that
+    // answers a request for A with B must not get its shard into the checkpoint either.
+    for (commit_of_a, mixed) in [(A, false), (B, true)] {
+        let cache = tempfile::tempdir()?;
+        let repo = cache.path().join("models--owner--name");
+        let snapshot = repo.join("snapshots").join(A);
+        fs::create_dir_all(repo.join("refs"))?;
+        fs::create_dir_all(&snapshot)?;
+        fs::write(repo.join("refs/main"), A)?;
+        for file in [INDEX, one] {
+            fs::copy(hub.path().join(A).join(file), snapshot.join(file))?;
+        }
+        let commits = vec![("main", B), (A, commit_of_a)];
+        let (endpoint, requests) = mock_hub(hub.path().to_path_buf(), commits)?;
+        let inner = hf_hub::HFClient::builder()
+            .cache_dir(cache.path())
+            .endpoint(endpoint)
+            .retry_max_attempts(0)
+            .build()?;
+        let client = HubClient::from_raw(HFClientSync::from_inner(inner)?);
+        let result = Qwen35Weights::from_hub(&client, "owner/name", Some("main"));
+
+        if mixed {
+            assert!(
+                matches!(&result, Err(WeightsError::SnapshotMismatch(shard, index))
+                    if shard.ends_with(Path::new(B).join(two)) && *index == snapshot.join(INDEX)),
+                "{result:?}"
+            );
+        } else {
+            let (weights, mut x, mut y) = (result?, [0.0], [0.0]);
+            weights.read_f32_into("x", &mut x)?;
+            weights.read_f32_into("y", &mut y)?;
+            assert_eq!((x, y), ([1.0], [2.0]));
+            assert!(snapshot.join(two).exists());
+            assert!(!repo.join("snapshots").join(B).exists());
+        }
+        // Only the missing shard was requested, and only at the commit of the index.
+        let requests = requests.lock().map_err(|e| e.to_string())?;
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|r| *r == format!("{A}/{two}")),
+            "{requests:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "downloads the 1.7 GB Qwen/Qwen3.5-0.8B checkpoint unless it is cached"]
+fn published_checkpoint_matches_its_config() -> TestResult {
+    let revision = Some("2fc06364715b967f1860aea9cf38778875588b17");
+    let weights = Qwen35Weights::from_hub(&HubClient::new()?, "Qwen/Qwen3.5-0.8B", revision)?;
+    let config = Qwen35Config::from_json_str(CONFIG_0_8B)?.text_config;
+    assert_eq!(weights.len(), 488);
+    assert!(weights.has_mtp());
+    let infos = weights
+        .tensor_names()
+        .filter_map(|name| weights.tensor_info(name));
+    assert_eq!(infos.map(|i| i.num_bytes).sum::<usize>(), 1_746_882_752);
+
+    let embeddings = "model.language_model.embed_tokens.weight";
+    let info = weights.tensor_info(embeddings).ok_or(embeddings)?;
+    assert_eq!(info.shape, [config.vocab_size, config.hidden_size]);
+    let mut norm = vec![0.0; config.hidden_size];
+    weights.read_f32_into("model.language_model.norm.weight", &mut norm)?;
+    assert!(norm.iter().all(|v| v.is_finite() && *v != 0.0));
     Ok(())
 }
