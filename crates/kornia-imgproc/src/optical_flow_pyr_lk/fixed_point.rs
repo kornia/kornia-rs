@@ -244,7 +244,7 @@ impl WinShape {
 impl LkPyramidU8 {
     /// Build the pyramid of `image` for tracking with window `win_size`.
     /// CUDA images build on their own stream and keep all levels on the GPU.
-    /// Tracking currently requires host pyramids.
+    /// The tracker accepts two host pyramids or two pyramids on the same CUDA context.
     ///
     /// Levels follow OpenCV: each is `ceil(w / 2)` by `ceil(h / 2)` of the one
     /// below, made with the 5x5 Gaussian pyrDown, and the pyramid stops early
@@ -937,6 +937,7 @@ struct TrackOut {
 
 /// Inverse-compositional LK of one point through all levels, OpenCV's
 /// `LKTrackerInvoker` step for step.
+/// Keep the CUDA `lk_track_u8` solve in this order.
 fn track_point(
     prev: &LkPyramidU8,
     next: &LkPyramidU8,
@@ -1058,6 +1059,8 @@ fn track_point(
 /// The error of a tracked point is the mean absolute difference between the
 /// two windows in pixel values. Status-0 points keep their last estimate.
 ///
+/// CUDA reads points and optional guesses from the host and returns results synchronously.
+///
 /// # Arguments
 ///
 /// * `prev` - Pyramid of the previous frame, built with derivatives.
@@ -1073,8 +1076,8 @@ fn track_point(
 /// # Errors
 ///
 /// [`PyrLkU8Error`] when the pyramids do not match each other or `params`,
-/// either pyramid is on the device, the previous one lacks derivatives, or
-/// the initial flow is inconsistent.
+/// the previous one lacks derivatives, the initial flow is inconsistent,
+/// memory domains or CUDA contexts differ, or CUDA execution fails.
 ///
 /// # Example
 ///
@@ -1101,6 +1104,10 @@ pub fn calc_optical_flow_pyr_lk_u8(
 ) -> Result<PyrLKResult, PyrLkU8Error> {
     check_inputs(prev, next, prev_pts, next_pts_in, params)?;
     let guesses = next_pts_in.filter(|_| params.use_initial_flow);
+    #[cfg(feature = "cuda")]
+    if !prev.device.is_empty() {
+        return device::track(&prev.device, &next.device, prev_pts, guesses, params, false);
+    }
     let shape = WinShape::new(prev.win_size);
     let mut tracked: Vec<TrackOut> = Vec::with_capacity(prev_pts.len());
     prev_pts
@@ -1126,6 +1133,7 @@ pub fn calc_optical_flow_pyr_lk_u8(
     })
 }
 
+/// Checks pyramid compatibility from level zero, previous-frame derivatives and initial guesses.
 fn check_inputs(
     prev: &LkPyramidU8,
     next: &LkPyramidU8,
@@ -1134,23 +1142,19 @@ fn check_inputs(
     params: &PyrLKParams,
 ) -> Result<(), PyrLkU8Error> {
     #[cfg(feature = "cuda")]
-    if !prev.device.is_empty() || !next.device.is_empty() {
+    if prev.device.is_empty() != next.device.is_empty() {
         return Err(kornia_image::ImageError::UnsupportedDevice.into());
     }
-    let same = prev.win_size == next.win_size
-        && prev.levels.len() == next.levels.len()
-        && prev
-            .levels
-            .iter()
-            .zip(&next.levels)
-            .all(|(a, b)| a.image.width == b.image.width && a.image.height == b.image.height);
-    if !same || prev.levels.is_empty() {
+    if prev.win_size != next.win_size
+        || prev.num_levels() != next.num_levels()
+        || prev.size() != next.size()
+    {
         return Err(PyrLkU8Error::PyramidMismatch {
             prev_size: prev.size(),
-            prev_levels: prev.levels.len(),
+            prev_levels: prev.num_levels(),
             prev_win: prev.win_size,
             next_size: next.size(),
-            next_levels: next.levels.len(),
+            next_levels: next.num_levels(),
             next_win: next.win_size,
         });
     }
@@ -1179,6 +1183,8 @@ fn check_inputs(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda")]
+    mod cuda;
     use super::*;
     use crate::pyramid::pyrdown_u8;
     use std::path::PathBuf;

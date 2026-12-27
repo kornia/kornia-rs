@@ -284,6 +284,38 @@ fn bench_optical_flow(c: &mut Criterion) {
                         pyramid
                     })
                 });
+                let upload = || {
+                    let a = u1.to_cuda(&stream).unwrap();
+                    let b = u2.to_cuda(&stream).unwrap();
+                    let make = |img, grad| {
+                        LkPyramidU8::new(img, fixed_params.win_size, case.level, grad).unwrap()
+                    };
+                    (make(&a, true), make(&b, false))
+                };
+                let gpu = upload();
+                for count in [100, 1000, 5000] {
+                    let fixture = Case { count, ..case };
+                    let pts = feature_points(fixture);
+                    let run = |(a, b): &(LkPyramidU8, LkPyramidU8)| {
+                        calc_optical_flow_pyr_lk_u8(a, b, black_box(&pts), None, &fixed_params)
+                            .unwrap()
+                    };
+                    let (cpu, cuda) = (run(&u), run(&gpu));
+                    check_tracks(fixture, "CUDA", &pts, &cuda.next_pts, &cuda.status);
+                    assert_eq!(cpu.status, cuda.status);
+                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(cpu.next_pts.as_flattened()),
+                        bits(cuda.next_pts.as_flattened())
+                    );
+                    assert_eq!(bits(&cpu.error), bits(&cuda.error));
+                    group.throughput(Throughput::Elements(count as u64));
+                    let id = |name| BenchmarkId::new(name, count);
+                    group.bench_function(id("u8_cpu_cached"), |b| b.iter(|| run(&u)));
+                    group.bench_function(id("u8_cuda_cached"), |b| b.iter(|| run(&gpu)));
+                    group.bench_function(id("u8_cpu_full"), |b| b.iter(|| run(&build_fixed())));
+                    group.bench_function(id("u8_cuda_full"), |b| b.iter(|| run(&upload())));
+                }
             }
         }
 
