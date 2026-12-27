@@ -1,5 +1,5 @@
 use crate::parallel::prelude::*;
-use kornia_tensor::{CpuTensor2, TensorError};
+use kornia_tensor::{allocator::TensorAllocatorError, CpuTensor2, TensorError};
 use num_traits::Float;
 
 const ROWS_PER_TASK: usize = 16;
@@ -18,7 +18,8 @@ const ROWS_PER_TASK: usize = 16;
 ///
 /// # Errors
 ///
-/// Returns a `TensorError` if tensor allocation fails or if the provided function `f` returns an error
+/// Returns [`TensorError::StorageError`] if either plane is too large or cannot be allocated,
+/// or [`TensorError::UnsupportedOperation`] if `f` returns an error.
 ///
 /// # Example
 ///
@@ -40,16 +41,28 @@ pub fn meshgrid_from_fn<T>(
 where
     T: Float + Send + Sync,
 {
-    // allocate the output tensors
-    let mut map_x = CpuTensor2::<T>::zeros([rows, cols]);
-    let mut map_y = CpuTensor2::<T>::zeros([rows, cols]);
+    let allocation_failed = || {
+        TensorError::StorageError(TensorAllocatorError::AllocationFailed(format!(
+            "cannot allocate a {rows} by {cols} meshgrid plane"
+        )))
+    };
+    let len = rows.checked_mul(cols).ok_or_else(allocation_failed)?;
+    // Reserve both planes before touching the pages of either one.
+    let mut map_x = Vec::new();
+    let mut map_y = Vec::new();
+    for plane in [&mut map_x, &mut map_y] {
+        plane
+            .try_reserve_exact(len)
+            .map_err(|_| allocation_failed())?;
+    }
+    map_x.resize(len, T::zero());
+    map_y.resize(len, T::zero());
 
-    // fill the output tensors
-    let chunk_elems = ROWS_PER_TASK * cols;
+    // Bound the product by the checked length and keep empty grids chunkable.
+    let chunk_elems = (ROWS_PER_TASK.min(rows) * cols).max(1);
     map_x
-        .as_slice_mut()
         .par_chunks_mut(chunk_elems)
-        .zip_eq(map_y.as_slice_mut().par_chunks_mut(chunk_elems))
+        .zip_eq(map_y.par_chunks_mut(chunk_elems))
         .enumerate()
         .try_for_each(|(chunk_idx, (x_big, y_big))| {
             let row_base = chunk_idx * ROWS_PER_TASK;
@@ -69,12 +82,29 @@ where
                 })
         })?;
 
-    Ok((map_x, map_y))
+    Ok((
+        CpuTensor2::from_shape_vec([rows, cols], map_x)?,
+        CpuTensor2::from_shape_vec([rows, cols], map_y)?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_meshgrid_returns_allocation_failure() {
+        // The element count fits for one row and overflows for two.
+        for rows in [1, 2] {
+            let result = meshgrid_from_fn::<f32>(usize::MAX, rows, |_, _| unreachable!());
+            assert!(matches!(
+                result,
+                Err(TensorError::StorageError(
+                    TensorAllocatorError::AllocationFailed(_)
+                ))
+            ));
+        }
+    }
 
     #[test]
     fn test_meshgrid_from_fn_identity() -> Result<(), TensorError> {
