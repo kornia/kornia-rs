@@ -9,6 +9,9 @@
 //! followed by a pairwise reduction**, not a scalar sum — see [`nrm2`].
 
 use super::hal::{exp_batch, grow_to, mag_ang_batch};
+#[cfg(target_arch = "x86_64")]
+use crate::fused::Native;
+use crate::fused::{mul_add, Exact, MulAdd};
 
 use super::orient::OrientedKeypoint;
 
@@ -58,10 +61,10 @@ fn nrm2(v: &[f32]) -> f32 {
     let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let mut k = 0usize;
     while k + 4 <= v.len() {
-        a0 = v[k].mul_add(v[k], a0);
-        a1 = v[k + 1].mul_add(v[k + 1], a1);
-        a2 = v[k + 2].mul_add(v[k + 2], a2);
-        a3 = v[k + 3].mul_add(v[k + 3], a3);
+        a0 = mul_add(v[k], v[k], a0);
+        a1 = mul_add(v[k + 1], v[k + 1], a1);
+        a2 = mul_add(v[k + 2], v[k + 2], a2);
+        a3 = mul_add(v[k + 3], v[k + 3], a3);
         k += 4;
     }
     let mut s = (a0 + a1) + (a2 + a3);
@@ -611,7 +614,7 @@ pub fn compute_descriptor(
         unsafe { compute_descriptor_avx2(img, w, h, ptx, pty, scl, ori, out, sc) };
         return;
     }
-    compute_descriptor_impl(img, w, h, ptx, pty, scl, ori, out, sc);
+    compute_descriptor_impl::<Exact>(img, w, h, ptx, pty, scl, ori, out, sc);
 }
 
 /// [`compute_descriptor`] compiled with AVX2 and FMA enabled.
@@ -638,12 +641,12 @@ unsafe fn compute_descriptor_avx2(
     out: &mut [f32],
     sc: &mut DescriptorScratch,
 ) {
-    compute_descriptor_impl(img, w, h, ptx, pty, scl, ori, out, sc);
+    compute_descriptor_impl::<Native>(img, w, h, ptx, pty, scl, ori, out, sc);
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn compute_descriptor_impl(
+fn compute_descriptor_impl<M: MulAdd>(
     img: &[f32],
     w: usize,
     h: usize,

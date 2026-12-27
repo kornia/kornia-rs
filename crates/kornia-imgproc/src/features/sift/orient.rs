@@ -8,6 +8,9 @@
 use super::detect::RawKeypoint;
 use super::hal::{exp_batch, grow_to, mag_ang_batch};
 use super::params::SiftConfig;
+#[cfg(target_arch = "x86_64")]
+use crate::fused::Native;
+use crate::fused::{Exact, MulAdd};
 
 /// Histogram bins (`SIFT_ORI_HIST_BINS`).
 pub const ORI_HIST_BINS: usize = 36;
@@ -76,7 +79,7 @@ pub fn assign_orientations(
         unsafe { assign_orientations_avx2(img, w, h, kp, cfg, out, sc) };
         return;
     }
-    assign_orientations_impl(img, w, h, kp, cfg, out, sc);
+    assign_orientations_impl::<Exact>(img, w, h, kp, cfg, out, sc);
 }
 
 /// [`assign_orientations`] compiled with AVX2 and FMA enabled.
@@ -100,11 +103,11 @@ unsafe fn assign_orientations_avx2(
     out: &mut Vec<OrientedKeypoint>,
     sc: &mut OrientScratch,
 ) {
-    assign_orientations_impl(img, w, h, kp, cfg, out, sc);
+    assign_orientations_impl::<Native>(img, w, h, kp, cfg, out, sc);
 }
 
 #[inline(always)]
-fn assign_orientations_impl(
+fn assign_orientations_impl<M: MulAdd>(
     img: &[f32],
     w: usize,
     h: usize,
@@ -231,7 +234,7 @@ fn assign_orientations_impl(
     // re-try.
     for k in vec_end..len {
         let b = sc.bin[k] as usize;
-        temphist[b] = sc.wt[k].mul_add(sc.mag[k], temphist[b]);
+        temphist[b] = M::mul_add(sc.wt[k], sc.mag[k], temphist[b]);
     }
 
     // Smooth with [1,4,6,4,1]/16, wrapping. The reference's scalar form is
@@ -248,9 +251,10 @@ fn assign_orientations_impl(
         // Vector branch's association, matching the binning loop above: the
         // whole translation unit takes one dispatch or the other, so if the
         // accumulation is the SIMD form the smoothing is too.
-        hist[i] = (tn2 + t2).mul_add(
+        hist[i] = M::mul_add(
+            tn2 + t2,
             1.0 / 16.0,
-            (tn1 + t1).mul_add(4.0 / 16.0, t0 * (6.0 / 16.0)),
+            M::mul_add(tn1 + t1, 4.0 / 16.0, t0 * (6.0 / 16.0)),
         );
     }
 
@@ -279,7 +283,7 @@ fn assign_orientations_impl(
             // `360 - (360/n)*bin` is a mul-then-subtract, which the reference's
             // build contracts. Rounding the product separately shifts the angle
             // by an ULP.
-            let mut angle = (-(360.0 / n as f32)).mul_add(bin, 360.0);
+            let mut angle = M::mul_add(-(360.0 / n as f32), bin, 360.0);
             if (angle - 360.0).abs() < f32::EPSILON {
                 angle = 0.0;
             }

@@ -115,6 +115,8 @@ pub mod parallel;
 /// runtime CPU feature probe shared by SIMD-dispatching kernels.
 pub mod simd;
 
+mod fused;
+
 mod scratch;
 
 /// image processing metrics module.

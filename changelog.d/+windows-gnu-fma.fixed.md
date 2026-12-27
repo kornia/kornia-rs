@@ -1,0 +1,1 @@
+On `windows-gnu` x86 and x86_64 builds without the `fma` target feature, the ORB blur, SIFT, the bilateral filter and CLAHE now give the same output as on other platforms. `f32::mul_add` called the mingw-w64 `fmaf` there, which does not round once (#1969).

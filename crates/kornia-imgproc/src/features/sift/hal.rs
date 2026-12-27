@@ -12,6 +12,7 @@
 //! infinity special cases come free rather than needing to be hand-written (a
 //! missing one of those was a real bug on the GPU side).
 
+use crate::fused::{mul_add, Exact, MulAdd};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
@@ -80,8 +81,8 @@ pub fn rsqrt(v: f32) -> f32 {
 /// multiply-add — computing it with two roundings disagrees on ~7% of inputs.
 #[cfg(target_arch = "aarch64")]
 #[inline]
-pub fn magnitude(x: f32, y: f32) -> f32 {
-    recip(rsqrt(x.mul_add(x, y * y)))
+pub fn magnitude<M: MulAdd>(x: f32, y: f32) -> f32 {
+    recip(rsqrt(M::mul_add(x, x, y * y)))
 }
 
 /// Magnitude, portable fallback.
@@ -92,8 +93,8 @@ pub fn magnitude(x: f32, y: f32) -> f32 {
 /// `pipeline::tests::matches_opencv_within_tolerance`.
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-pub fn magnitude(x: f32, y: f32) -> f32 {
-    x.mul_add(x, y * y).sqrt()
+pub fn magnitude<M: MulAdd>(x: f32, y: f32) -> f32 {
+    M::mul_add(x, x, y * y).sqrt()
 }
 
 /// Angle in degrees, clockwise from +x, in `[0, 360)`.
@@ -104,7 +105,7 @@ pub fn magnitude(x: f32, y: f32) -> f32 {
 /// residual on the CUDA side. Constants are products evaluated in `f64` then
 /// narrowed; computing them from `f32` literals changes `p1`'s last bit.
 #[inline]
-pub fn atan2_deg(y: f32, x: f32) -> f32 {
+pub fn atan2_deg<M: MulAdd>(y: f32, x: f32) -> f32 {
     let AtanConsts {
         p1,
         p3,
@@ -121,9 +122,9 @@ pub fn atan2_deg(y: f32, x: f32) -> f32 {
     let c = tmin / (tmax + eps);
     let c2 = c * c;
 
-    let mut a = c2.mul_add(p7, p5);
-    a = a.mul_add(c2, p3);
-    a = a.mul_add(c2, p1);
+    let mut a = M::mul_add(c2, p7, p5);
+    a = M::mul_add(a, c2, p3);
+    a = M::mul_add(a, c2, p1);
     a *= c;
 
     // Deliberately the negated form, not `ax < ay`: the reference spells it this
@@ -223,9 +224,9 @@ pub fn exp(x: f32) -> f32 {
     yf *= f32::from_bits(t << 23);
 
     let mut z = xf + a1;
-    z = z.mul_add(xf, a2);
-    z = z.mul_add(xf, a3);
-    z = z.mul_add(xf, a4);
+    z = mul_add(z, xf, a2);
+    z = mul_add(z, xf, a3);
+    z = mul_add(z, xf, a4);
     z * yf
 }
 
@@ -301,8 +302,8 @@ pub(super) fn mag_ang_batch(dx: &[f32], dy: &[f32], mag: &mut [f32], ang: &mut [
         }
     }
     while k < len {
-        mag[k] = magnitude(dx[k], dy[k]);
-        ang[k] = atan2_deg(dy[k], dx[k]);
+        mag[k] = magnitude::<Exact>(dx[k], dy[k]);
+        ang[k] = atan2_deg::<Exact>(dy[k], dx[k]);
         k += 1;
     }
 }
@@ -345,12 +346,12 @@ mod tests {
         for k in 0..SHORT {
             assert_eq!(
                 mag_buf[k].to_bits(),
-                magnitude(dx[k], dy[k]).to_bits(),
+                magnitude::<Exact>(dx[k], dy[k]).to_bits(),
                 "mag[{k}]"
             );
             assert_eq!(
                 ang[k].to_bits(),
-                atan2_deg(dy[k], dx[k]).to_bits(),
+                atan2_deg::<Exact>(dy[k], dx[k]).to_bits(),
                 "ang[{k}]"
             );
         }
@@ -482,6 +483,7 @@ pub mod x4 {
 #[cfg(target_arch = "x86_64")]
 mod x8 {
     use super::{atan2_deg, exp, magnitude, ATAN_C, EXP_C, EXP_TAB};
+    use crate::fused::Native;
     use std::arch::x86_64::*;
 
     /// # Safety
@@ -605,8 +607,8 @@ mod x8 {
             k += 8;
         }
         while k < len {
-            mag[k] = magnitude(dx[k], dy[k]);
-            ang[k] = atan2_deg(dy[k], dx[k]);
+            mag[k] = magnitude::<Native>(dx[k], dy[k]);
+            ang[k] = atan2_deg::<Native>(dy[k], dx[k]);
             k += 1;
         }
     }
@@ -662,8 +664,8 @@ mod x8_tests {
         for i in 0..n {
             let (x, y) = (xs[i], ys[i]);
             let ctx = format!("{i}: x {x} y {y}");
-            assert!(same(m[i], magnitude(x, y)), "magnitude {ctx}");
-            assert!(same(a[i], atan2_deg(y, x)), "atan2 {ctx}");
+            assert!(same(m[i], magnitude::<Exact>(x, y)), "magnitude {ctx}");
+            assert!(same(a[i], atan2_deg::<Exact>(y, x)), "atan2 {ctx}");
             assert!(same(e[i], exp(x * 0.05)), "exp {ctx}");
         }
     }
@@ -727,10 +729,14 @@ mod x4_tests {
                 for l in 0..4 {
                     assert_eq!(
                         m[l].to_bits(),
-                        magnitude(xs[l], ys[l]).to_bits(),
+                        magnitude::<Exact>(xs[l], ys[l]).to_bits(),
                         "magnitude"
                     );
-                    assert_eq!(a[l].to_bits(), atan2_deg(ys[l], xs[l]).to_bits(), "atan2");
+                    assert_eq!(
+                        a[l].to_bits(),
+                        atan2_deg::<Exact>(ys[l], xs[l]).to_bits(),
+                        "atan2"
+                    );
                     assert_eq!(e[l].to_bits(), exp(xs[l] * 0.01).to_bits(), "exp");
                 }
             }

@@ -27,11 +27,13 @@
 //! [`BilateralTables::simd_order`]: crate::filter::bilateral::BilateralTables::simd_order
 
 use crate::clahe::reflect_101;
+use crate::fused::mul_add;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
 /// Vectorizable `exp` polynomial (range reduction by `log2(e)`, degree-5
-/// minimax polynomial, exponent-bit scaling), written with `f32::mul_add`.
+/// minimax polynomial, exponent-bit scaling), written with fused multiply-adds
+/// ([`mul_add`]).
 /// It fills the bilateral color table (all entries except the last
 /// vector-width's worth). Its results differ from libm `expf` by up to a few
 /// ULP, and those ULPs are visible in output bytes, so the table depends on
@@ -54,22 +56,22 @@ pub(crate) fn v_exp_f32(x: f32) -> f32 {
     const P5: f32 = 5.000_000_2E-1;
 
     let x = x.clamp(LO, HI);
-    let t = x.mul_add(LOG2EF, 0.5);
+    let t = mul_add(x, LOG2EF, 0.5);
     let mm = t.floor();
     let mi = mm as i32;
     let scale = f32::from_bits(((mi + 0x7f) << 23) as u32);
 
-    let x = mm.mul_add(C1, x);
-    let x = mm.mul_add(C2, x);
+    let x = mul_add(mm, C1, x);
+    let x = mul_add(mm, C2, x);
     let xx = x * x;
 
-    let y = x.mul_add(P0, P1);
-    let y = y.mul_add(x, P2);
-    let y = y.mul_add(x, P3);
-    let y = y.mul_add(x, P4);
-    let y = y.mul_add(x, P5);
+    let y = mul_add(x, P0, P1);
+    let y = mul_add(y, x, P2);
+    let y = mul_add(y, x, P3);
+    let y = mul_add(y, x, P4);
+    let y = mul_add(y, x, P5);
 
-    let y = y.mul_add(xx, x);
+    let y = mul_add(y, xx, x);
     let y = y + 1.0;
     y * scale
 }
@@ -309,7 +311,7 @@ fn scalar_pixel(
         // sum = fma(val, w, sum). The CUDA kernel mirrors this.
         let wgt = t.space_weight[k] * t.color_weight[(val - val0).unsigned_abs() as usize];
         wsum += wgt;
-        sum = (val as f32).mul_add(wgt, sum);
+        sum = mul_add(val as f32, wgt, sum);
     }
     (sum / wsum).round_ties_even() as u8
 }

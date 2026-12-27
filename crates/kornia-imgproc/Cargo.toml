@@ -208,6 +208,11 @@ rayon = { workspace = true, optional = true }
 thiserror = { workspace = true }
 wide = { workspace = true }
 
+# A correctly rounded `fmaf` for `fused::mul_add`: the mingw-w64 one does not
+# fuse on x86 (#1969). No other target depends on it.
+[target.'cfg(all(any(target_arch = "x86", target_arch = "x86_64"), windows, target_env = "gnu"))'.dependencies]
+libm = { workspace = true }
+
 [dev-dependencies]
 argh = { workspace = true }
 criterion = { workspace = true }
@@ -217,6 +222,8 @@ iai-callgrind = "0.16.1"
 image = { workspace = true }
 imageproc = { workspace = true }
 kornia-io = { workspace = true }
+# The reference for `fused::mul_add`'s test.
+libm = { workspace = true }
 ndarray = { workspace = true, features = ["rayon"] }
 rand = { workspace = true }
 # Benches that pin pool sizes; the library's own `rayon` feature is separate.

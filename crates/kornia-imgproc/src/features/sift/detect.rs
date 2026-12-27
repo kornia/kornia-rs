@@ -8,8 +8,9 @@
 //! into the solved offset. That makes every contraction load-bearing, and it is
 //! why these helpers exist rather than the obvious arithmetic.
 //!
-//! `f32::mul_add` is the exact twin of the fused ops the reference's build emits.
+//! [`mul_add`] is the exact twin of the fused ops the reference's build emits.
 
+use crate::fused::mul_add;
 use crate::parallel::prelude::*;
 
 use super::params::SiftConfig;
@@ -22,13 +23,13 @@ pub const MAX_INTERP_STEPS: usize = 5;
 /// `a*b - c*d` with the reference build's contraction: `c*d` rounds, then fuses.
 #[inline(always)]
 fn mul_sub(a: f32, b: f32, c: f32, d: f32) -> f32 {
-    a.mul_add(b, -(c * d))
+    mul_add(a, b, -(c * d))
 }
 
 /// `p0*p1 - q0*q1 + r0*r1`, chained left to right as two fused ops.
 #[inline(always)]
 fn outer3(p0: f32, p1: f32, q0: f32, q1: f32, r0: f32, r1: f32) -> f32 {
-    r0.mul_add(r1, p0.mul_add(p1, -(q0 * q1)))
+    mul_add(r0, r1, mul_add(p0, p1, -(q0 * q1)))
 }
 
 #[inline(always)]
@@ -549,10 +550,10 @@ fn refine(
     // `Matx::dot` accumulates `s += a[i]*b[i]`, which contracts to an FMA chain
     // seeded by a plain multiply.
     let mut t = d_dx * xc;
-    t = d_dy.mul_add(xr, t);
-    t = d_ds.mul_add(xi, t);
+    t = mul_add(d_dy, xr, t);
+    t = mul_add(d_ds, xi, t);
 
-    let contr = at(im, rr, cc).mul_add(IMG_SCALE, t * 0.5);
+    let contr = mul_add(at(im, rr, cc), IMG_SCALE, t * 0.5);
     let contr_scaled = contr.abs() * cfg.n_octave_layers as f32;
     if contr_scaled < cfg.contrast_threshold as f32 {
         return None;

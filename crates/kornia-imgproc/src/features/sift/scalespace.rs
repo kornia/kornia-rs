@@ -19,6 +19,11 @@
 //! than by tolerance — the border columns fall out of the vector loop and must
 //! produce identical bits to the interior.
 
+use crate::fused::mul_add;
+#[cfg(target_arch = "x86_64")]
+use crate::fused::Native;
+#[cfg(not(target_arch = "aarch64"))]
+use crate::fused::{Exact, MulAdd};
 use crate::parallel::prelude::*;
 
 use super::refl101;
@@ -381,7 +386,7 @@ fn row_border(s: &[f32], w: usize, x: usize, n2: usize, kernel: &[f32]) -> f32 {
     let n = w as i64;
     let mut acc = s[refl101(x as i64 - n2 as i64, n)] * kernel[0];
     for (j, &c) in kernel.iter().enumerate().skip(1) {
-        acc = s[refl101(x as i64 - n2 as i64 + j as i64, n)].mul_add(c, acc);
+        acc = mul_add(s[refl101(x as i64 - n2 as i64 + j as i64, n)], c, acc);
     }
     acc
 }
@@ -518,17 +523,23 @@ unsafe fn row_interior_sym(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kerne
         unsafe { row_interior_sym_avx2(s, d, x0, n2, kernel) };
         return;
     }
-    row_interior_sym_scalar(s, d, x0, n2, kernel);
+    row_interior_sym_scalar::<Exact>(s, d, x0, n2, kernel);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn row_interior_sym_scalar(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+fn row_interior_sym_scalar<M: MulAdd>(
+    s: &[f32],
+    d: &mut [f32],
+    x0: usize,
+    n2: usize,
+    kernel: &[f32],
+) {
     for (i, out) in d.iter_mut().enumerate() {
         let ctr = x0 + i;
         let mut acc = s[ctr] * kernel[n2];
         for j in 1..=n2 {
-            acc = (s[ctr + j] + s[ctr - j]).mul_add(kernel[n2 + j], acc);
+            acc = M::mul_add(s[ctr + j] + s[ctr - j], kernel[n2 + j], acc);
         }
         *out = acc;
     }
@@ -552,17 +563,17 @@ unsafe fn row_interior(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &
         unsafe { row_interior_avx2(s, d, x0, n2, kernel) };
         return;
     }
-    row_interior_scalar(s, d, x0, n2, kernel);
+    row_interior_scalar::<Exact>(s, d, x0, n2, kernel);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn row_interior_scalar(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
+fn row_interior_scalar<M: MulAdd>(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kernel: &[f32]) {
     for (i, out) in d.iter_mut().enumerate() {
         let base = x0 + i - n2;
         let mut acc = s[base] * kernel[0];
         for (j, &c) in kernel.iter().enumerate().skip(1) {
-            acc = s[base + j].mul_add(c, acc);
+            acc = M::mul_add(s[base + j], c, acc);
         }
         *out = acc;
     }
@@ -617,7 +628,7 @@ unsafe fn row_interior_avx2(s: &[f32], d: &mut [f32], x0: usize, n2: usize, kern
         _mm256_storeu_ps(d.as_mut_ptr().add(i), acc);
         i += 8;
     }
-    row_interior_scalar(s, &mut d[i..], x0 + i, n2, kernel);
+    row_interior_scalar::<Native>(s, &mut d[i..], x0 + i, n2, kernel);
 }
 
 /// AVX2 symmetric row interior: half the taps, four independent chains.
@@ -657,7 +668,7 @@ unsafe fn row_interior_sym_avx2(s: &[f32], d: &mut [f32], x0: usize, n2: usize, 
         _mm256_storeu_ps(o.add(24), a3);
         i += 32;
     }
-    row_interior_sym_scalar(s, &mut d[i..], x0 + i, n2, kernel);
+    row_interior_sym_scalar::<Native>(s, &mut d[i..], x0 + i, n2, kernel);
 }
 
 /// Column (vertical) filter of one output row, optionally storing the layer
@@ -833,7 +844,7 @@ unsafe fn column_row<const STORE: bool, const DOG: bool>(
             unsafe { column_row_avx2::<STORE, DOG>(src, out, lo, dg, w, c0, k0, pairs) };
             return;
         }
-        column_cols_scalar::<STORE, DOG>(src, out, lo, dg, 0, w, c0, k0, pairs);
+        column_cols_scalar::<Exact, STORE, DOG>(src, out, lo, dg, 0, w, c0, k0, pairs);
     }
 }
 
@@ -841,7 +852,7 @@ unsafe fn column_row<const STORE: bool, const DOG: bool>(
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn column_cols_scalar<const STORE: bool, const DOG: bool>(
+fn column_cols_scalar<M: MulAdd, const STORE: bool, const DOG: bool>(
     src: &[f32],
     out: &mut [f32],
     lo: &[f32],
@@ -855,7 +866,7 @@ fn column_cols_scalar<const STORE: bool, const DOG: bool>(
     for x in x0..x1 {
         let mut acc = src[c0 + x] * k0;
         for &(a, b, c) in pairs {
-            acc = (src[a + x] + src[b + x]).mul_add(c, acc);
+            acc = M::mul_add(src[a + x] + src[b + x], c, acc);
         }
         if STORE {
             out[x] = acc;
@@ -947,7 +958,7 @@ unsafe fn column_row_avx2<const STORE: bool, const DOG: bool>(
         }
         x += 8;
     }
-    column_cols_scalar::<STORE, DOG>(src, out, lo, dg, x, w, c0, k0, pairs);
+    column_cols_scalar::<Native, STORE, DOG>(src, out, lo, dg, x, w, c0, k0, pairs);
 }
 
 #[cfg(test)]
@@ -977,14 +988,14 @@ mod tests {
                 t[y * w + x] = if sym && x >= n2 && x + n2 < w {
                     let mut acc = s[x] * k[n2];
                     for j in 1..=n2 {
-                        acc = (s[x + j] + s[x - j]).mul_add(k[n2 + j], acc);
+                        acc = mul_add(s[x + j] + s[x - j], k[n2 + j], acc);
                     }
                     acc
                 } else {
                     let at = |o: i64| s[refl101(x as i64 - n2 as i64 + o, wi)];
                     let mut acc = at(0) * k[0];
                     for (j, &c) in k.iter().enumerate().skip(1) {
-                        acc = at(j as i64).mul_add(c, acc);
+                        acc = mul_add(at(j as i64), c, acc);
                     }
                     acc
                 };
@@ -997,8 +1008,11 @@ mod tests {
                 let at = |r: i64| t[refl101(r, hi) * w + x];
                 let mut acc = at(y as i64) * k[n2];
                 for j in 1..=n2 {
-                    acc =
-                        (at(y as i64 + j as i64) + at(y as i64 - j as i64)).mul_add(k[n2 + j], acc);
+                    acc = mul_add(
+                        at(y as i64 + j as i64) + at(y as i64 - j as i64),
+                        k[n2 + j],
+                        acc,
+                    );
                 }
                 out[y * w + x] = acc;
                 dog[y * w + x] = acc - src[y * w + x];
