@@ -39,9 +39,20 @@ struct CvalKey {
 static CVAL_CACHE: OnceLock<Mutex<HashMap<CvalKey, Arc<CudaSlice<u8>>>>> = OnceLock::new();
 const CVAL_CACHE_CAP: usize = 64;
 
-/// Most channels [`open_close_device`] accepts: [`morphology_device`] holds the
-/// border constant in 4 bytes.
+/// Most channels the device ops accept: [`morphology_device`] holds the border
+/// constant in 4 bytes.
 const MAX_CHANNELS: usize = 4;
+
+/// Typed error for images with more than [`MAX_CHANNELS`] channels.
+fn check_channels<const C: usize>(op_name: &str) -> Result<(), ImageError> {
+    if C > MAX_CHANNELS {
+        return Err(no_gpu_kernel_err(
+            op_name,
+            "u8 device images with 1 to 4 channels",
+        ));
+    }
+    Ok(())
+}
 
 fn map_border(mode: PaddingMode) -> MorphBorder {
     match mode {
@@ -71,6 +82,7 @@ pub(super) fn morphology_device<T: 'static, const C: usize>(
     if TypeId::of::<T>() != TypeId::of::<u8>() {
         return Err(no_gpu_kernel_err(op_name, "u8 device images"));
     }
+    check_channels::<C>(op_name)?;
     if src.size() != dst.size() {
         return Err(ImageError::InvalidImageSize(
             dst.width(),
@@ -205,12 +217,7 @@ pub(super) fn open_close_device<T: 'static, const C: usize>(
     ) else {
         return Err(no_gpu_kernel_err(op_name, "u8 device images"));
     };
-    if C > MAX_CHANNELS {
-        return Err(no_gpu_kernel_err(
-            op_name,
-            "u8 device images with 1 to 4 channels",
-        ));
-    }
+    check_channels::<C>(op_name)?;
     // Swapped so the error reports (dst, src), like the host path.
     check_size(dst, src)?;
     let Residency::Device(exec) = pair_residency(src, dst)? else {
@@ -480,6 +487,31 @@ mod tests {
             assert_open_close_device_equals_host::<3>(
                 hd, &box3, mode, [0; 3], src_stream, dst_stream,
             );
+        }
+    }
+
+    /// `dilate` and `erode` with more than 4 channels return the typed error
+    /// that `open` and `close` return, and leave `dst` unchanged.
+    #[test]
+    fn dilate_erode_over_four_channels_device_errors() {
+        let stream = default_stream();
+        let size = ImageSize {
+            width: 8,
+            height: 6,
+        };
+        let kernel = Kernel::new(KernelShape::Box { size: 3 });
+        let src = Image::<u8, 5>::zeros_cuda(size, &stream).unwrap();
+        let before = Image::<u8, 5>::new(size, pattern_u8(8 * 6 * 5)).unwrap();
+        let mut dst = before.to_cuda(&stream).unwrap();
+        let ops: [(&str, MorphFn<u8, 5>); 2] = [("dilate", dilate), ("erode", erode)];
+        for (name, op) in ops {
+            let err = op(&src, &mut dst, &kernel, PaddingMode::Replicate, [0; 5]).unwrap_err();
+            assert!(
+                matches!(&err, ImageError::Cuda(m) if m.contains(name) && m.contains("channels")),
+                "{name}: got {err:?}"
+            );
+            let after = dst.to_host(&stream).unwrap();
+            assert_eq!(after.as_slice(), before.as_slice(), "{name}: dst changed");
         }
     }
 

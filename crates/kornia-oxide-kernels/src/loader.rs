@@ -21,6 +21,14 @@ use kornia_tensor::CudaKernel;
 
 use crate::{ENTRIES, IS_STUB, MIN_SM, PTX};
 
+/// The kernels of a loaded module, in the order of [`ENTRIES`], and the address
+/// of the context that loaded them: they run in no other. The kernels keep that
+/// context alive, so no other one gets its address.
+struct Module {
+    ctx: usize,
+    kernels: Box<[CudaKernel]>,
+}
+
 /// One slot per device ordinal: a `CUfunction` belongs to the context that
 /// loaded it, so a module cached for device 0 cannot launch on device 1. The
 /// slot caches the load result: the module, or a permanent failure (a GPU
@@ -31,7 +39,7 @@ use crate::{ENTRIES, IS_STUB, MIN_SM, PTX};
 /// atomic loads, no lock and no refcount.
 #[derive(Default)]
 struct Slot {
-    module: OnceLock<Result<Box<[CudaKernel]>, OxideError>>,
+    module: OnceLock<Result<Module, OxideError>>,
     lock: Mutex<()>,
 }
 static SLOTS: OnceLock<Box<[Slot]>> = OnceLock::new();
@@ -156,7 +164,7 @@ fn classify<T>(r: Result<T, DriverError>) -> Result<Result<T, OxideError>, Oxide
 fn load_module(
     ctx: &Arc<CudaContext>,
     ptx: &str,
-) -> Result<Result<Box<[CudaKernel]>, OxideError>, OxideError> {
+) -> Result<Result<Module, OxideError>, OxideError> {
     let sm = ctx.compute_capability().map_err(load_err)?;
     if sm < MIN_SM {
         return Ok(Err(OxideError::Load(format!(
@@ -165,14 +173,15 @@ fn load_module(
         ))));
     }
     Ok(
-        classify(load_ptx_many_raw(ctx, ptx, ENTRIES))?.map(|kernels| {
-            kernels
+        classify(load_ptx_many_raw(ctx, ptx, ENTRIES))?.map(|kernels| Module {
+            ctx: ctx.cu_ctx() as usize,
+            kernels: kernels
                 .into_iter()
                 .inspect(|k| {
                     // Same carveout as kornia's NVRTC kernels; best effort.
                     let _ = k.prefer_l1_cache();
                 })
-                .collect()
+                .collect(),
         }),
     )
 }
@@ -196,7 +205,8 @@ fn load_module(
 ///
 /// [`OxideError::Stub`] without real PTX; [`OxideError::Load`] if the device
 /// query fails, the device is older than `sm_75`, the driver rejects or fails
-/// to load the module, or `name` is not an entry.
+/// to load the module, another context of the device loaded it first, or `name`
+/// is not an entry.
 ///
 /// # Example
 ///
@@ -228,11 +238,15 @@ pub fn kernel(stream: &Arc<CudaStream>, name: &str) -> Result<&'static CudaKerne
     let module = get_or_try_init(&slot.module, &slot.lock, || load_module(ctx, PTX))?
         .as_ref()
         .map_err(Clone::clone)?;
+    if module.ctx != ctx.cu_ctx() as usize {
+        let msg = "the module is loaded in another context of this device";
+        return Err(OxideError::Load(msg.into()));
+    }
     // ENTRIES is sorted by build.rs.
     ENTRIES
         .binary_search(&name)
         .ok()
-        .and_then(|i| module.get(i))
+        .and_then(|i| module.kernels.get(i))
         .ok_or_else(|| OxideError::Load(format!("no entry `{name}`")))
 }
 
@@ -383,6 +397,35 @@ mod tests {
                 Err(OxideError::Load(_))
             ));
         }
+    }
+
+    /// A kernel is not valid in another context, so the second one gets an error
+    /// and the first keeps its kernel.
+    #[test]
+    fn second_context_is_refused() {
+        use cudarc::driver::{result, sys};
+
+        if IS_STUB {
+            return;
+        }
+        let first = stream();
+        let name = ENTRIES[0];
+        kernel(&first, name).unwrap();
+        let device = result::device::get(0).unwrap();
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the driver symbol has this ABI; `device` is valid and
+        // `from_raw_context` takes ownership of the new context.
+        let second = unsafe {
+            // cudarc's safe constructor omits CUDA 13.2.
+            let create = sys::culib().get::<unsafe extern "C" fn(*mut sys::CUcontext, u32, sys::CUdevice) -> sys::CUresult>(b"cuCtxCreate_v2\0").unwrap();
+            create(&mut raw, 0, device).result().unwrap();
+            CudaContext::from_raw_context(0, device, raw).unwrap()
+        };
+        assert!(matches!(
+            kernel(&second.default_stream(), name),
+            Err(OxideError::Load(_))
+        ));
+        assert!(kernel(&first, name).is_ok());
     }
 
     #[test]

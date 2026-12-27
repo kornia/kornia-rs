@@ -110,6 +110,11 @@ def test_native_work_releases_the_gil(tmp_path):
     still = K.algebra.SE3F64.identity()
     beams = dict(angle_min=0, angle_increment=1e-6, time_increment=0, range_min=0, range_max=2)
     laser = K.k3d.LaserScan(rng.random(n, np.float32), **beams)
+    grid, steps = K.k3d.VoxelPointMap(0.1, 20), K.k3d.MapIcpParams(max_iterations=100, convergence=0)
+    grid.add_points(pts)
+    # A map of 30 x 30 m: the calls take far longer than the copy of the points before them.
+    walls, scan2d = rng.random((20_000, 2)) * 30, rng.random((10_000, 2)) * 15
+    blurred = K.k3d.LikelihoodGrid2d(walls, 0.01, 0.03, [0, 0])
     calls = {
         "deskew": lambda: scan.deskew(0.0, lambda t: still),
         "deskew times": lambda: pytest.raises(KeyError, scan.deskew, 0.0, {}.__getitem__),
@@ -118,6 +123,10 @@ def test_native_work_releases_the_gil(tmp_path):
         "transformed": lambda: scan.transformed(still),
         "merge": lambda: K.k3d.Scan.merge([(scan, still), (scan, still)]),
         "to_scan": lambda: laser.to_scan(),
+        "align_to_map": lambda: K.k3d.align_to_map(pts + 0.01, grid, still, 0.1, 0.1, steps),
+        "LikelihoodGrid2d": lambda: K.k3d.LikelihoodGrid2d(walls, 0.01, 0.03, [0, 0]),
+        "rebuild": lambda: blurred.rebuild(walls, [0, 0]),
+        "correlative_match": lambda: K.k3d.correlative_match(blurred, scan2d, still),
         "find_contours": lambda: K.imgproc.find_contours(mask),
         "decode jpeg": lambda: Image.decode(jpeg),
         "decode png": lambda: Image.decode(png),

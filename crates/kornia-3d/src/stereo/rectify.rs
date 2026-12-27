@@ -149,6 +149,7 @@ impl StereoRectifier {
     /// - [`StereoError::DegenerateBaseline`] if `t_rel` is (near) zero — a
     ///   degenerate baseline has no well-defined rectifying rotation and would
     ///   otherwise produce `NaN` remap tables.
+    /// - [`StereoError::Image`] if a rectification map cannot be allocated.
     pub fn from_calib(
         left: &CameraCalib,
         right: &CameraCalib,
@@ -197,7 +198,8 @@ impl StereoRectifier {
 
         // Shared rectified intrinsics. Disparity = uL - uR is invariant to the
         // common principal point, so centering the image is safe.
-        let f = (left.fx + left.fy + right.fx + right.fy) / 4.0;
+        // Scale first so the sum cannot overflow for finite focal lengths.
+        let f = left.fx / 4.0 + left.fy / 4.0 + right.fx / 4.0 + right.fy / 4.0;
         let cx = (width as f64 - 1.0) * 0.5;
         let cy = (height as f64 - 1.0) * 0.5;
 
@@ -670,6 +672,63 @@ mod tests {
         }
         assert!(checked >= 2, "too few points stayed in frame ({checked})");
         Ok(())
+    }
+
+    #[test]
+    fn large_focal_lengths_have_a_finite_mean() -> Result<(), StereoError> {
+        let cam = pinhole(3, 2, 1e308, 1.0, 0.5);
+        let rect = StereoRectifier::from_calib(
+            &cam,
+            &cam,
+            Mat3F64::IDENTITY,
+            Vec3F64::new(-0.1, 0.0, 0.0),
+        )?;
+        let camera = rect.rectified_camera();
+        assert_eq!(camera.fx, 1e308);
+        assert_eq!(camera.fy, 1e308);
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_maps_use_the_mean_of_all_four_focal_lengths() -> Result<(), StereoError> {
+        let mut left = pinhole(3, 2, 4.0, 1.0, 0.5);
+        left.fy = 6.0;
+        let mut right = pinhole(3, 2, 10.0, 1.0, 0.5);
+        right.fy = 12.0;
+        let rect = StereoRectifier::from_calib(
+            &left,
+            &right,
+            Mat3F64::IDENTITY,
+            Vec3F64::new(-0.1, 0.0, 0.0),
+        )?;
+        // Each map scales offsets from (1, 0.5) by the eye's focal length over 8.
+        let (lx, ly) = rect.left_maps();
+        let (rx, ry) = rect.right_maps();
+        assert_eq!(lx.as_slice(), &[0.5, 1.0, 1.5, 0.5, 1.0, 1.5]);
+        assert_eq!(ly.as_slice(), &[0.125, 0.125, 0.125, 0.875, 0.875, 0.875]);
+        assert_eq!(rx.as_slice(), &[-0.25, 1.0, 2.25, -0.25, 1.0, 2.25]);
+        assert_eq!(ry.as_slice(), &[-0.25, -0.25, -0.25, 1.25, 1.25, 1.25]);
+        Ok(())
+    }
+
+    #[test]
+    fn impossible_map_returns_allocation_failure() {
+        use kornia_tensor::{allocator::TensorAllocatorError, TensorError};
+
+        let width = isize::MAX as usize / size_of::<f32>() + 1;
+        let cam = pinhole(width, 1, 400.0, 0.0, 0.0);
+        let result = StereoRectifier::from_calib(
+            &cam,
+            &cam,
+            Mat3F64::IDENTITY,
+            Vec3F64::new(-0.1, 0.0, 0.0),
+        );
+        assert!(matches!(
+            result,
+            Err(StereoError::Image(ImageError::InvalidImageShape(
+                TensorError::StorageError(TensorAllocatorError::AllocationFailed(_))
+            )))
+        ));
     }
 
     #[test]

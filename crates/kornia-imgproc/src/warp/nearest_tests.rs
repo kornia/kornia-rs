@@ -343,7 +343,7 @@ mod cuda {
     use cudarc::driver::CudaStream;
 
     use super::*;
-    use crate::cuda::color::test_utils::default_stream;
+    use crate::cuda::color::test_utils::{default_stream, separate_context};
     use crate::warp::{affine::inverse_affine_matrix, perspective::invert_homography};
 
     /// Device vs host for one u8 nearest warp. Both destinations start at 7, so
@@ -409,25 +409,16 @@ mod cuda {
     /// Two contexts on one device: a kernel compiled in one is not valid in the other.
     #[test]
     fn u8_nearest_device_equals_host_in_separate_contexts() {
-        use cudarc::driver::{result, sys, CudaContext};
-
         let primary = default_stream();
-        let device = result::device::get(0).unwrap();
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: the driver symbol has this ABI; device is valid and ownership transfers below.
-        let separate = unsafe {
-            // As in `harris_separate_contexts`: cudarc's safe constructor omits CUDA 13.2.
-            let create = sys::culib().get::<unsafe extern "C" fn(*mut sys::CUcontext, u32, sys::CUdevice) -> sys::CUresult>(b"cuCtxCreate_v2\0").unwrap();
-            create(&mut raw, 0, device).result().unwrap();
-            CudaContext::from_raw_context(0, device, raw).unwrap()
-        };
+        let separate = separate_context();
         let h = [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         for stream in [&primary, &separate.default_stream(), &primary] {
             assert_u8_nearest_pair::<3>(&h, sz(5, 7), sz(9, 6), stream);
         }
     }
 
-    /// 34 kernels in one context, two more than the cache holds, then the first ones again.
+    /// 35 NVRTC kernels in one context (affine C = 1, 3 and 4 are cuda-oxide), three
+    /// more than the cache holds, then the first ones again.
     #[test]
     fn u8_nearest_device_equals_host_past_the_cache_cap() {
         let stream = default_stream();
@@ -437,7 +428,7 @@ mod cuda {
                 $(assert_u8_nearest_pair::<$c>(&h, sz(5, 7), sz(9, 6), &stream);)*
             };
         }
-        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 1 2 3 4);
+        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1 2 3 4);
     }
 
     /// Seeded sweep of small images. Quarter-step coefficients put many

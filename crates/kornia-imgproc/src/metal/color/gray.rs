@@ -1,21 +1,10 @@
 //! Rounded Q14 RGB to grayscale conversion.
 
-use crate::metal::dispatch::metal_err;
+use crate::metal::dispatch::{check_packed, checked_u32, metal_err};
 use kornia_image::{Image, ImageError};
 use kornia_tensor::{MetalArg, MetalContext, MetalKernel};
 
 const SRC: &str = include_str!("gray.metal");
-
-fn check_packed<const C: usize>(img: &Image<u8, C>) -> Result<(), ImageError> {
-    if img.0.shape[2] != C {
-        return Err(ImageError::InvalidChannelShape(img.0.shape[2], C));
-    }
-    if !img.0.is_standard_layout() {
-        return Err(ImageError::ImageDataNotContiguous);
-    }
-    img.0.check_layout()?;
-    Ok(())
-}
 
 pub(crate) fn gray_from_rgb_u8(
     src: &Image<u8, 3>,
@@ -24,8 +13,7 @@ pub(crate) fn gray_from_rgb_u8(
 ) -> Result<(), ImageError> {
     crate::color::kernel_common::check_size(src, dst)?;
     let npixels = src.size().checked_len(1)?;
-    let npixels_u32 =
-        u32::try_from(npixels).map_err(|_| ImageError::Metal("pixel count exceeds u32".into()))?;
+    let npixels_u32 = checked_u32(npixels, "pixel count")?;
     check_packed(src)?;
     check_packed(dst)?;
 

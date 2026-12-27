@@ -252,6 +252,27 @@ fn bench_optical_flow(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("u8_prepare_pair", case.name), |b| {
             b.iter(|| black_box(build_fixed()))
         });
+        if case.dims == [1920, 1080] {
+            let build =
+                |src| LkPyramidU8::new(src, fixed_params.win_size, case.level, true).unwrap();
+            group.bench_function("u8_pyramid_cpu/1080p", |b| b.iter(|| build(&u1)));
+            #[cfg(feature = "cuda")]
+            {
+                let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+                let stream = ctx.new_stream().unwrap();
+                let input = u1.to_cuda(&stream).unwrap();
+                // Exclude upload and first-use compilation. Time completed builds.
+                black_box(build(&input));
+                stream.synchronize().unwrap();
+                group.bench_function("u8_pyramid_cuda/1080p", |b| {
+                    b.iter(|| {
+                        let pyramid = build(&input);
+                        stream.synchronize().unwrap();
+                        pyramid
+                    })
+                });
+            }
+        }
 
         // The existing 200-point, level-3 VGA subpixel arm anchors both sweeps.
         if case.name == "vga_subpixel" {

@@ -251,4 +251,15 @@ impl PySE3F64 {
     fn matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         pose_to_numpy(py, &Pose3d::new(self.0.r.matrix(), self.0.t))
     }
+
+    /// Returns:
+    ///     The inverse transform.
+    fn inverse(&self) -> Self {
+        Self(self.0.inverse())
+    }
+
+    /// a @ b applies b first, then a.
+    fn __matmul__(&self, other: &Self) -> Self {
+        Self(self.0 * other.0)
+    }
 }

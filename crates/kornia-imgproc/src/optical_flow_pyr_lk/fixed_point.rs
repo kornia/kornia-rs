@@ -13,6 +13,9 @@ use crate::pyramid::{pyrdown_c1_u8_strided, reflect_101};
 use kornia_image::{Image, ImageSize};
 use thiserror::Error;
 
+#[cfg(feature = "cuda")]
+mod device;
+
 /// Fractional bits of the bilinear weights.
 pub(super) const W_BITS: i32 = 14;
 const W_ONE: i32 = 1 << W_BITS;
@@ -44,8 +47,14 @@ const DERIV_ROWS_STACK_WIDTH: usize = 2048;
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum PyrLkU8Error {
+    /// A level cannot be constructed or its memory domain is unsupported.
+    #[error(transparent)]
+    Image(#[from] kornia_image::ImageError),
+    /// An empty image has no pixels to reflect into its border.
+    #[error("LK requires a nonempty image")]
+    EmptyImage,
     /// The window size must be odd and at least 3.
-    #[error("invalid LK window size {0}: must be odd and >= 3")]
+    #[error("invalid LK window size {0}: must be odd, >= 3 and fit padded coordinates")]
     InvalidWindowSize(usize),
     /// `max_level` exceeds [`PYR_LK_MAX_LEVEL`].
     #[error("invalid LK max_level {0}: at most {PYR_LK_MAX_LEVEL} is supported")]
@@ -181,7 +190,10 @@ struct Level {
 /// when built with derivatives.
 #[derive(Clone)]
 pub struct LkPyramidU8 {
+    // Exactly one set of levels is populated after a successful build.
     levels: Vec<Level>,
+    #[cfg(feature = "cuda")]
+    device: Vec<device::Level>,
     win_size: usize,
 }
 
@@ -231,6 +243,8 @@ impl WinShape {
 
 impl LkPyramidU8 {
     /// Build the pyramid of `image` for tracking with window `win_size`.
+    /// CUDA images build on their own stream and keep all levels on the GPU.
+    /// Tracking currently requires host pyramids.
     ///
     /// Levels follow OpenCV: each is `ceil(w / 2)` by `ceil(h / 2)` of the one
     /// below, made with the 5x5 Gaussian pyrDown, and the pyramid stops early
@@ -250,7 +264,8 @@ impl LkPyramidU8 {
     ///
     /// # Errors
     ///
-    /// [`PyrLkU8Error::InvalidWindowSize`] or [`PyrLkU8Error::InvalidMaxLevel`].
+    /// Returns an error for an invalid window or level count, an empty image,
+    /// unsupported device geometry, or a CUDA allocation or launch failure.
     pub fn new(
         image: &Image<u8, 1>,
         win_size: usize,
@@ -259,6 +274,8 @@ impl LkPyramidU8 {
     ) -> Result<Self, PyrLkU8Error> {
         let mut pyramid = Self {
             levels: Vec::new(),
+            #[cfg(feature = "cuda")]
+            device: Vec::new(),
             win_size,
         };
         pyramid.rebuild(image, win_size, max_level, with_derivatives)?;
@@ -266,7 +283,7 @@ impl LkPyramidU8 {
     }
 
     /// Rebuild in place for a new frame, reusing the level buffers when the
-    /// geometry is unchanged.
+    /// geometry, backend, stream and derivative selection are unchanged.
     ///
     /// # Arguments
     ///
@@ -286,15 +303,31 @@ impl LkPyramidU8 {
         max_level: usize,
         with_derivatives: bool,
     ) -> Result<(), PyrLkU8Error> {
-        if win_size < 3 || win_size.is_multiple_of(2) {
+        if win_size < 3 || win_size.is_multiple_of(2) || win_size > i32::MAX as usize / 2 - LANES {
             return Err(PyrLkU8Error::InvalidWindowSize(win_size));
         }
         if max_level > PYR_LK_MAX_LEVEL {
             return Err(PyrLkU8Error::InvalidMaxLevel(max_level));
         }
+        if image.cols() == 0 || image.rows() == 0 {
+            return Err(PyrLkU8Error::EmptyImage);
+        }
         let pad = WinShape::new(win_size).pad();
         let (sizes, count) = level_sizes(image.size(), win_size, max_level);
         let sizes = &sizes[..count];
+        #[cfg(feature = "cuda")]
+        {
+            use crate::cuda::dispatch::{single_residency, Residency};
+            if let Residency::Device(exec) = single_residency(image)? {
+                let dst = &mut self.device;
+                let gradients = with_derivatives;
+                exec.run(|s| device::build(dst, s, image, sizes, pad, gradients, false))?;
+                self.levels.clear();
+                self.win_size = win_size;
+                return Ok(());
+            }
+            self.device.clear();
+        }
         let reuse = self.win_size == win_size
             && self.levels.len() == sizes.len()
             && self
@@ -335,6 +368,10 @@ impl LkPyramidU8 {
 
     /// Number of levels (the effective `max_level + 1`).
     pub fn num_levels(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if !self.device.is_empty() {
+            return self.device.len();
+        }
         self.levels.len()
     }
 
@@ -345,6 +382,10 @@ impl LkPyramidU8 {
 
     /// Size of level 0.
     pub fn size(&self) -> ImageSize {
+        #[cfg(feature = "cuda")]
+        if let Some(first) = self.device.first() {
+            return first.size;
+        }
         self.levels.first().map_or(
             ImageSize {
                 width: 0,
@@ -1032,7 +1073,8 @@ fn track_point(
 /// # Errors
 ///
 /// [`PyrLkU8Error`] when the pyramids do not match each other or `params`,
-/// the previous one lacks derivatives, or the initial flow is inconsistent.
+/// either pyramid is on the device, the previous one lacks derivatives, or
+/// the initial flow is inconsistent.
 ///
 /// # Example
 ///
@@ -1091,6 +1133,10 @@ fn check_inputs(
     next_pts_in: Option<&[[f32; 2]]>,
     params: &PyrLKParams,
 ) -> Result<(), PyrLkU8Error> {
+    #[cfg(feature = "cuda")]
+    if !prev.device.is_empty() || !next.device.is_empty() {
+        return Err(kornia_image::ImageError::UnsupportedDevice.into());
+    }
     let same = prev.win_size == next.win_size
         && prev.levels.len() == next.levels.len()
         && prev
@@ -1401,6 +1447,8 @@ mod tests {
     #[test]
     fn lk_u8_rejects_bad_inputs() {
         let f1 = textured(256, 192, 0);
+        assert!(LkPyramidU8::new(&f1, usize::MAX, 0, false).is_err());
+        assert!(LkPyramidU8::new(&textured(0, 1, 0), 3, 0, false).is_err());
         let params = PyrLKParams::default();
         assert!(matches!(
             LkPyramidU8::new(&f1, 20, 3, true),

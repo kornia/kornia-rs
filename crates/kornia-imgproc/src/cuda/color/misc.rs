@@ -173,7 +173,8 @@ extern "C" __global__ void apply_colormap_u8(
 
 static COLORMAP_KERNEL: KernelCell = KernelCell::new();
 
-/// Device-resident packed LUTs, keyed by (colormap, device ordinal).
+/// Device-resident packed LUTs, keyed by colormap and CUDA context (a buffer is
+/// valid in no other).
 type LutCache = Mutex<HashMap<(ColormapType, usize), Arc<CudaSlice<u32>>>>;
 static LUT_CACHE: OnceLock<LutCache> = OnceLock::new();
 
@@ -181,7 +182,7 @@ fn device_lut(
     stream: &Arc<CudaStream>,
     colormap: ColormapType,
 ) -> Result<Arc<CudaSlice<u32>>, CudaColorError> {
-    let key = (colormap, stream.context().ordinal());
+    let key = (colormap, stream.context().cu_ctx() as usize);
     let mut cache = LUT_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -200,6 +201,11 @@ fn device_lut(
             .clone_htod(&packed)
             .map_err(|e| CudaColorError::Cuda(e.to_string()))?,
     );
+    if cache.len() >= 32 {
+        // A LUT keeps its context alive: evict one so dropped contexts are released.
+        let old = cache.keys().next().copied();
+        old.and_then(|old| cache.remove(&old));
+    }
     cache.insert(key, dev.clone());
     Ok(dev)
 }

@@ -8972,6 +8972,7 @@ dependencies = [
  "minijinja",
  "num2words",
  "rand 0.10.5",
+ "safetensors",
  "serde",
  "serde_json",
  "tempfile",

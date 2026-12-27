@@ -8,10 +8,12 @@
 mod color;
 mod enhance;
 mod flip;
+mod lk;
 mod tsdf;
 // Shared TSDF math, also the host lib's `tsdf_core`.
 mod tsdf_core;
 mod tsdf_ops;
+mod warp;
 
 /// PTX-only crate: `main` exists so the codegen backend has a binary to compile.
 fn main() {

@@ -20,6 +20,7 @@ mod ccl;
 mod color;
 mod color_space;
 mod contours;
+mod correlative;
 mod cpu;
 mod crop;
 mod cuda_ext;
@@ -38,6 +39,7 @@ mod icp;
 mod image;
 mod io;
 mod lidar;
+mod lidar_odometry;
 mod morphology;
 mod normalize;
 mod orb;
@@ -648,6 +650,21 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<lidar::PyScan>()?;
     k3d_mod.add_class::<lidar::PyLaserScan>()?;
     k3d_mod.add_function(wrap_pyfunction!(lidar::constant_velocity, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar_odometry::first_per_voxel, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar_odometry::align_to_map, &k3d_mod)?)?;
+    k3d_mod.add_class::<lidar_odometry::PyVoxelPointMap>()?;
+    k3d_mod.add_class::<lidar_odometry::PyMapIcpParams>()?;
+    k3d_mod.add_class::<lidar_odometry::PyMapIcpResult>()?;
+    k3d_mod.add_class::<lidar_odometry::PyAdaptiveThreshold>()?;
+    k3d_mod.add(
+        "CorrelativeError",
+        py.get_type::<correlative::CorrelativeError>(),
+    )?;
+    k3d_mod.add_class::<correlative::PyLikelihoodGrid2d>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeParams>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeResult>()?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::correlative_match, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::facing_points, &k3d_mod)?)?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;
@@ -709,11 +726,13 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let modules =
         unsafe { pyo3::Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
     for (name, submod) in [
+        ("kornia_rs.algebra", &algebra_mod),
         ("kornia_rs.image", &image_mod),
         ("kornia_rs.io", &io_mod),
         ("kornia_rs.imgproc", &imgproc_mod),
         ("kornia_rs.k3d", &k3d_mod),
         ("kornia_rs.apriltag", &apriltag_mod),
+        ("kornia_rs.apriltag.family", &apriltag_family_mod),
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),
         ("kornia_rs.features", &features_mod),
