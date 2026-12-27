@@ -93,6 +93,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_meshgrids_preserve_shape_without_calling_the_callback() -> Result<(), TensorError> {
+        for (cols, rows) in [(0, 3), (3, 0), (0, 0)] {
+            let (x, y) = meshgrid_from_fn::<f32>(cols, rows, |_, _| unreachable!())?;
+            for plane in [x, y] {
+                assert_eq!(plane.shape, [rows, cols]);
+                assert!(plane.as_slice().is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn impossible_meshgrid_returns_allocation_failure() {
         // The element count fits for one row and overflows for two.
         for rows in [1, 2] {
