@@ -2,3 +2,4 @@
 
 pub(crate) mod color;
 pub(crate) mod dispatch;
+pub(crate) mod warp;
