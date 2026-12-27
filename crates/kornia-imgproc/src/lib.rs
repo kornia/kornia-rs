@@ -7,6 +7,7 @@
 //!   it every CPU kernel runs on the calling thread, computes the same result,
 //!   and rayon leaves the dependency tree. With `cuda`, device-resident images
 //!   still run on the GPU.
+//! - `metal` (Apple targets): run `color::gray_from_rgb` on Metal-backed `u8` images.
 
 // New in Rust 1.98; moving to `as_chunks` is a separate change.
 #![allow(clippy::chunks_exact_to_as_chunks)]
@@ -29,6 +30,24 @@ macro_rules! __try_device {
 }
 /// One-line residency arm (see [`__try_device`]).
 pub(crate) use crate::__try_device as try_device;
+
+/// Dispatch a Metal pair and let host pairs continue to the CPU path.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __try_metal {
+    ($src:expr, $dst:expr, |$ctx:ident| $body:expr) => {
+        #[cfg(all(feature = "metal", target_vendor = "apple"))]
+        if let $crate::metal::dispatch::Residency::Metal($ctx) =
+            $crate::metal::dispatch::pair_residency($src, $dst)?
+        {
+            return $body;
+        }
+    };
+}
+pub(crate) use crate::__try_metal as try_metal;
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub(crate) mod metal;
 
 /// image undistortion module.
 pub mod calibration;
