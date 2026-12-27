@@ -456,8 +456,8 @@ fn main() {
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     for case in CASES {
-        // On a base without the kernel, `horizontal_flip` only has a CPU path.
-        if case.op.starts_with("horizontal_flip") && !ENTRIES.contains(&case.op) {
+        // On a base without the kernel, a flip only has a CPU path.
+        if case.op.contains("_flip_") && !ENTRIES.iter().any(|e| case.op.starts_with(e)) {
             continue;
         }
         let (w, h) = case.size;
