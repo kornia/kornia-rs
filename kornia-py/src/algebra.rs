@@ -412,9 +412,9 @@ impl PySO3F64 {
     }
 
     /// Returns:
-    ///     The equivalent 3×3 rotation matrix.
-    fn matrix(&self) -> PyMat3F64 {
-        PyMat3F64(self.0.matrix())
+    ///     A new C-contiguous (3, 3) float64 NumPy rotation matrix.
+    fn matrix<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        mat3_cols_to_py(py, self.0.matrix().to_cols_array())
     }
 
     /// Returns:

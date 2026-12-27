@@ -446,7 +446,7 @@ def test_so3_identity_and_difficult_log_roundtrips():
     SO3F64 = kornia_rs.algebra.SO3F64
     Vec3F64 = kornia_rs.algebra.Vec3F64
 
-    np.testing.assert_array_equal(SO3F64.identity().matrix().as_numpy(), np.eye(3))
+    np.testing.assert_array_equal(SO3F64.identity().matrix(), np.eye(3))
     np.testing.assert_array_equal(SO3F64.identity().log().as_numpy(), np.zeros(3))
 
     for axis_angle in (
@@ -458,8 +458,8 @@ def test_so3_identity_and_difficult_log_roundtrips():
         rotation = SO3F64.exp(Vec3F64(*axis_angle))
         roundtrip = SO3F64.exp(rotation.log())
         np.testing.assert_allclose(
-            roundtrip.matrix().as_numpy(),
-            rotation.matrix().as_numpy(),
+            roundtrip.matrix(),
+            rotation.matrix(),
             rtol=0,
             atol=1e-12,
         )
@@ -471,12 +471,15 @@ def test_so3_matrix_quaternion_composition_and_vector():
     q_xyzw = _distinct_unit_quat_xyzw(np.float64)
     quaternion = kornia_rs.algebra.QuatF64.from_numpy(q_xyzw)
     a = SO3F64.from_quaternion(quaternion)
-    a_mat = a.matrix().as_numpy()
+    a_mat = a.matrix()
+    assert isinstance(a_mat, np.ndarray)
+    assert a_mat.shape == (3, 3)
+    assert a_mat.dtype == np.float64
     np.testing.assert_allclose(
         a_mat, quaternion.to_matrix().as_numpy(), rtol=0, atol=1e-12
     )
     np.testing.assert_allclose(
-        SO3F64.from_matrix(a_mat).matrix().as_numpy(),
+        SO3F64.from_matrix(a.matrix()).matrix(),
         a_mat,
         rtol=0,
         atol=1e-12,
@@ -487,13 +490,13 @@ def test_so3_matrix_quaternion_composition_and_vector():
     assert isinstance(a @ b, SO3F64)
     assert isinstance(a @ v, Vec3F64)
     np.testing.assert_allclose(
-        (a @ b).matrix().as_numpy(), a_mat @ b.matrix().as_numpy(), rtol=0, atol=1e-12
+        (a @ b).matrix(), a_mat @ b.matrix(), rtol=0, atol=1e-12
     )
     np.testing.assert_allclose(
         (a @ v).as_numpy(), a_mat @ v.as_numpy(), rtol=0, atol=1e-12
     )
     np.testing.assert_allclose(
-        (a @ a.inverse()).matrix().as_numpy(), np.eye(3), rtol=0, atol=1e-12
+        (a @ a.inverse()).matrix(), np.eye(3), rtol=0, atol=1e-12
     )
 
 
