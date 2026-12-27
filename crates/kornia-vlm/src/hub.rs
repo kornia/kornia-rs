@@ -90,6 +90,53 @@ pub(crate) fn snapshot_commit(path: &Path) -> Option<&str> {
     dir.file_name()?.to_str().filter(|_| is_snapshot)
 }
 
+/// Serves `/owner/name/resolve/<revision>/<file>` from `repo/<commit>/<file>` on a local port,
+/// where `commits` maps a revision to its commit. Returns the endpoint and the requested paths.
+#[cfg(test)]
+pub(crate) fn mock_hub(
+    repo: PathBuf,
+    commits: Vec<(&'static str, &'static str)>,
+) -> std::io::Result<(String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let mut parts = request.split(' ');
+            let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+            let path = path.trim_start_matches("/owner/name/resolve/");
+            log.lock().unwrap().push(path.to_string());
+            let (revision, file) = path.split_once('/').unwrap();
+            let found = commits.iter().find(|(r, _)| *r == revision);
+            let commit = found.map_or("", |(_, commit)| *commit);
+            let (status, body) = match std::fs::read(repo.join(commit).join(file)) {
+                Ok(body) => ("200 OK", body),
+                Err(_) => ("404 Not Found", Vec::new()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nX-Repo-Commit: {commit}\r\nETag: \"{commit}-{}\"\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                file.replace('/', "-"),
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            if method == "GET" {
+                stream.write_all(&body).unwrap();
+            }
+        }
+    });
+    Ok((endpoint, requests))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
