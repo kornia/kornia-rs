@@ -3,18 +3,19 @@
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
 //! The budget group compares Auto with full refinement on a larger scene. The
+//! analytic refine group times the single-camera and rig entry points on the same scenes. The
 //! rig groups time generalized P3P against the lifted AP3P on a three-camera rig.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use kornia_3d::camera::Ray;
+use kornia_3d::camera::{PinholeCamera, Ray};
 use kornia_3d::pnp::rig::{ap3p_lifted, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
-    solve_pnp_ransac, up2p::solve_up2p_multi, EPnPParams, LMRefineParams, PnPMethod, RansacParams,
-    UP2PParams,
+    refine_pose_lm_analytic, refine_rig_pose_lm_analytic, solve_pnp_ransac, up2p::solve_up2p_multi,
+    EPnPParams, LMRefineParams, PnPMethod, RansacParams, RigObservation, UP2PParams,
 };
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32, SO3F64};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32, SO3F64};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
     CameraIntrinsic,
@@ -186,6 +187,58 @@ fn bench_refine_pose_lm(c: &mut Criterion) {
             "{name}, {n} points: RMSE {rmse:?} px"
         );
         group.bench_function(BenchmarkId::new(name, n), |bench| bench.iter(refine));
+    }
+    group.finish();
+}
+
+/// Time `refine_pose_lm_analytic` and `refine_rig_pose_lm_analytic` (one camera, no extrinsic) on
+/// the same scenes, from the start of [`bench_refine_pose_lm`]; Huber with 25 % outliers.
+fn bench_refine_analytic(c: &mut Criterion) {
+    let mut group = c.benchmark_group("refine_pose_lm_analytic");
+    let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
+    let translation = Vec3AF32::new(0.22, -0.12, 4.03);
+    let start = Pose3d::new(Mat3F64::from(rotation), Vec3F64::from(translation));
+    let camera = PinholeCamera {
+        fx: 800.0,
+        fy: 800.0,
+        cx: 640.0,
+        cy: 480.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let l2 = LMRefineParams::default();
+    let huber = LMRefineParams {
+        robust: RobustKernelKind::Huber,
+        robust_scale_sq: (RansacParams::default().threshold as f32).powi(2),
+        ..l2.clone()
+    };
+    for (name, n, inliers, params) in [
+        ("l2", 20, 1.0, &l2),
+        ("l2", 200, 1.0, &l2),
+        ("l2", 1000, 1.0, &l2),
+        ("huber", 200, 0.75, &huber),
+    ] {
+        let (world, image, k) = scene(n, inliers, false, 7);
+        let mono =
+            || refine_pose_lm_analytic(&world, &image, &k, &rotation, &translation, params, false);
+        group.bench_function(BenchmarkId::new(format!("mono_{name}"), n), |b| {
+            b.iter(mono)
+        });
+        let rig: Vec<RigObservation> = world
+            .iter()
+            .zip(&image)
+            .map(|(p, uv)| RigObservation {
+                point_world: Vec3F64::from(*p),
+                pixel: [uv.x.into(), uv.y.into()],
+                camera: &camera,
+                camera_from_primary: None,
+            })
+            .collect();
+        group.bench_function(BenchmarkId::new(format!("rig_{name}"), n), |b| {
+            b.iter(|| refine_rig_pose_lm_analytic(&rig, &start, params, false))
+        });
     }
     group.finish();
 }
@@ -387,8 +440,10 @@ criterion_group!(
     bench_auto_refit,
     bench_epnp,
     bench_refine_pose_lm,
+    bench_refine_analytic,
     bench_three_point,
     bench_two_point,
     bench_rig
 );
+
 criterion_main!(benches);

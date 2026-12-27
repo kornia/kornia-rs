@@ -33,6 +33,9 @@ use kornia_algebra::{
 const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-10;
 const LAMBDA_MAX: f64 = 1e10;
+/// Largest [`Pose3d::rotation_defect`] of an accepted `camera_from_primary`: room
+/// for a rotation built from an `f32` quaternion, far below any real scale.
+const EXTRINSIC_ROTATION_TOLERANCE: f64 = 1e-5;
 
 /// The robust kernel and squared scale `params` select, or `None` for an
 /// unsupported kernel or invalid scale.
@@ -519,10 +522,12 @@ pub struct RigObservation<'a> {
     pub point_world: Vec3F64,
     /// The undistorted pixel `[u, v]` the camera observed the point at.
     pub pixel: [f64; 2],
-    /// The observing camera; only `fx`, `fy`, `cx` and `cy` are read.
+    /// The observing camera; only `fx`, `fy`, `cx` and `cy` are read. Its
+    /// distortion coefficients are ignored: `pixel` must already be undistorted.
     pub camera: &'a PinholeCamera,
     /// The rigid primary-to-camera transform `T_cp` of the observing camera
-    /// (`p_c = R_cp p_p + t_cp`), or `None` for the primary camera itself.
+    /// (`p_c = R_cp p_p + t_cp`), or `None` for the primary camera itself. It is
+    /// used as given, so its rotation must be a proper rotation.
     pub camera_from_primary: Option<&'a Pose3d>,
 }
 
@@ -567,9 +572,10 @@ pub struct RigRefineResult {
 /// # Errors
 ///
 /// Returns [`PnPError::InsufficientCorrespondences`] for fewer than 3
-/// observations, [`PnPError::InvalidInput`] if a world point, a pixel, an
-/// observing camera's `fx`, `fy`, `cx`, `cy`, a `camera_from_primary` or the
-/// initial pose is not finite, or if the robust kernel or scale fails
+/// observations, [`PnPError::InvalidInput`] if a `point_world`, a `pixel`, an
+/// observing camera's `fx`, `fy`, `cx`, `cy` or the initial pose is not finite,
+/// if a `camera_from_primary` is not finite, has a determinant that is not positive
+/// or a [`Pose3d::rotation_defect`] above `1e-5`, or if the robust kernel or scale fails
 /// [`refine_pose_lm_analytic_supports`], [`PnPError::CheiralityCheckFailed`] if
 /// a point is not in front of its camera at the initial pose, and
 /// [`PnPError::SvdFailed`] if a damped system is not positive definite.
@@ -626,21 +632,27 @@ pub fn refine_rig_pose_lm_analytic(
     }
     let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
     let pose_is_finite = |p: &Pose3d| p.rotation.is_finite() && finite(&p.translation.to_array());
+    // A non-finite rotation has an infinite defect.
+    let rigid = |p: &Pose3d| {
+        finite(&p.translation.to_array())
+            && p.rotation_defect() <= EXTRINSIC_ROTATION_TOLERANCE
+            && p.rotation.determinant() > 0.0
+    };
     for (i, o) in observations.iter().enumerate() {
         let c = o.camera;
-        let field = if !finite(&o.point_world.to_array()) {
-            "world point"
+        let problem = if !finite(&o.point_world.to_array()) {
+            "point_world is not finite"
         } else if !finite(&o.pixel) {
-            "image point"
+            "pixel is not finite"
         } else if !finite(&[c.fx, c.fy, c.cx, c.cy]) {
-            "camera"
-        } else if !o.camera_from_primary.is_none_or(pose_is_finite) {
-            "camera_from_primary"
+            "camera has a non-finite fx, fy, cx or cy"
+        } else if !o.camera_from_primary.is_none_or(rigid) {
+            "camera_from_primary is not a finite rigid transform"
         } else {
             continue;
         };
         return Err(PnPError::InvalidInput(format!(
-            "the {field} of observation {i} is not finite"
+            "observation {i}: {problem}"
         )));
     }
     if !pose_is_finite(initial) {
@@ -1727,6 +1739,58 @@ mod tests {
         Ok(())
     }
 
+    /// A generalized camera: each observation has its own intrinsics.
+    #[test]
+    fn recovers_the_pose_with_different_intrinsics_per_observation() -> Result<(), PnPError> {
+        let primary = rig_camera();
+        let side = PinholeCamera {
+            fx: 610.0,
+            fy: 590.0,
+            cx: 300.0,
+            cy: 260.0,
+            ..primary
+        };
+        let side_from_primary =
+            Pose3d::new(rotation([0.0, 0.5, 0.0]), Vec3F64::new(-0.12, 0.0, 0.0));
+        let truth = Pose3d::new(
+            rotation([0.02, -0.03, 0.01]),
+            Vec3F64::new(0.05, -0.02, 0.1),
+        );
+        let (world, _, _, _) = scene(false);
+        let observations: Vec<RigObservation> = world
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (camera, extrinsic) = if i % 2 == 0 {
+                    (&primary, None)
+                } else {
+                    (&side, Some(&side_from_primary))
+                };
+                let point_world = Vec3F64::from(*p);
+                let p_primary = truth.transform_point(&point_world);
+                let pc = extrinsic.map_or(p_primary, |e| e.transform_point(&p_primary));
+                RigObservation {
+                    point_world,
+                    pixel: [
+                        camera.fx * pc.x / pc.z + camera.cx,
+                        camera.fy * pc.y / pc.z + camera.cy,
+                    ],
+                    camera,
+                    camera_from_primary: extrinsic,
+                }
+            })
+            .collect();
+        let start = Pose3d::new(rotation([0.05, 0.02, -0.04]), Vec3F64::new(0.1, 0.03, 0.0));
+        let refined =
+            refine_rig_pose_lm_analytic(&observations, &start, &LMRefineParams::default(), false)?;
+        assert!(refined.converged);
+        let pose = refined.pose;
+        assert!((pose.translation - truth.translation).length() < 1e-6);
+        let dr = SO3F64::from_matrix(&(pose.rotation * truth.rotation.transpose())).log();
+        assert!(dr.length() < 1e-8, "{:e} rad", dr.length());
+        Ok(())
+    }
+
     #[test]
     fn invalid_rig_input_is_refused() {
         let camera = rig_camera();
@@ -1761,12 +1825,31 @@ mod tests {
         bad[4].camera = &nan_camera;
         bad[5].pixel[1] = f64::NAN;
         bad[6].camera_from_primary = Some(&broken);
-        // The first non-finite observation is reported.
+        // A scaled rotation is not rigid.
+        let scaled = Pose3d::new(Mat3F64::IDENTITY * 1.001, Vec3F64::ZERO);
+        let mirrored = Pose3d::new(
+            Mat3F64::from_diagonal(Vec3F64::new(1.0, 1.0, -1.0)),
+            Vec3F64::ZERO,
+        );
+        bad[7].camera_from_primary = Some(&scaled);
+        bad[8].camera_from_primary = Some(&mirrored);
+        // The first invalid observation is reported.
         for (first, message) in [
-            (3, "the world point of observation 3 is not finite"),
-            (4, "the camera of observation 4 is not finite"),
-            (5, "the image point of observation 5 is not finite"),
-            (6, "the camera_from_primary of observation 6 is not finite"),
+            (3, "observation 3: point_world is not finite"),
+            (4, "observation 4: camera has a non-finite fx, fy, cx or cy"),
+            (5, "observation 5: pixel is not finite"),
+            (
+                6,
+                "observation 6: camera_from_primary is not a finite rigid transform",
+            ),
+            (
+                7,
+                "observation 7: camera_from_primary is not a finite rigid transform",
+            ),
+            (
+                8,
+                "observation 8: camera_from_primary is not a finite rigid transform",
+            ),
         ] {
             let mut tail = observations[..first].to_vec();
             tail.extend_from_slice(&bad[first..]);
