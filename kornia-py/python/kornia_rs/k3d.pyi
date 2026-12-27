@@ -20,12 +20,13 @@ Each polished model is returned unless it keeps too few inliers.
 ``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
 """
 
-from typing import Any, Literal, Optional, Sequence, overload
+from typing import Any, Callable, Literal, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
 
 
+from .algebra import SE3F64
 from .cuda import Stream
 
 def __getattr__(name: str) -> Any: ...
@@ -575,6 +576,49 @@ def solve_pnp_ransac_normalized(
     higher_is_better: Optional[bool] = None,
     return_stats: bool,
 ) -> _PnPResult | _PnPWithStats: ...
+
+class LidarError(ValueError):
+    """Scan data does not fit together."""
+
+class Scan:
+    """One lidar sweep: points with a capture time each. Immutable; the
+    arrays it returns are read-only views."""
+
+    def __init__(
+        self,
+        points: npt.NDArray[np.float64],
+        times: npt.NDArray[np.float64],
+        intensities: Optional[npt.NDArray[np.float32]] = None,
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    @property
+    def points(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def times(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def intensities(self) -> Optional[npt.NDArray[np.float32]]: ...
+    @property
+    def time_span(self) -> Optional[tuple[float, float]]: ...
+    def deskew(self, t_ref: float, pose_at: Callable[[float], SE3F64]) -> Scan: ...
+    def deskew_constant_velocity(
+        self,
+        delta: SE3F64,
+        duration: float,
+        t_ref: float,
+        *,
+        min_range: float = 0.0,
+        max_range: float = ...,
+    ) -> Scan: ...
+    def deskew_first_per_voxel(
+        self,
+        delta: SE3F64,
+        duration: float,
+        t_ref: float,
+        voxel_size: float,
+        *,
+        min_range: float = 0.0,
+        max_range: float = ...,
+    ) -> npt.NDArray[np.float64]: ...
 
 class TsdfVolume:
     """Sparse TSDF volume (8^3 voxel blocks) fused from pinhole depth images.
