@@ -272,3 +272,14 @@ def test_se3_from_matrix_rejects(cell, value):
     matrix[cell] = value
     with pytest.raises(ValueError):
         kornia_rs.algebra.SE3F64.from_matrix(matrix)
+
+
+def test_se3_product_and_inverse():
+    SE3F64 = kornia_rs.algebra.SE3F64
+    a = SE3F64.from_array(SE3_VALUES)
+    b = SE3F64.from_array([0.6, 0.0, 0.0, 0.8, 0.5, 0.25, -4.0])
+    np.testing.assert_allclose((a @ b).matrix(), a.matrix() @ b.matrix(), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(a.inverse().matrix(), np.linalg.inv(a.matrix()), rtol=0, atol=1e-14)
+    for wrong in (2.0, kornia_rs.algebra.Vec3F64(1.0, 2.0, 3.0)):
+        with pytest.raises(TypeError):
+            a @ wrong
