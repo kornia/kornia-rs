@@ -76,6 +76,70 @@ class Mat3F64:
     def __matmul__(self, other: Vec3F64) -> Vec3F64: ...
 
 
+class QuatF32:
+    """Immutable unit float32 quaternion stored in ``[x, y, z, w]`` order."""
+
+    @staticmethod
+    def identity() -> "QuatF32": ...
+
+    @staticmethod
+    def from_xyzw(x: float, y: float, z: float, w: float) -> "QuatF32": ...
+
+    @staticmethod
+    def from_wxyz(w: float, x: float, y: float, z: float) -> "QuatF32":
+        """Build from ``(w, x, y, z)``; stored and returned by ``as_numpy()`` in ``[x, y, z, w]`` order."""
+        ...
+
+    @staticmethod
+    def from_numpy(values: npt.NDArray[np.float32]) -> "QuatF32":
+        """Build from a ``(4,)`` float32 array in ``[x, y, z, w]`` order (must be unit length within ``1e-6``)."""
+        ...
+
+    def as_numpy(self) -> npt.NDArray[np.float32]:
+        """Return a new C-contiguous ``(4,)`` float32 array in ``[x, y, z, w]`` order."""
+        ...
+
+    def inverse(self) -> "QuatF32": ...
+    def to_matrix(self) -> Mat3F32: ...
+
+    @overload
+    def __matmul__(self, other: "QuatF32") -> "QuatF32": ...
+    @overload
+    def __matmul__(self, other: Vec3F32) -> Vec3F32: ...
+
+
+class QuatF64:
+    """Immutable unit float64 quaternion stored in ``[x, y, z, w]`` order."""
+
+    @staticmethod
+    def identity() -> "QuatF64": ...
+
+    @staticmethod
+    def from_xyzw(x: float, y: float, z: float, w: float) -> "QuatF64": ...
+
+    @staticmethod
+    def from_wxyz(w: float, x: float, y: float, z: float) -> "QuatF64":
+        """Build from ``(w, x, y, z)``; stored and returned by ``as_numpy()`` in ``[x, y, z, w]`` order."""
+        ...
+
+    @staticmethod
+    def from_numpy(values: npt.NDArray[np.float64]) -> "QuatF64":
+        """Build from a ``(4,)`` float64 array in ``[x, y, z, w]`` order (must be unit length within ``1e-6``)."""
+        ...
+
+    def as_numpy(self) -> npt.NDArray[np.float64]:
+        """Return a new C-contiguous ``(4,)`` float64 array in ``[x, y, z, w]`` order."""
+        ...
+
+    def inverse(self) -> "QuatF64": ...
+    def to_matrix(self) -> Mat3F64: ...
+
+    @overload
+    def __matmul__(self, other: "QuatF64") -> "QuatF64": ...
+    @overload
+    def __matmul__(self, other: Vec3F64) -> Vec3F64: ...
+
+
 class SE3F64:
     @staticmethod
     def identity() -> "SE3F64": ...
