@@ -2,9 +2,9 @@
 //! matches, scored against motion-capture poses.
 //!
 //! It reads recordings of the TUM rolling-shutter visual-inertial dataset
-//! (TUM-RSVI), whose second camera has a global shutter. That camera and the
-//! reference poses give a map, the rolling-shutter images are matched with it
-//! (`images.rs`). The recordings are 1 to 4 GB each:
+//! (TUM-RSVI). The images of its global-shutter camera (`cam0`) and the
+//! reference poses give a map, and the images of its rolling-shutter camera
+//! (`cam1`) are matched with it (`images.rs`). The recordings are 1 to 4 GB each:
 //!
 //! ```sh
 //! curl -O https://cdn3.vision.in.tum.de/rolling/exported/euroc/dataset-seq1.tar

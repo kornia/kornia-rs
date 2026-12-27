@@ -301,8 +301,12 @@ fn from_rows(rows: [[f64; 4]; 3]) -> SE3F64 {
     SE3F64::new(SO3F64::from_matrix(&rotation), column(3))
 }
 
-/// The reference pose at a time between two of `poses`.
+/// The reference pose at a time from the first to the last of `poses`.
 fn pose_at(poses: &[(f64, SE3F64)], time: f64) -> Option<SE3F64> {
+    let (last, pose) = poses.last()?;
+    if time == *last {
+        return Some(*pose);
+    }
     let i = poses.partition_point(|(t, _)| *t <= time);
     let ((t0, a), (t1, b)) = (poses.get(i.checked_sub(1)?)?, poses.get(i)?);
     let s = (time - t0) / (t1 - t0);

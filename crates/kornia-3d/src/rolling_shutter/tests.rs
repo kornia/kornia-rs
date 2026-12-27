@@ -231,6 +231,23 @@ fn non_finite_times_and_rotations_give_nan() -> Result<(), RollingShutterError> 
 }
 
 #[test]
+fn non_finite_times_give_nan_for_a_constant_rotation() -> Result<(), RollingShutterError> {
+    let still = |_| SO3F64::IDENTITY;
+    let points = [Vec2F32::new(0.1, 0.2); 4];
+    let mut out = [Vec2F32::ZERO; 4];
+    let times = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0];
+    derotate_normalized(&points, &times, 0.0, still, &mut out)?;
+    assert!(out[..3].iter().all(|p| p.x.is_nan() && p.y.is_nan()));
+    assert_eq!(out[3], points[3]);
+
+    for t_ref in [f64::NAN, f64::INFINITY] {
+        derotate_normalized(&points, &[0.1; 4], t_ref, still, &mut out)?;
+        assert!(out.iter().all(|p| p.x.is_nan() && p.y.is_nan()));
+    }
+    Ok(())
+}
+
+#[test]
 fn lengths_are_checked_before_writing() {
     let points = [Vec2F32::new(0.1, 0.2); 3];
     let mut out = [Vec2F32::ZERO; 3];

@@ -261,15 +261,19 @@ where
     check_len("times", times.len(), normalized_image.len())?;
     check_len("derotated", derotated.len(), normalized_image.len())?;
     let to_ref = motion_to(t_ref, |t| SE3F64::new(rotation_at(t), Vec3F64::ZERO));
+    let nan = Vec2F32::new(f32::NAN, f32::NAN);
     for ((p, &t), out) in normalized_image.iter().zip(times).zip(derotated) {
         *out = if t == t_ref {
             *p
+        } else if !t.is_finite() || !t_ref.is_finite() {
+            // `rotation_at` need not pass a bad time on.
+            nan
         } else {
             let b = to_ref(t).r * Vec3F64::new(p.x.into(), p.y.into(), 1.0);
             if b.z > 0.0 {
                 Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32)
             } else {
-                Vec2F32::new(f32::NAN, f32::NAN)
+                nan
             }
         };
     }
