@@ -20,6 +20,7 @@ mod ccl;
 mod color;
 mod color_space;
 mod contours;
+mod correlative;
 mod cpu;
 mod crop;
 mod cuda_ext;
@@ -655,6 +656,15 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_class::<lidar_odometry::PyMapIcpParams>()?;
     k3d_mod.add_class::<lidar_odometry::PyMapIcpResult>()?;
     k3d_mod.add_class::<lidar_odometry::PyAdaptiveThreshold>()?;
+    k3d_mod.add(
+        "CorrelativeError",
+        py.get_type::<correlative::CorrelativeError>(),
+    )?;
+    k3d_mod.add_class::<correlative::PyLikelihoodGrid2d>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeParams>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeResult>()?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::correlative_match, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::facing_points, &k3d_mod)?)?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;
