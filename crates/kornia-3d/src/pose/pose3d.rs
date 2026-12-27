@@ -163,8 +163,7 @@ impl Pose3d {
 
     /// Whether the pose is finite with an orthonormal, `det > 0` rotation: a finite
     /// translation, a [`Pose3d::rotation_defect`] of at most `1e-5` (a non-finite
-    /// rotation has an infinite defect) and a positive determinant. The rule the TSDF
-    /// volumes and the rig pose refine accept a transform under.
+    /// rotation has an infinite defect) and a positive determinant.
     pub(crate) fn is_rigid(&self) -> bool {
         let t = self.translation;
         let finite_t = t.x.is_finite() && t.y.is_finite() && t.z.is_finite();

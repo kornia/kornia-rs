@@ -191,8 +191,56 @@ fn bench_refine_pose_lm(c: &mut Criterion) {
     group.finish();
 }
 
-/// Time `refine_pose_lm_analytic` and `refine_rig_pose_lm_analytic` (one camera, no extrinsic) on
-/// the same scenes, from the start of [`bench_refine_pose_lm`]; Huber with 25 % outliers.
+/// The allocation test's second camera: turned 0.5 rad about y and 12 cm to the side.
+fn side_from_primary() -> Pose3d {
+    Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.5, 0.0)).matrix(),
+        Vec3F64::new(-0.12, 0.0, 0.0),
+    )
+}
+
+/// `scene`'s matches as rig observations of `camera` (f = 800 px, c = (640, 480)). With `side`,
+/// every second one is seen through it instead, with the same pixel offset from its projection.
+fn rig_observations<'a>(
+    world: &[Vec3AF32],
+    image: &[Vec2F32],
+    camera: &'a PinholeCamera,
+    side: Option<&'a Pose3d>,
+) -> Vec<RigObservation<'a>> {
+    // The pose `scene` projects through.
+    let truth = Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.0, 12f64.to_radians(), 0.0)).matrix(),
+        Vec3F64::new(0.2, -0.1, 4.0),
+    );
+    let pixel = |p: Vec3F64| [800.0 * p.x / p.z + 640.0, 800.0 * p.y / p.z + 480.0];
+    world
+        .iter()
+        .zip(image)
+        .enumerate()
+        .map(|(i, (p, uv))| {
+            let point_world = Vec3F64::from(*p);
+            let mut pixel_seen = [uv.x.into(), uv.y.into()];
+            let extrinsic = side.filter(|_| i % 2 == 1);
+            if let Some(e) = extrinsic {
+                let p_primary = truth.transform_point(&point_world);
+                let (seen, primary) = (pixel(e.transform_point(&p_primary)), pixel(p_primary));
+                pixel_seen = [0, 1].map(|a| seen[a] + pixel_seen[a] - primary[a]);
+            }
+            RigObservation {
+                point_world,
+                pixel: pixel_seen,
+                camera,
+                camera_from_primary: extrinsic,
+            }
+        })
+        .collect()
+}
+
+/// Time `refine_pose_lm_analytic` and `refine_rig_pose_lm_analytic` on the same scenes, from the
+/// start of [`bench_refine_pose_lm`]: one camera (`mono_*`, `rig_*`), and two cameras
+/// (`rig_two_camera_*`, every second observation seen through the allocation test's extrinsic,
+/// with the same pixel noise). Huber has 25 % outliers. With `KORNIA_REFINE_OBSERVATIONS` set,
+/// writes the observations, start and refined poses for `bench_poselib_refine.py`.
 fn bench_refine_analytic(c: &mut Criterion) {
     let mut group = c.benchmark_group("refine_pose_lm_analytic");
     let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
@@ -208,45 +256,83 @@ fn bench_refine_analytic(c: &mut Criterion) {
         p1: 0.0,
         p2: 0.0,
     };
+    let side_from_primary = side_from_primary();
+    let pose_text = |p: &Pose3d| {
+        let values = [
+            p.rotation.transpose().to_cols_array().to_vec(),
+            p.translation.to_array().to_vec(),
+        ];
+        values
+            .concat()
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut dump = format!(
+        "camera 800 800 640 480\nside_from_primary {}\n",
+        pose_text(&side_from_primary)
+    );
     let l2 = LMRefineParams::default();
     let huber = LMRefineParams {
         robust: RobustKernelKind::Huber,
         robust_scale_sq: (RansacParams::default().threshold as f32).powi(2),
         ..l2.clone()
     };
-    for (name, n, inliers, params) in [
-        ("l2", 20, 1.0, &l2),
-        ("l2", 200, 1.0, &l2),
-        ("l2", 1000, 1.0, &l2),
-        ("huber", 200, 0.75, &huber),
+    for (name, n, inliers, params, two_cameras) in [
+        ("l2", 20, 1.0, &l2, false),
+        ("l2", 200, 1.0, &l2, false),
+        ("l2", 1000, 1.0, &l2, false),
+        ("huber", 200, 0.75, &huber, false),
+        ("l2", 200, 1.0, &l2, true),
+        ("huber", 200, 0.75, &huber, true),
     ] {
         let (world, image, k) = scene(n, inliers, false, 7);
-        let mono =
-            || refine_pose_lm_analytic(&world, &image, &k, &rotation, &translation, params, false);
-        assert!(
-            mono().is_ok_and(|r| r.converged == Some(true)),
-            "mono {name}/{n}"
-        );
-        group.bench_function(BenchmarkId::new(format!("mono_{name}"), n), |b| {
-            b.iter(mono)
-        });
-        let rig: Vec<RigObservation> = world
-            .iter()
-            .zip(&image)
-            .map(|(p, uv)| RigObservation {
-                point_world: Vec3F64::from(*p),
-                pixel: [uv.x.into(), uv.y.into()],
-                camera: &camera,
-                camera_from_primary: None,
-            })
-            .collect();
+        let side = two_cameras.then_some(&side_from_primary);
+        let rig = rig_observations(&world, &image, &camera, side);
+        if !two_cameras {
+            let mono = || {
+                refine_pose_lm_analytic(&world, &image, &k, &rotation, &translation, params, false)
+            };
+            assert!(
+                mono().is_ok_and(|r| r.converged == Some(true)),
+                "mono {name}/{n}"
+            );
+            group.bench_function(BenchmarkId::new(format!("mono_{name}"), n), |b| {
+                b.iter(mono)
+            });
+        }
         let refine = || refine_rig_pose_lm_analytic(&rig, &start, params, false);
-        assert!(refine().is_ok_and(|r| r.converged), "rig {name}/{n}");
-        group.bench_function(BenchmarkId::new(format!("rig_{name}"), n), |b| {
+        let refined = refine().ok().filter(|r| r.converged);
+        let refined = refined.unwrap_or_else(|| panic!("rig {name}/{n}: {:?}", refine()));
+        let id = if two_cameras { "rig_two_camera" } else { "rig" };
+        group.bench_function(BenchmarkId::new(format!("{id}_{name}"), n), |b| {
             b.iter(refine)
         });
+        let scale = if params.robust == RobustKernelKind::Huber {
+            params.robust_scale_sq.sqrt()
+        } else {
+            0.0
+        };
+        dump += &format!(
+            "case {id}_{name}/{n} {scale} {} {} {}\n",
+            pose_text(&start),
+            pose_text(&refined.pose),
+            refined.num_iterations
+        );
+        for o in &rig {
+            let p = o.point_world;
+            let cam = u8::from(o.camera_from_primary.is_some());
+            dump += &format!(
+                "{cam} {} {} {} {} {}\n",
+                p.x, p.y, p.z, o.pixel[0], o.pixel[1]
+            );
+        }
     }
     group.finish();
+    if let Ok(path) = std::env::var("KORNIA_REFINE_OBSERVATIONS") {
+        std::fs::write(path, dump).expect("write KORNIA_REFINE_OBSERVATIONS");
+    }
 }
 
 /// Time the three-point solvers over the same 1000 random triples of the

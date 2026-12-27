@@ -524,7 +524,8 @@ pub struct RigObservation<'a> {
     pub camera: &'a PinholeCamera,
     /// The rigid primary-to-camera transform `T_cp` of the observing camera
     /// (`p_c = R_cp p_p + t_cp`), or `None` for the primary camera itself. It is
-    /// used as given, so its rotation must be a proper rotation.
+    /// used as given (not re-orthonormalized); a transform that is not finite and
+    /// rigid is refused with `InvalidInput`.
     pub camera_from_primary: Option<&'a Pose3d>,
 }
 
@@ -572,8 +573,7 @@ pub struct RigRefineResult {
 /// observations, [`PnPError::InvalidInput`] if a `point_world`, a `pixel`, an
 /// observing camera's `fx`, `fy`, `cx`, `cy` or the initial pose is not finite,
 /// if a `camera_from_primary` is not finite, has a determinant that is not positive
-/// or a [`Pose3d::rotation_defect`] above `1e-5` (the rule the TSDF volumes apply to
-/// their poses), or if the robust kernel or scale fails
+/// or a [`Pose3d::rotation_defect`] above `1e-5`, or if the robust kernel or scale fails
 /// [`refine_pose_lm_analytic_supports`], [`PnPError::CheiralityCheckFailed`] if
 /// a point is not in front of its camera at the initial pose, and
 /// [`PnPError::SvdFailed`] if a damped system is not positive definite.
