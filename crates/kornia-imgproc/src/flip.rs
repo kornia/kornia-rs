@@ -66,7 +66,7 @@ where
     // kernel (a typed error): the CPU code below must not read it.
     #[cfg(feature = "cuda")]
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
-        return crate::cuda::flip::horizontal_flip_device(src, dst);
+        return crate::cuda::flip::flip_device(src, dst, crate::cuda::flip::Flip::Horizontal);
     }
 
     {
@@ -293,9 +293,20 @@ fn hflip_rgb_u8_neon(src: &[u8], dst: &mut [u8], cols: usize) {
 ///
 /// Precondition: the input and output images must have the same size.
 ///
+/// With the `cuda` feature, two images in device or unified memory are flipped
+/// on the GPU, and the call returns before the GPU is done: synchronize the CUDA
+/// context before the CPU accesses a unified `src` or `dst` again.
+///
 /// # Errors
 ///
-/// Returns an error if the sizes of `src` and `dst` do not match.
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`. Copy it to
+///   the host first.
+/// * [`ImageError::MixedResidency`] if only one of two `u8` images is in host
+///   memory, and [`ImageError::DeviceMismatch`] if they are on different GPUs.
+/// * [`ImageError::Cuda`] if images on a GPU have more than 2,097,120 rows or
+///   `i32::MAX` bytes per row or are not typed CUDA resources, or if the launch
+///   fails.
 ///
 /// # Example
 ///
@@ -322,7 +333,7 @@ pub fn vertical_flip<T, const C: usize>(
     dst: &mut Image<T, C>,
 ) -> Result<(), ImageError>
 where
-    T: Copy + Send + Sync,
+    T: Copy + Send + Sync + 'static,
 {
     if src.size() != dst.size() {
         return Err(ImageError::InvalidImageSize(
@@ -331,6 +342,12 @@ where
             dst.cols(),
             dst.rows(),
         ));
+    }
+
+    // As in `horizontal_flip`: the CPU code below must not read device memory.
+    #[cfg(feature = "cuda")]
+    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
+        return crate::cuda::flip::flip_device(src, dst, crate::cuda::flip::Flip::Vertical);
     }
 
     let row_len = src.cols() * C;
