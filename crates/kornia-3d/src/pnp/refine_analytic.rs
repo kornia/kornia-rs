@@ -33,9 +33,6 @@ use kornia_algebra::{
 const LAMBDA_FACTOR: f64 = 10.0;
 const LAMBDA_MIN: f64 = 1e-10;
 const LAMBDA_MAX: f64 = 1e10;
-/// Largest [`Pose3d::rotation_defect`] of an accepted `camera_from_primary`: room
-/// for a rotation built from an `f32` quaternion, far below any real scale.
-const EXTRINSIC_ROTATION_TOLERANCE: f64 = 1e-5;
 
 /// The robust kernel and squared scale `params` select, or `None` for an
 /// unsupported kernel or invalid scale.
@@ -575,10 +572,13 @@ pub struct RigRefineResult {
 /// observations, [`PnPError::InvalidInput`] if a `point_world`, a `pixel`, an
 /// observing camera's `fx`, `fy`, `cx`, `cy` or the initial pose is not finite,
 /// if a `camera_from_primary` is not finite, has a determinant that is not positive
-/// or a [`Pose3d::rotation_defect`] above `1e-5`, or if the robust kernel or scale fails
+/// or a [`Pose3d::rotation_defect`] above `1e-5` (the rule the TSDF volumes apply to
+/// their poses), or if the robust kernel or scale fails
 /// [`refine_pose_lm_analytic_supports`], [`PnPError::CheiralityCheckFailed`] if
 /// a point is not in front of its camera at the initial pose, and
 /// [`PnPError::SvdFailed`] if a damped system is not positive definite.
+/// The sign of `fx` and `fy` is not checked, as in [`refine_pose_lm_analytic`]:
+/// a camera with `fx <= 0` or `fy <= 0` is not refused.
 ///
 /// # Example
 ///
@@ -632,12 +632,6 @@ pub fn refine_rig_pose_lm_analytic(
     }
     let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
     let pose_is_finite = |p: &Pose3d| p.rotation.is_finite() && finite(&p.translation.to_array());
-    // A non-finite rotation has an infinite defect.
-    let rigid = |p: &Pose3d| {
-        finite(&p.translation.to_array())
-            && p.rotation_defect() <= EXTRINSIC_ROTATION_TOLERANCE
-            && p.rotation.determinant() > 0.0
-    };
     for (i, o) in observations.iter().enumerate() {
         let c = o.camera;
         let problem = if !finite(&o.point_world.to_array()) {
@@ -646,7 +640,7 @@ pub fn refine_rig_pose_lm_analytic(
             "pixel is not finite"
         } else if !finite(&[c.fx, c.fy, c.cx, c.cy]) {
             "camera has a non-finite fx, fy, cx or cy"
-        } else if !o.camera_from_primary.is_none_or(rigid) {
+        } else if !o.camera_from_primary.is_none_or(Pose3d::is_rigid) {
             "camera_from_primary is not a finite rigid transform"
         } else {
             continue;

@@ -223,6 +223,10 @@ fn bench_refine_analytic(c: &mut Criterion) {
         let (world, image, k) = scene(n, inliers, false, 7);
         let mono =
             || refine_pose_lm_analytic(&world, &image, &k, &rotation, &translation, params, false);
+        assert!(
+            mono().is_ok_and(|r| r.converged == Some(true)),
+            "mono {name}/{n}"
+        );
         group.bench_function(BenchmarkId::new(format!("mono_{name}"), n), |b| {
             b.iter(mono)
         });
@@ -236,8 +240,10 @@ fn bench_refine_analytic(c: &mut Criterion) {
                 camera_from_primary: None,
             })
             .collect();
+        let refine = || refine_rig_pose_lm_analytic(&rig, &start, params, false);
+        assert!(refine().is_ok_and(|r| r.converged), "rig {name}/{n}");
         group.bench_function(BenchmarkId::new(format!("rig_{name}"), n), |b| {
-            b.iter(|| refine_rig_pose_lm_analytic(&rig, &start, params, false))
+            b.iter(refine)
         });
     }
     group.finish();
@@ -445,5 +451,4 @@ criterion_group!(
     bench_two_point,
     bench_rig
 );
-
 criterion_main!(benches);
