@@ -16,7 +16,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
-| `adjust_brightness_f32` | PTX sm_75 | pending | pending | pending | new device path |
+| `adjust_brightness_f32` | sm_87 (Orin), PTX sm_75 | yes | 0.891-0.894 | 1.57-1.61 (6 threads) | new op, no kernel on main |
 
 ## System
 
@@ -377,4 +377,18 @@ new too.
 The brightness cases use one f32 channel, factor 0.25 and clipping enabled.
 They check the output against the CPU before timing and count eight bytes per
 value read and written. The parity tests compare NaNs by classification and
-all other values by bits, including signed zero. Jetson timing is pending.
+all other values by bits, including signed zero.
+
+- **Parity on Orin (2026-12-27, `1f130e0f`):** the four `adjust_brightness_f32` CUDA tests pass,
+  with the cuda-oxide kernel and with the NVRTC fallback.
+- **Against the CPU on Orin** (`sm_87`, MAXN_SUPER, clocks unlocked, other builds running on the
+  machine): `bench_cuda_oxide` run three times. Fastest cycle of each run, ms:
+
+  | Size | GPU | CPU (6 threads) | CPU / GPU | GPU clock seen (MHz) |
+  |---|---:|---:|---:|---:|
+  | 320x240 | 0.0220-0.0221 | 0.0184-0.0186 | 0.8 | 306 |
+  | 1920x1080 | 0.2273-0.2279 | 0.4059-0.4733 | 1.8-2.1 | 306-1020 |
+  | 3840x2160 | 0.8909-0.8940 | 1.5675-1.6115 | 1.8 | 1020 |
+
+  At 320x240 the GPU stayed at its lowest clock, so that row does not show what the kernel can do.
+  At 4K the kernel moves 74 GB/s; `gray_from_rgb_u8` moved 95-96 GB/s in the same runs.
