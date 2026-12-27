@@ -63,12 +63,14 @@ jobs:
         run: cargo test --release --locked --no-run --lib $CRATES --features $FEATURES
 
       # The CUDA tests unwrap CudaContext::new(0), so a missing device fails them
-      # rather than skipping.
+      # rather than skipping. Only stdout goes into the log that the next step reads:
+      # the simulator writes its messages to stderr, and one in the middle of a
+      # "test ... ok" line would hide that test.
       - name: Run tests
         run: |
           set -o pipefail
           vgpu run cargo test --release --locked --lib $CRATES --features $FEATURES \
-            -- --test-threads=4 2>&1 | tee "$RUNNER_TEMP/test.log"
+            -- --test-threads=4 | tee "$RUNNER_TEMP/test.log"
 
       # cargo skips targets with unmet features silently, so check names, not
       # only "ok".
