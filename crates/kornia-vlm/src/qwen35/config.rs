@@ -27,8 +27,13 @@ pub struct RopeParameters {
     /// Fraction of `head_dim` that is rotated, in `(0, 1]`.
     pub partial_rotary_factor: f64,
     /// Rotated frequency pairs for the temporal, height and width positions.
+    ///
+    /// [`Qwen35Config::validate`] checks only that they sum to the rotated pairs of a head, not
+    /// the order in which the interleaved sections take their slots.
     pub mrope_section: [usize; 3],
-    /// Whether the three sections alternate along the frequencies instead of being contiguous.
+    /// Whether the three sections alternate along the frequencies.
+    ///
+    /// Must be `true`: [`Qwen35Config::validate`] rejects `false` as unsupported.
     pub mrope_interleaved: bool,
     rope_type: String,
 }
@@ -108,6 +113,8 @@ pub struct VisionConfig {
 }
 
 /// Contents of the `config.json` of a dense Qwen3.5 checkpoint.
+///
+/// Call [`validate`](Self::validate) after deserializing directly or changing a field.
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct Qwen35Config {
@@ -235,6 +242,7 @@ impl Qwen35Config {
         let checks = [
             (!t.attention_bias, "attention_bias is not supported"),
             (v.deepstack_visual_indexes.is_empty(), "deepstack_visual_indexes is not supported"),
+            (rope.mrope_interleaved, "mrope_interleaved = false is not supported"),
             (!dims.contains(&0), "every dimension must be nonzero"),
             (t.layer_types.len() == t.num_hidden_layers, "layer_types needs num_hidden_layers entries"),
             (t.num_attention_heads.is_multiple_of(t.num_key_value_heads),

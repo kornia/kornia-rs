@@ -6,10 +6,12 @@ use serde_json::{json, Value};
 use super::*;
 
 type TestResult = Result<(), Box<dyn Error>>;
+/// Name and accessor of a dimension of `T`.
+type Dimension<T> = (&'static str, fn(&mut T) -> &mut usize);
 
-const CONFIG_0_8B: &str = include_str!("../../tests/fixtures/config_0.8b.json");
-const CONFIG_2B: &str = include_str!("../../tests/fixtures/config_2b.json");
-const CONFIG_9B: &str = include_str!("../../tests/fixtures/config_9b.json");
+const CONFIG_0_8B: &str = include_str!("../../tests/fixtures/qwen35/config_0.8b.json");
+const CONFIG_2B: &str = include_str!("../../tests/fixtures/qwen35/config_2b.json");
+const CONFIG_9B: &str = include_str!("../../tests/fixtures/qwen35/config_9b.json");
 
 #[test]
 fn config_reads_the_published_sizes() -> TestResult {
@@ -157,6 +159,11 @@ fn config_rejects_each_broken_invariant() -> TestResult {
             json!("yarn"),
             "rope_type",
         ),
+        (
+            "/text_config/rope_parameters/mrope_interleaved",
+            json!(false),
+            "mrope_interleaved",
+        ),
         ("/text_config/hidden_act", json!("gelu"), "text hidden_act"),
         (
             "/vision_config/hidden_act",
@@ -179,8 +186,6 @@ fn config_rejects_each_broken_invariant() -> TestResult {
             json!(8),
             "linear_num_key_heads",
         ),
-        ("/text_config/hidden_size", json!(0), "nonzero"),
-        ("/vision_config/spatial_merge_size", json!(0), "nonzero"),
         ("/text_config/num_hidden_layers", json!(23), "layer_types"),
         (
             "/text_config/num_key_value_heads",
@@ -234,6 +239,61 @@ fn config_rejects_each_broken_invariant() -> TestResult {
             }
             other => panic!("{pointer}: {other:?}"),
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_each_zero_dimension() -> TestResult {
+    let text: [Dimension<TextConfig>; 13] = [
+        ("hidden_size", |t| &mut t.hidden_size),
+        ("intermediate_size", |t| &mut t.intermediate_size),
+        ("num_hidden_layers", |t| &mut t.num_hidden_layers),
+        ("num_attention_heads", |t| &mut t.num_attention_heads),
+        ("num_key_value_heads", |t| &mut t.num_key_value_heads),
+        ("head_dim", |t| &mut t.head_dim),
+        ("linear_conv_kernel_dim", |t| &mut t.linear_conv_kernel_dim),
+        ("linear_num_key_heads", |t| &mut t.linear_num_key_heads),
+        ("linear_key_head_dim", |t| &mut t.linear_key_head_dim),
+        ("linear_num_value_heads", |t| &mut t.linear_num_value_heads),
+        ("linear_value_head_dim", |t| &mut t.linear_value_head_dim),
+        ("vocab_size", |t| &mut t.vocab_size),
+        ("max_position_embeddings", |t| {
+            &mut t.max_position_embeddings
+        }),
+    ];
+    let vision: [Dimension<VisionConfig>; 10] = [
+        ("depth", |v| &mut v.depth),
+        ("hidden_size", |v| &mut v.hidden_size),
+        ("intermediate_size", |v| &mut v.intermediate_size),
+        ("num_heads", |v| &mut v.num_heads),
+        ("in_channels", |v| &mut v.in_channels),
+        ("patch_size", |v| &mut v.patch_size),
+        ("temporal_patch_size", |v| &mut v.temporal_patch_size),
+        ("spatial_merge_size", |v| &mut v.spatial_merge_size),
+        ("num_position_embeddings", |v| {
+            &mut v.num_position_embeddings
+        }),
+        ("out_hidden_size", |v| &mut v.out_hidden_size),
+    ];
+    let valid = Qwen35Config::from_json_str(CONFIG_0_8B)?;
+    let mut broken = Vec::new();
+    for (field, dim) in text {
+        let mut config = valid.clone();
+        *dim(&mut config.text_config) = 0;
+        broken.push((format!("text {field}"), config));
+    }
+    for (field, dim) in vision {
+        let mut config = valid.clone();
+        *dim(&mut config.vision_config) = 0;
+        broken.push((format!("vision {field}"), config));
+    }
+    for (field, config) in broken {
+        let result = config.validate();
+        assert!(
+            matches!(&result, Err(Qwen35Error::InvalidConfig(reason)) if reason.contains("nonzero")),
+            "{field}: {result:?}"
+        );
     }
     Ok(())
 }
