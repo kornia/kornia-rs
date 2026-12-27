@@ -33,9 +33,13 @@ const ROW_PAIR: usize = 2;
 /// iteration oscillates; OpenCV then takes the half step and stops.
 pub(super) const OSCILLATION_TOL: f32 = 0.01;
 /// Bound of `|J - I|` in window units: 255 * 32.
-pub(super) const MAX_DIFF: i64 = 255 * 32;
+const MAX_DIFF: i64 = 255 * 32;
 /// Bound of an unscaled Scharr derivative: 16 * 255.
-pub(super) const MAX_DERIV: i64 = 16 * 255;
+const MAX_DERIV: i64 = 16 * 255;
+/// Maximum chunks per tensor sum. Each multiply-add adds two products per i32 lane.
+pub(super) const TENSOR_FLUSH: usize = (i32::MAX as i64 / (2 * MAX_DERIV * MAX_DERIV)) as usize;
+/// Mismatch products can be twice as large as tensor products.
+pub(super) const MISMATCH_FLUSH: usize = (i32::MAX as i64 / (2 * MAX_DIFF * MAX_DERIV)) as usize;
 /// Points per rayon task.
 const POINTS_PER_TASK: usize = 16;
 /// Border tables up to this many entries (`2 * pad`) stay on the stack.
@@ -224,6 +228,25 @@ impl WinShape {
 
     fn chunks(&self) -> usize {
         self.cols / LANES
+    }
+
+    /// Group complete rows when they fit in the i32 lanes. For a wider row,
+    /// split it horizontally instead, keeping the pixel loop free of checks.
+    /// Each AVX2 half processes one row of a pair independently.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn sum_blocks<const LIMIT: usize>(
+        self,
+        rows: usize,
+        row_step: usize,
+    ) -> impl Iterator<Item = (std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let chunks = self.chunks();
+        let height = (LIMIT / chunks).max(1) * row_step;
+        (0..rows).step_by(height).flat_map(move |y| {
+            (0..chunks)
+                .step_by(LIMIT)
+                .map(move |c| (y..(y + height).min(rows), c..(c + LIMIT).min(chunks)))
+        })
     }
 
     fn len(&self) -> usize {
@@ -599,76 +622,75 @@ impl Window {
             .enumerate()
             .for_each(|(k, m)| *m = if (s.cols - LANES + k) < s.win { -1 } else { 0 });
         let tail = _mm_loadu_si128(tail.as_ptr() as *const __m128i);
-        // Each lane takes two products of at most MAX_DERIV^2 per chunk and row.
-        let flush =
-            (i64::from(i32::MAX) / (2 * s.chunks() as i64 * MAX_DERIV * MAX_DERIV)).max(1) as usize;
         let (mut a11, mut a12, mut a22) = (0i64, 0i64, 0i64);
-        let (mut q11, mut q12, mut q22) = (z, z, z);
-        for y in 0..s.win {
-            let pi = img.data.as_ptr().add(img.index(x0, y0 + y as isize));
-            let px = dxp.data.as_ptr().add(dxp.index(x0, y0 + y as isize));
-            let py = dyp.data.as_ptr().add(dyp.index(x0, y0 + y as isize));
-            for c in 0..s.chunks() {
-                let x = c * LANES;
-                let ld8 = |p: *const u8| _mm_unpacklo_epi8(_mm_loadl_epi64(p as *const __m128i), z);
-                let (a0, a1) = (ld8(pi.add(x)), ld8(pi.add(x + 1)));
-                let (b0, b1) = (ld8(pi.add(x + is)), ld8(pi.add(x + is + 1)));
-                let bil = |a0, a1, b0, b1, half| {
-                    let lo = _mm_add_epi32(
-                        _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), qw0),
-                        _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), qw1),
+        for (rows, chunks) in s.sum_blocks::<TENSOR_FLUSH>(s.win, 1) {
+            let (mut q11, mut q12, mut q22) = (z, z, z);
+            for y in rows {
+                let pi = img.data.as_ptr().add(img.index(x0, y0 + y as isize));
+                let px = dxp.data.as_ptr().add(dxp.index(x0, y0 + y as isize));
+                let py = dyp.data.as_ptr().add(dyp.index(x0, y0 + y as isize));
+                for c in chunks.clone() {
+                    let x = c * LANES;
+                    let ld8 =
+                        |p: *const u8| _mm_unpacklo_epi8(_mm_loadl_epi64(p as *const __m128i), z);
+                    let (a0, a1) = (ld8(pi.add(x)), ld8(pi.add(x + 1)));
+                    let (b0, b1) = (ld8(pi.add(x + is)), ld8(pi.add(x + is + 1)));
+                    let bil = |a0, a1, b0, b1, half| {
+                        let lo = _mm_add_epi32(
+                            _mm_madd_epi16(_mm_unpacklo_epi16(a0, a1), qw0),
+                            _mm_madd_epi16(_mm_unpacklo_epi16(b0, b1), qw1),
+                        );
+                        let hi = _mm_add_epi32(
+                            _mm_madd_epi16(_mm_unpackhi_epi16(a0, a1), qw0),
+                            _mm_madd_epi16(_mm_unpackhi_epi16(b0, b1), qw1),
+                        );
+                        (_mm_add_epi32(lo, half), _mm_add_epi32(hi, half))
+                    };
+                    let (lo, hi) = bil(a0, a1, b0, b1, half_i);
+                    let iv = _mm_packs_epi32(
+                        _mm_srai_epi32(lo, SAMPLE_SHIFT),
+                        _mm_srai_epi32(hi, SAMPLE_SHIFT),
                     );
-                    let hi = _mm_add_epi32(
-                        _mm_madd_epi16(_mm_unpackhi_epi16(a0, a1), qw0),
-                        _mm_madd_epi16(_mm_unpackhi_epi16(b0, b1), qw1),
+                    let ld16 = |p: *const i16| _mm_loadu_si128(p as *const __m128i);
+                    let (lo, hi) = bil(
+                        ld16(px.add(x)),
+                        ld16(px.add(x + 1)),
+                        ld16(px.add(x + ds)),
+                        ld16(px.add(x + ds + 1)),
+                        half_d,
                     );
-                    (_mm_add_epi32(lo, half), _mm_add_epi32(hi, half))
-                };
-                let (lo, hi) = bil(a0, a1, b0, b1, half_i);
-                let iv = _mm_packs_epi32(
-                    _mm_srai_epi32(lo, SAMPLE_SHIFT),
-                    _mm_srai_epi32(hi, SAMPLE_SHIFT),
-                );
-                let ld16 = |p: *const i16| _mm_loadu_si128(p as *const __m128i);
-                let (lo, hi) = bil(
-                    ld16(px.add(x)),
-                    ld16(px.add(x + 1)),
-                    ld16(px.add(x + ds)),
-                    ld16(px.add(x + ds + 1)),
-                    half_d,
-                );
-                let gx = _mm_packs_epi32(_mm_srai_epi32(lo, W_BITS), _mm_srai_epi32(hi, W_BITS));
-                let (lo, hi) = bil(
-                    ld16(py.add(x)),
-                    ld16(py.add(x + 1)),
-                    ld16(py.add(x + ds)),
-                    ld16(py.add(x + ds + 1)),
-                    half_d,
-                );
-                let gy = _mm_packs_epi32(_mm_srai_epi32(lo, W_BITS), _mm_srai_epi32(hi, W_BITS));
-                let (iv, gx, gy) = if c + 1 == s.chunks() {
-                    (
-                        _mm_and_si128(iv, tail),
-                        _mm_and_si128(gx, tail),
-                        _mm_and_si128(gy, tail),
-                    )
-                } else {
-                    (iv, gx, gy)
-                };
-                let t = s.tile(x, y);
-                _mm_storeu_si128(self.i.as_mut_ptr().add(t) as *mut __m128i, iv);
-                _mm_storeu_si128(self.ix.as_mut_ptr().add(t) as *mut __m128i, gx);
-                _mm_storeu_si128(self.iy.as_mut_ptr().add(t) as *mut __m128i, gy);
-                q11 = _mm_add_epi32(q11, _mm_madd_epi16(gx, gx));
-                q12 = _mm_add_epi32(q12, _mm_madd_epi16(gx, gy));
-                q22 = _mm_add_epi32(q22, _mm_madd_epi16(gy, gy));
+                    let gx =
+                        _mm_packs_epi32(_mm_srai_epi32(lo, W_BITS), _mm_srai_epi32(hi, W_BITS));
+                    let (lo, hi) = bil(
+                        ld16(py.add(x)),
+                        ld16(py.add(x + 1)),
+                        ld16(py.add(x + ds)),
+                        ld16(py.add(x + ds + 1)),
+                        half_d,
+                    );
+                    let gy =
+                        _mm_packs_epi32(_mm_srai_epi32(lo, W_BITS), _mm_srai_epi32(hi, W_BITS));
+                    let (iv, gx, gy) = if c + 1 == s.chunks() {
+                        (
+                            _mm_and_si128(iv, tail),
+                            _mm_and_si128(gx, tail),
+                            _mm_and_si128(gy, tail),
+                        )
+                    } else {
+                        (iv, gx, gy)
+                    };
+                    let t = s.tile(x, y);
+                    _mm_storeu_si128(self.i.as_mut_ptr().add(t) as *mut __m128i, iv);
+                    _mm_storeu_si128(self.ix.as_mut_ptr().add(t) as *mut __m128i, gx);
+                    _mm_storeu_si128(self.iy.as_mut_ptr().add(t) as *mut __m128i, gy);
+                    q11 = _mm_add_epi32(q11, _mm_madd_epi16(gx, gx));
+                    q12 = _mm_add_epi32(q12, _mm_madd_epi16(gx, gy));
+                    q22 = _mm_add_epi32(q22, _mm_madd_epi16(gy, gy));
+                }
             }
-            if (y + 1).is_multiple_of(flush) || y + 1 == s.win {
-                a11 += hsum_epi32_sse2(q11);
-                a12 += hsum_epi32_sse2(q12);
-                a22 += hsum_epi32_sse2(q22);
-                (q11, q12, q22) = (z, z, z);
-            }
+            a11 += hsum_epi32_sse2(q11);
+            a12 += hsum_epi32_sse2(q12);
+            a22 += hsum_epi32_sse2(q22);
         }
         (a11, a12, a22)
     }
@@ -718,14 +740,6 @@ impl Window {
     }
 }
 
-/// Window rows per i32 flush so no lane overflows: each lane gathers two
-/// products of at most `MAX_DIFF * MAX_DERIV` per chunk and row.
-#[cfg(target_arch = "x86_64")]
-fn rows_per_flush(shape: WinShape) -> usize {
-    let per_row = 2 * shape.chunks() as i64 * MAX_DIFF * MAX_DERIV;
-    ((i64::from(i32::MAX) / per_row) as usize / ROW_PAIR * ROW_PAIR).max(ROW_PAIR)
-}
-
 /// Mismatch vector `(sum (J - I) Ix, sum (J - I) Iy)` of the window at
 /// integer corner `j0` of `next` with weights `w`. Exact, so every ISA path
 /// returns the same integers.
@@ -735,7 +749,7 @@ fn mismatch(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) -> (i64, i64
         if crate::simd::cpu_features().has_avx2 {
             // SAFETY: AVX2 is present; `j0` passed the in-image test, so with
             // the level padding of `WinShape::pad` every read lies in `next`.
-            return unsafe { mismatch_avx2(next, j0, w, win) };
+            return unsafe { dispatch_mismatch_avx2(next, j0, w, win) };
         }
         // SAFETY: SSE2 is part of x86_64; same bounds as above.
         return unsafe { mismatch_sse2(next, j0, w, win) };
@@ -775,16 +789,13 @@ unsafe fn mismatch_sse2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) 
     let qw1 = _mm_set1_epi32((w[3] << 16) | (w[2] & 0xffff));
     let half = _mm_set1_epi32(1 << (SAMPLE_SHIFT - 1));
     let z = _mm_setzero_si128();
-    let flush = rows_per_flush(s);
     let (mut b1, mut b2) = (0i64, 0i64);
-    let mut y = 0;
-    while y < s.rows {
-        let end = (y + flush).min(s.rows);
+    for (rows, chunks) in s.sum_blocks::<MISMATCH_FLUSH>(s.rows, 1) {
         let (mut q1, mut q2) = (z, z);
-        for yy in y..end {
+        for yy in rows {
             let r0 = jp.add(yy * st);
             let r1 = r0.add(st);
-            for c in 0..s.chunks() {
+            for c in chunks.clone() {
                 let x = c * LANES;
                 let ld = |p: *const u8| _mm_unpacklo_epi8(_mm_loadl_epi64(p as *const __m128i), z);
                 let (a0, a1, c0, c1) = (
@@ -814,7 +825,6 @@ unsafe fn mismatch_sse2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) 
         }
         b1 += hsum_epi32_sse2(q1);
         b2 += hsum_epi32_sse2(q2);
-        y = end;
     }
     (b1, b2)
 }
@@ -829,9 +839,45 @@ unsafe fn hsum_epi32_sse2(v: std::arch::x86_64::__m128i) -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn mismatch_avx2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) -> (i64, i64) {
+unsafe fn dispatch_mismatch_avx2(
+    next: &Plane<u8>,
+    j0: usize,
+    w: [i32; 4],
+    win: &Window,
+) -> (i64, i64) {
+    // Keep the block bounds and tile strides constant in the default window.
+    // SAFETY: The caller guarantees AVX2 and a padded window at j0.
+    // Only select the constant layout when it matches the stored shape.
+    unsafe {
+        if win.shape.win == PyrLKParams::default().win_size {
+            mismatch_avx2::<true>(next, j0, w, win)
+        } else {
+            mismatch_avx2::<false>(next, j0, w, win)
+        }
+    }
+}
+
+/// Accumulate the two mismatch sums in bounded blocks of row pairs.
+///
+/// # Safety
+/// Requires AVX2. Starting at `j0`, the padded plane must cover all rounded
+/// window rows and columns plus one extra neighbour in each direction.
+/// When `DEFAULT` is true, the window must have the default size.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mismatch_avx2<const DEFAULT: bool>(
+    next: &Plane<u8>,
+    j0: usize,
+    w: [i32; 4],
+    win: &Window,
+) -> (i64, i64) {
     use std::arch::x86_64::*;
-    let s = win.shape;
+    let s = if DEFAULT {
+        debug_assert_eq!(win.shape.win, PyrLKParams::default().win_size);
+        WinShape::new(PyrLKParams::default().win_size)
+    } else {
+        win.shape
+    };
     let st = next.stride;
     debug_assert!(j0 + (s.rows) * st + s.cols < next.data.len());
     let jp = next.data.as_ptr().add(j0);
@@ -839,7 +885,6 @@ unsafe fn mismatch_avx2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) 
     let qw0 = _mm256_set1_epi32((w[1] << 16) | (w[0] & 0xffff));
     let qw1 = _mm256_set1_epi32((w[3] << 16) | (w[2] & 0xffff));
     let half = _mm256_set1_epi32(1 << (SAMPLE_SHIFT - 1));
-    let flush = rows_per_flush(s);
     let (mut b1, mut b2) = (0i64, 0i64);
     // Rows `y` and `y + 1` of 8 u8 at `p`, widened to 16 u16 (row y in the low half).
     macro_rules! ld2 {
@@ -850,14 +895,13 @@ unsafe fn mismatch_avx2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) 
             _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(a, b))
         }};
     }
-    let mut y = 0;
-    while y < s.rows {
-        let end = (y + flush).min(s.rows);
-        let (mut q1, mut q2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-        for yy in (y..end).step_by(ROW_PAIR) {
+    let z = _mm256_setzero_si256();
+    for (rows, chunks) in s.sum_blocks::<MISMATCH_FLUSH>(s.rows, ROW_PAIR) {
+        let (mut q1, mut q2) = (z, z);
+        for yy in rows.step_by(ROW_PAIR) {
             let r0 = jp.add(yy * st);
             let r1 = r0.add(st);
-            for c in 0..s.chunks() {
+            for c in chunks.clone() {
                 let x = c * LANES;
                 let (a0, a1, c0, c1) = (
                     ld2!(r0.add(x)),
@@ -886,7 +930,6 @@ unsafe fn mismatch_avx2(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) 
         }
         b1 += hsum_epi32_avx2(q1);
         b2 += hsum_epi32_avx2(q2);
-        y = end;
     }
     (b1, b2)
 }
@@ -1343,6 +1386,103 @@ mod tests {
     }
 
     #[test]
+    fn wide_window_keeps_stationary_point() {
+        let size = ImageSize {
+            width: 600,
+            height: 600,
+        };
+        let pixels = (0..size.width * size.height)
+            .map(|i| 255 * (((i % size.width / 2 + i / size.width / 64) % 2) as u8))
+            .collect();
+        let image = Image::new(size, pixels).unwrap();
+        let points = [[300.0, 300.0]];
+        for win_size in [511, 521] {
+            let params = PyrLKParams {
+                win_size,
+                max_level: 0,
+                ..Default::default()
+            };
+            let p = LkPyramidU8::new(&image, win_size, 0, true).unwrap();
+            let result = calc_optical_flow_pyr_lk_u8(&p, &p, &points, None, &params).unwrap();
+            assert_eq!(result.status, [1], "window {win_size}");
+            assert_eq!(result.next_pts, points);
+            assert_eq!(result.error, [0.0]);
+        }
+    }
+
+    fn check_mismatch(next: &Plane<u8>, j0: usize, w: [i32; 4], win: &Window) {
+        let expected = mismatch_scalar(next, j0, w, win);
+        let size = win.shape.win;
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is baseline. The scalar loop above indexed the same
+            // padded rows and columns, including every bilinear neighbour.
+            let sse2 = unsafe { mismatch_sse2(next, j0, w, win) };
+            if crate::simd::cpu_features().has_avx2 {
+                // SAFETY: AVX2 is present and uses the same bounds in row pairs.
+                let avx2 = unsafe { dispatch_mismatch_avx2(next, j0, w, win) };
+                assert_eq!(avx2, expected, "AVX2 window {size}");
+            }
+            assert_eq!(sse2, expected, "SSE2 window {size}");
+        }
+        assert_eq!(mismatch(next, j0, w, win), expected, "window {size}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_mismatch_at_horizontal_edge() {
+        // Moving down one pixel across a black-to-white edge gives a whole row
+        // with both the maximum intensity difference and the maximum y derivative.
+        let size = ImageSize {
+            width: 260,
+            height: 262,
+        };
+        let mut pixels = vec![255; size.width * size.height];
+        pixels[..2 * size.width].fill(0);
+        let image = Image::new(size, pixels).unwrap();
+        let pyramid = LkPyramidU8::new(&image, 259, 0, true).unwrap();
+        let level = &pyramid.levels[0];
+        let deriv = level.deriv.as_ref().unwrap();
+        let w = q14_weights(0.0, 0.0);
+        for width in [127, 129, 131, 255, 257, 259] {
+            let mut win = Window::new(WinShape::new(width));
+            win.extract(level, deriv, 0, 1, w);
+            check_mismatch(&level.image, level.image.index(0, 2), w, &win);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_sums_at_lane_bounds() {
+        // Synthetic derivatives exercise both signs at the bound on every row,
+        // independently of which derivative patterns a real frame can produce.
+        let level = Level {
+            image: Plane::new(521, 521, LANES),
+            deriv: None,
+        };
+        let mut dx = Plane::new(521, 521, LANES);
+        let mut dy = Plane::new(521, 521, LANES);
+        dx.data.fill(MAX_DERIV as i16);
+        dy.data.fill(-MAX_DERIV as i16);
+        let deriv = (dx, dy);
+        let mut next = Plane::new(521, 521, LANES);
+        next.data.fill(255);
+        for width in [
+            3, 19, 21, 23, 127, 129, 131, 255, 257, 259, 511, 513, 515, 521,
+        ] {
+            let mut win = Window::new(WinShape::new(width));
+            let weights = q14_weights(0.0, 0.0);
+            let expected = win.extract_scalar(&level, &deriv, 0, 0, weights);
+            assert_eq!(
+                win.extract(&level, &deriv, 0, 0, weights),
+                expected,
+                "window {width}"
+            );
+            check_mismatch(&next, next.origin(), weights, &win);
+        }
+    }
+
+    #[test]
     fn simd_mismatch_equals_scalar() {
         let (iw, ih) = (160isize, 120isize);
         let f1 = textured(iw as usize, ih as usize, 0);
@@ -1366,18 +1506,7 @@ mod tests {
             let mut simd = Window::new(shape);
             assert_eq!(simd.extract(lp, deriv, x, y, w), tensor);
             assert_eq!((&simd.i, &simd.ix, &simd.iy), (&win.i, &win.ix, &win.iy));
-            let j0 = ln.image.index(x, y);
-            let scalar = mismatch_scalar(&ln.image, j0, w, &win);
-            assert_eq!(mismatch(&ln.image, j0, w, &win), scalar);
-            #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: SSE2 is baseline on x86_64; the corner is in range.
-                assert_eq!(unsafe { mismatch_sse2(&ln.image, j0, w, &win) }, scalar);
-                if crate::simd::cpu_features().has_avx2 {
-                    // SAFETY: AVX2 checked above.
-                    assert_eq!(unsafe { mismatch_avx2(&ln.image, j0, w, &win) }, scalar);
-                }
-            }
+            check_mismatch(&ln.image, ln.image.index(x, y), w, &win);
         }
     }
 
