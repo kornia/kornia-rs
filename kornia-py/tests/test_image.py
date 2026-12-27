@@ -1,6 +1,7 @@
 """Tests for the Image API and augmentations."""
 
 import io
+import itertools
 import multiprocessing
 from pathlib import Path
 import tempfile
@@ -711,26 +712,21 @@ class TestColorJitter:
         _assert_rgba_adjustment(lambda img: jitter(img, params=params))
 
     @pytest.mark.parametrize("channels", [3, 4])
-    @pytest.mark.parametrize("order", [[0, 2, 1, 3], [2, 1, 3, 0], [3, 1, 2, 0]])
-    def test_mixed_orders_match_separate_passes(self, channels, order):
+    @pytest.mark.parametrize("order", list(itertools.permutations(range(4))))
+    def test_orders_match_separate_passes(self, channels, order):
         # 21 pixels cover a full NEON block and the floating-point tail.
         data = np.random.default_rng(42).integers(0, 256, (3, 7, channels), dtype=np.uint8)
         original = data.copy()
-        params = dict(brightness=-0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=order)
+        params = dict(brightness=-0.1, contrast=0.8, saturation=1.4, hue=-0.2, order=list(order))
         jitter = ColorJitter()
         result = jitter(Image.frombuffer(data), params=params)
 
-        # These orders separate the two linear operations. Contrast uses
-        # the mean after the previous linear pass, or the original mean.
         rgb = Image(original[..., :3].copy())
-        pivot = rgb.data.mean(dtype=np.float32)
         for op in order:
             if op == 0:
                 rgb = rgb.adjust_brightness(params["brightness"])
-                pivot = rgb.data.mean(dtype=np.float32)
             elif op == 1:
-                values = pivot + (rgb.data.astype(np.float32) - pivot) * np.float32(params["contrast"])
-                rgb = Image(values.astype(np.uint8))
+                rgb = rgb.adjust_contrast(params["contrast"])
             elif op == 2:
                 # Use the same backend's saturation rounding in a single out-of-place pass.
                 rgb = jitter(rgb, params=dict(brightness=0.0, contrast=1.0,
@@ -751,12 +747,29 @@ class TestColorJitter:
         with pytest.raises(ValueError, match=rf"ColorJitter.*3 or 4 channels.*{channels}"):
             ColorJitter()(img, params=params)
 
-    def test_grayscale_brightness_contrast(self):
+    @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
+    def test_grayscale_brightness_contrast(self, order):
         gray = Image(np.array([[20, 100]], dtype=np.uint8))
-        params = dict(brightness=0.2, contrast=0.5, saturation=1.0, hue=0.0, order=[0, 1])
+        params = dict(brightness=0.2, contrast=0.5, saturation=1.0, hue=0.0, order=order)
         result = ColorJitter()(gray, params=params)
         assert result.channels == 1
-        np.testing.assert_array_equal(result.data.reshape(-1), [65, 105])
+        np.testing.assert_array_equal(result.data.reshape(-1), [91, 131])
+
+    def test_saturation_is_within_one_of_adjust_saturation(self):
+        # adjust_saturation truncates the gray value to uint8 before blending. NEON
+        # rounds to 1/256 steps, so use a factor that is exact in both.
+        data = np.random.default_rng(42).integers(0, 256, (3, 7, 3), dtype=np.uint8)
+        params = dict(brightness=0.0, contrast=1.0, saturation=1.5, hue=0.0, order=[2])
+        result = ColorJitter()(Image(data), params=params)
+        expected = Image(data).adjust_saturation(1.5)
+        np.testing.assert_allclose(result.data.astype(int), expected.data.astype(int), rtol=0, atol=1)
+
+    def test_contrast_rounds_like_adjust_contrast(self):
+        # With this factor, 32-bit arithmetic truncates four of the values differently.
+        ramp = Image(np.arange(256, dtype=np.uint8).reshape(16, 16))
+        params = dict(brightness=0.0, contrast=2.2, saturation=1.0, hue=0.0, order=[1])
+        result = ColorJitter()(ramp, params=params)
+        np.testing.assert_array_equal(result.data, ramp.adjust_contrast(2.2).data)
 
     def test_grayscale_ignores_saturation_outside_order(self):
         gray = Image(np.array([[20, 100]], dtype=np.uint8))
