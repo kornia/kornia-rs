@@ -53,6 +53,7 @@ pub use up2p::UP2PParams;
 
 /// Error types for PnP solvers.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PnPError {
     /// Invalid input data - insufficient correspondences for the specific solver.
     #[error("PnP solver requires {required} 2D-3D correspondences, got {actual}")]
@@ -79,6 +80,10 @@ pub enum PnPError {
     /// The input points, initial pose, camera intrinsics or refinement parameters are invalid.
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    /// Pose refinement failed during setup, optimization or pose recovery.
+    #[error("Pose refinement failed: {0}")]
+    RefinementFailed(String),
 
     /// Singular value decomposition failed.
     #[error("SVD computation failed: {0}")]
