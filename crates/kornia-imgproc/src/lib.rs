@@ -7,7 +7,8 @@
 //!   it every CPU kernel runs on the calling thread, computes the same result,
 //!   and rayon leaves the dependency tree. With `cuda`, device-resident images
 //!   still run on the GPU.
-//! - `metal` (Apple targets): run `color::gray_from_rgb` on Metal-backed `u8` images.
+//! - `metal` (Apple targets): run `color::gray_from_rgb` on Metal-backed `u8` images
+//!   and bilinear `warp::warp_affine` on Metal-backed 3-channel `f32` images.
 
 // New in Rust 1.98; moving to `as_chunks` is a separate change.
 #![allow(clippy::chunks_exact_to_as_chunks)]

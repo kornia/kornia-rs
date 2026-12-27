@@ -46,7 +46,7 @@ pub fn invert_affine_transform(m: &[f32; 6]) -> [f32; 6] {
 
 /// [`invert_affine_transform`], but an error if the determinant is zero, or if
 /// it or the inverse is not finite.
-pub(super) fn inverse_affine_matrix(m: &[f32; 6]) -> Result<[f32; 6], ImageError> {
+pub(crate) fn inverse_affine_matrix(m: &[f32; 6]) -> Result<[f32; 6], ImageError> {
     let inv = invert_affine_transform(m);
     // The linear part is all zero if the determinant is zero or overflows.
     let singular = [inv[0], inv[1], inv[3], inv[4]].iter().all(|&v| v == 0.0);

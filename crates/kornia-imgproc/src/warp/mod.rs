@@ -1,4 +1,4 @@
-mod affine;
+pub(crate) mod affine;
 mod common;
 #[cfg(feature = "cuda")]
 mod cuda;

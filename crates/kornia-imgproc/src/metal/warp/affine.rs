@@ -1,8 +1,7 @@
 //! Bilinear affine warp of packed three-channel images.
 
 use crate::interpolation::InterpolationMode;
-use crate::metal::dispatch::metal_err;
-use crate::warp::invert_affine_transform;
+use crate::metal::dispatch::{check_packed, checked_u32, metal_err};
 use kornia_image::{Image, ImageError};
 use kornia_tensor::{MetalArg, MetalContext, MetalKernel};
 use std::mem::offset_of;
@@ -34,21 +33,6 @@ impl Params {
     }
 }
 
-fn check_packed<const C: usize>(img: &Image<f32, C>) -> Result<(), ImageError> {
-    if img.0.shape[2] != C {
-        return Err(ImageError::InvalidChannelShape(img.0.shape[2], C));
-    }
-    if !img.0.is_standard_layout() {
-        return Err(ImageError::ImageDataNotContiguous);
-    }
-    img.0.check_layout()?;
-    Ok(())
-}
-
-fn checked_u32(value: usize, field: &str) -> Result<u32, ImageError> {
-    u32::try_from(value).map_err(|_| ImageError::Metal(format!("{field} exceeds u32")))
-}
-
 fn zero_output<const C: usize>(
     dst: &mut Image<f32, C>,
     dst_pixels: u32,
@@ -77,12 +61,7 @@ pub(crate) fn warp_affine<const C: usize>(
     interpolation: InterpolationMode,
     ctx: &MetalContext,
 ) -> Result<(), ImageError> {
-    // Match warp::affine::inverse_affine_matrix, including determinant overflow.
-    let inv = invert_affine_transform(m);
-    let singular = [inv[0], inv[1], inv[3], inv[4]].iter().all(|&v| v == 0.0);
-    if singular || inv.iter().any(|v| !v.is_finite()) {
-        return Err(ImageError::CannotComputeDeterminant);
-    }
+    let inv = crate::warp::affine::inverse_affine_matrix(m)?;
 
     if C != 3 || !matches!(interpolation, InterpolationMode::Bilinear) {
         return Err(ImageError::Metal(
