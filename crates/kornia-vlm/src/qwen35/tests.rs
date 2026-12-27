@@ -9,6 +9,7 @@ use hf_hub::{HFClientSync, HFError};
 use safetensors::{Dtype, SafeTensorError};
 use serde_json::{json, Value};
 
+use super::tokenizer::json;
 use super::weights::{Qwen35Weights, WeightsError};
 use super::*;
 use crate::hub::{HubClient, HubError};
@@ -938,5 +939,613 @@ fn published_checkpoint_matches_its_config() -> TestResult {
     let mut norm = vec![0.0; config.hidden_size];
     weights.read_f32_into("model.language_model.norm.weight", &mut norm)?;
     assert!(norm.iter().all(|v| v.is_finite() && *v != 0.0));
+    Ok(())
+}
+
+/// Word pattern of the published tokenizers, which only loads with the `tokenizers/regex` feature.
+const SPLIT_REGEX: &str = concat!(
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}",
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+);
+
+/// Writes a tokenizer with the listed special tokens, numbered from 0, and then the letter `a`.
+fn write_tokenizer(tokens: &[&str]) -> Result<tempfile::TempDir, Box<dyn Error>> {
+    let added = tokens.iter().enumerate().map(|(id, token)| {
+        json!({"id": id, "content": token, "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": false, "special": true})
+    });
+    let vocab = tokens.iter().chain(&["a"]).enumerate();
+    let vocab: serde_json::Map<_, _> = vocab.map(|(id, t)| (t.to_string(), json!(id))).collect();
+    let file = json!({
+        "version": "1.0", "truncation": null, "padding": null,
+        "added_tokens": added.collect::<Vec<_>>(),
+        "normalizer": null, "post_processor": null,
+        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+            {"type": "Split", "pattern": {"Regex": SPLIT_REGEX}, "behavior": "Isolated",
+                "invert": false},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
+                "use_regex": false}]},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false,
+            "use_regex": false},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null,
+            "continuing_subword_prefix": null, "end_of_word_suffix": null, "fuse_unk": false,
+            "byte_fallback": false, "ignore_merges": false, "vocab": vocab, "merges": []}
+    });
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("tokenizer.json"), file.to_string())?;
+    Ok(dir)
+}
+
+const SPECIAL_TOKENS: [&str; 6] = [
+    "<|endoftext|>",
+    "<|im_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+];
+
+#[test]
+fn tokenizer_stops_at_the_end_of_turn_and_of_text() -> TestResult {
+    let dir = write_tokenizer(&SPECIAL_TOKENS)?;
+    let tokenizer = Qwen35Tokenizer::from_dir(dir.path())?;
+    assert_eq!(tokenizer.stop_token_ids(), [1, 0]);
+    let ids = tokenizer.encode("<|vision_start|><|image_pad|><|vision_end|>a<|im_end|>")?;
+    assert_eq!(ids, [2, 4, 3, 6, 1]);
+    assert_eq!(format!("{tokenizer:?}"), "Qwen35Tokenizer { .. }");
+    Ok(())
+}
+
+#[test]
+fn decode_inverts_encode_and_drops_special_tokens_on_request() -> TestResult {
+    let dir = write_tokenizer(&SPECIAL_TOKENS)?;
+    let tokenizer = Qwen35Tokenizer::from_dir(dir.path())?;
+    let text = "<|vision_start|><|image_pad|><|vision_end|>a<|im_end|>";
+    let ids = tokenizer.encode(text)?;
+    assert_eq!(tokenizer.decode(&ids, false)?, text);
+    assert_eq!(tokenizer.decode(&ids, true)?, "a");
+    assert_eq!(tokenizer.decode(&[], false)?, "");
+    Ok(())
+}
+
+#[test]
+fn tokenizer_rejects_missing_tokens_and_files() -> TestResult {
+    for missing in SPECIAL_TOKENS {
+        let tokens: Vec<_> = SPECIAL_TOKENS
+            .into_iter()
+            .filter(|t| *t != missing)
+            .collect();
+        let dir = write_tokenizer(&tokens)?;
+        match Qwen35Tokenizer::from_dir(dir.path()).err() {
+            Some(Qwen35Error::Tokenizer(e)) => assert!(e.to_string().contains(missing), "{e}"),
+            other => panic!("{missing}: {other:?}"),
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let result = Qwen35Tokenizer::from_dir(dir.path()).err();
+    assert!(matches!(result, Some(Qwen35Error::Io { .. })), "{result:?}");
+    fs::write(dir.path().join("tokenizer.json"), "{}")?;
+    let result = Qwen35Tokenizer::from_dir(dir.path()).err();
+    assert!(
+        matches!(result, Some(Qwen35Error::Tokenizer(_))),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// Formats without a generation prompt.
+fn format_turns(messages: &[Message]) -> Result<String, Qwen35Error> {
+    let options = ChatTemplateOptions {
+        add_generation_prompt: false,
+        ..Default::default()
+    };
+    Qwen35Tokenizer::format_chat(messages, &[], &options)
+}
+
+#[test]
+fn json_keeps_key_order_and_spaces_separators() -> TestResult {
+    let text = r#"{"z": [1, -2, {"b": null, "a": true}], "a<b>&": "é\n\"\\\u001f\u007f, : 😀", "e": [], "o": {}}"#;
+    let value: Value = serde_json::from_str(text)?;
+    assert_eq!(json(&value), text.replace("\\u007f", "\u{7f}"));
+    Ok(())
+}
+
+#[test]
+fn json_floats_match_reference_text() {
+    for (value, expected) in [
+        (0.0, "0.0"),
+        (-0.0, "-0.0"),
+        (1.0, "1.0"),
+        (1e-4, "0.0001"),
+        (0.00012345, "0.00012345"),
+        (1e-5, "1e-05"),
+        (1e-7, "1e-07"),
+        (-3.5e-6, "-3.5e-06"),
+        (1e15, "1000000000000000.0"),
+        (9999999999999998.0, "9999999999999998.0"),
+        (1e16, "1e+16"),
+        (1.5e300, "1.5e+300"),
+        (123456789.125, "123456789.125"),
+        (0.30000000000000004, "0.30000000000000004"),
+        // Halfway between two shortest texts; the even digit is kept.
+        (1041030259525362.2, "1041030259525362.2"),
+        (9.999e-5, "9.999e-05"),
+        (5e-324, "5e-324"),
+        (f64::MAX, "1.7976931348623157e+308"),
+    ] {
+        assert_eq!(json(&json!(value)), expected);
+        assert_eq!(
+            json(&json!({"x": [value]})),
+            format!("{{\"x\": [{expected}]}}")
+        );
+    }
+    assert_eq!(
+        json(&json!([u64::MAX, i64::MIN])),
+        "[18446744073709551615, -9223372036854775808]"
+    );
+}
+
+#[test]
+fn chat_writes_argument_scalars_as_text() -> TestResult {
+    let arguments = json!({"n": null, "t": true, "f": false, "s": " a\nb<c> ", "i": 7,
+        "x": 1e-5, "o": {"k": [true, null]}, "e": ""});
+    let mut call = Message::new(Role::Assistant, "");
+    call.tool_calls.push(ToolCall {
+        name: "act".into(),
+        arguments: arguments.as_object().ok_or("object")?.clone(),
+    });
+    let prompt = format_turns(&[Message::new(Role::User, "Go"), call])?;
+    let parameters = [
+        ("n", "None"),
+        ("t", "True"),
+        ("f", "False"),
+        ("s", " a\nb<c> "),
+        ("i", "7"),
+        ("x", "1e-05"),
+        ("o", "{\"k\": [true, null]}"),
+        ("e", ""),
+    ]
+    .map(|(name, value)| format!("<parameter={name}>\n{value}\n</parameter>\n"))
+    .concat();
+    assert_eq!(
+        prompt,
+        format!(
+            "<|im_start|>user\nGo<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n\
+             <tool_call>\n<function=act>\n{parameters}</function>\n</tool_call><|im_end|>\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_keeps_reasoning_only_after_the_last_query() -> TestResult {
+    let thought = "<think>\nold\n</think>\n\nanswer";
+    let messages = [
+        Message::new(Role::User, "q"),
+        Message::new(Role::Assistant, thought),
+        Message::new(Role::User, "<tool_response>\nr\n</tool_response>"),
+        Message::new(Role::Assistant, thought),
+    ];
+    let kept = "<|im_start|>assistant\n<think>\nold\n</think>\n\nanswer<|im_end|>\n";
+    assert_eq!(format_turns(&messages)?.matches(kept).count(), 2);
+
+    let mut messages = messages.to_vec();
+    messages.push(Message::new(Role::User, "next"));
+    let prompt = format_turns(&messages)?;
+    assert!(!prompt.contains("old"), "{prompt}");
+    assert_eq!(
+        prompt
+            .matches("<|im_start|>assistant\nanswer<|im_end|>\n")
+            .count(),
+        2
+    );
+
+    let mut explicit = Message::new(Role::Assistant, "a</think>b");
+    explicit.reasoning_content = Some(" why ".into());
+    let prompt = format_turns(&[Message::new(Role::User, "q"), explicit])?;
+    assert!(
+        prompt.ends_with("<think>\nwhy\n</think>\n\na</think>b<|im_end|>\n"),
+        "{prompt}"
+    );
+    Ok(())
+}
+
+/// Only a message that both opens and closes the tool result tag is not a query.
+#[test]
+fn chat_counts_an_unclosed_tool_result_as_a_query() -> TestResult {
+    let answer = Message::new(Role::Assistant, "<think>\nold\n</think>\n\nanswer");
+    for query in ["<tool_response> is a tag", "What is </tool_response>"] {
+        let alone = format_turns(&[Message::new(Role::User, query)])?;
+        assert_eq!(alone, format!("<|im_start|>user\n{query}<|im_end|>\n"));
+        let first = Message::new(Role::User, "q");
+        let prompt = format_turns(&[first, answer.clone(), Message::new(Role::User, query)])?;
+        assert!(!prompt.contains("old"), "{prompt}");
+    }
+    Ok(())
+}
+
+#[test]
+fn default_prompt_ends_with_an_empty_reasoning_block() -> TestResult {
+    let user = [Message::new(Role::User, "q")];
+    let mut options = ChatTemplateOptions::default();
+    let prompt = Qwen35Tokenizer::format_chat(&user, &[], &options)?;
+    let start = "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n";
+    assert_eq!(prompt, format!("{start}<think>\n\n</think>\n\n"));
+    options.enable_thinking = true;
+    let prompt = Qwen35Tokenizer::format_chat(&user, &[], &options)?;
+    assert_eq!(prompt, format!("{start}<think>\n"));
+
+    let mut image = Message::new(Role::User, "q");
+    image.content.push(ContentPart::Image);
+    let prompt = Qwen35Tokenizer::format_chat(&[image], &[], &ChatTemplateOptions::default())?;
+    assert!(prompt.contains("<|image_pad|>"), "{prompt}");
+    assert!(!prompt.contains("Picture 1:"), "{prompt}");
+    Ok(())
+}
+
+#[test]
+fn chat_gives_later_answers_an_empty_reasoning_block() -> TestResult {
+    let messages = [
+        Message::new(Role::User, "q"),
+        Message::new(Role::Assistant, "Hi"),
+        Message::new(Role::Assistant, ""),
+    ];
+    assert_eq!(
+        format_turns(&messages)?,
+        "<|im_start|>user\nq<|im_end|>\n\
+         <|im_start|>assistant\n<think>\n\n</think>\n\nHi<|im_end|>\n\
+         <|im_start|>assistant\n<think>\n\n</think>\n\n<|im_end|>\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_splits_reasoning_at_the_outer_tags_and_keeps_indentation() -> TestResult {
+    let format = |answer: &str| {
+        format_turns(&[
+            Message::new(Role::User, "q"),
+            Message::new(Role::Assistant, answer),
+        ])
+    };
+    let start = "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\na\n</think>\n\n";
+    assert_eq!(
+        format("<think>\na\n</think>\nb</think>\n\nc")?,
+        format!("{start}c<|im_end|>\n")
+    );
+    assert_eq!(
+        format("<think>\na\n</think>\n\n  b\n c")?,
+        format!("{start}  b\n c<|im_end|>\n")
+    );
+    Ok(())
+}
+
+/// Only a tool result that follows another message opens a user turn.
+#[test]
+fn chat_opens_no_turn_for_a_leading_tool_result() -> TestResult {
+    let result = Message::new(Role::Tool, "r");
+    let user = Message::new(Role::User, "q");
+    let tail = "\n<tool_response>\nr\n</tool_response><|im_end|>\n<|im_start|>user\nq<|im_end|>\n";
+    assert_eq!(format_turns(&[result.clone(), user.clone()])?, tail);
+    let messages = [Message::new(Role::System, "S"), result, user];
+    let expected = format!("<|im_start|>system\nS<|im_end|>\n<|im_start|>user{tail}");
+    assert_eq!(format_turns(&messages)?, expected);
+    Ok(())
+}
+
+#[test]
+fn chat_numbers_images_and_videos_across_messages() -> TestResult {
+    let mut first = Message::new(Role::User, "a");
+    first
+        .content
+        .extend([ContentPart::Image, ContentPart::Video]);
+    let mut second = Message::new(Role::Tool, "b");
+    second.content.push(ContentPart::Image);
+    let options = ChatTemplateOptions {
+        add_vision_id: true,
+        add_generation_prompt: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        Qwen35Tokenizer::format_chat(&[first, second], &[], &options)?,
+        "<|im_start|>user\naPicture 1: <|vision_start|><|image_pad|><|vision_end|>\
+         Video 1: <|vision_start|><|video_pad|><|vision_end|><|im_end|>\n\
+         <|im_start|>user\n<tool_response>\n\
+         bPicture 2: <|vision_start|><|image_pad|><|vision_end|>\n</tool_response><|im_end|>\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_writes_an_empty_system_turn_only_without_tools() -> TestResult {
+    let messages = [
+        Message::new(Role::System, " "),
+        Message::new(Role::User, "q"),
+    ];
+    let prompt = format_turns(&messages)?;
+    assert!(
+        prompt.starts_with("<|im_start|>system\n<|im_end|>\n"),
+        "{prompt}"
+    );
+    let tools = [ToolDefinition(json!({"name": "f"}))];
+    let prompt = Qwen35Tokenizer::format_chat(&messages, &tools, &Default::default())?;
+    assert!(
+        prompt.contains("</IMPORTANT><|im_end|>\n<|im_start|>user\nq"),
+        "{prompt}"
+    );
+    Ok(())
+}
+
+#[test]
+fn chat_rejects_invalid_messages() {
+    let user = Message::new(Role::User, "q");
+    let system = Message::new(Role::System, "s");
+    let with = |part: ContentPart| {
+        let mut message = system.clone();
+        message.content.push(part);
+        message
+    };
+    for (messages, expected) in [
+        (vec![], "no user query"),
+        (vec![system.clone()], "no user query"),
+        (
+            vec![Message::new(Role::User, "<tool_response></tool_response>")],
+            "no user query",
+        ),
+        (vec![user.clone(), system.clone()], "system"),
+        (vec![with(ContentPart::Image), user.clone()], "system"),
+        (vec![with(ContentPart::Video), user.clone()], "system"),
+    ] {
+        match format_turns(&messages) {
+            Err(Qwen35Error::InvalidChatInput(e)) => assert!(e.contains(expected), "{e}"),
+            other => panic!("{messages:?}: {other:?}"),
+        }
+    }
+}
+
+fn call_text(parameters: &str) -> String {
+    format!("<tool_call>\n<function=act>\n{parameters}</function>\n</tool_call>")
+}
+
+#[test]
+fn parser_reads_parameter_values() -> TestResult {
+    for (raw, expected) in [
+        ("0.5", json!(0.5)),
+        ("1.10", json!(1.1)),
+        ("-3", json!(-3)),
+        ("true", json!(true)),
+        ("True", json!(true)),
+        ("False", json!(false)),
+        ("None", json!(null)),
+        ("null", json!(null)),
+        ("007", json!("007")),
+        ("-9.250086831160303", json!(-9.250086831160303)),
+        ("1e400", json!("1e400")),
+        ("18446744073709551615", json!(u64::MAX)),
+        ("-0", json!(-0.0)),
+        ("1e30", json!(1e30)),
+        ("12345678901234567890123", json!("12345678901234567890123")),
+        (
+            "-12345678901234567890123",
+            json!("-12345678901234567890123"),
+        ),
+        (
+            "[12345678901234567890123]",
+            json!([12345678901234567890123.0]),
+        ),
+        ("red cup", json!("red cup")),
+        ("true story", json!("true story")),
+        ("", json!("")),
+        ("line 1\n\n  line 2\n", json!("line 1\n\n  line 2\n")),
+        ("a < b && c > d", json!("a < b && c > d")),
+        (
+            "say </tool_call> and </think>",
+            json!("say </tool_call> and </think>"),
+        ),
+        (
+            "say <tool_call> and </think>",
+            json!("say <tool_call> and </think>"),
+        ),
+        (
+            r#"{"z": [1, {"a": null}], "b": "é"}"#,
+            json!({"z": [1, {"a": null}], "b": "é"}),
+        ),
+    ] {
+        let text = call_text(&format!("<parameter=v>\n{raw}\n</parameter>\n"));
+        let output = parse_tool_calls(&text).map_err(|e| format!("{raw:?}: {e}"))?;
+        assert_eq!(output.tool_calls.len(), 1);
+        assert_eq!(output.tool_calls[0].arguments["v"], expected, "{raw:?}");
+        assert_eq!(
+            (output.content.as_str(), output.reasoning_content),
+            ("", None)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parser_splits_text_and_several_calls() -> TestResult {
+    let first = call_text("<parameter=z>\n1\n</parameter>\n<parameter=a>\n2\n</parameter>\n");
+    let output = parse_tool_calls(&format!("Moving now.\n\n{first}\n{}", call_text("")))?;
+    assert_eq!(output.content, "Moving now.");
+    let calls = &output.tool_calls;
+    assert_eq!((calls.len(), calls[0].name.as_str()), (2, "act"));
+    assert!(calls[0].arguments.keys().eq(["z", "a"]));
+    assert!(calls[1].arguments.is_empty());
+
+    let output = parse_tool_calls(" Just text. ")?;
+    assert_eq!(
+        (output.content.as_str(), output.tool_calls.len()),
+        ("Just text.", 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn parser_splits_reasoning_with_or_without_its_opening_tag() -> TestResult {
+    let call = call_text("<parameter=v>\n1\n</parameter>\n");
+    for (text, reasoning, content, calls) in [
+        (
+            "<think>\nwhy\n</think>\n\nyes".to_string(),
+            Some("why"),
+            "yes",
+            0,
+        ),
+        ("why\n</think>\n\nyes".to_string(), Some("why"), "yes", 0),
+        ("<think>\n\n</think>\n\nyes".to_string(), None, "yes", 0),
+        (
+            format!("why\n</think>\n\nok\n\n{call}"),
+            Some("why"),
+            "ok",
+            1,
+        ),
+        // A call drafted while reasoning is not made.
+        (
+            format!("{call}\n</think>\n\nno"),
+            Some(call.as_str()),
+            "no",
+            0,
+        ),
+        // Without an open call, a parameter tag is only mentioned.
+        (
+            "I need <parameter=x> here.\n</think>\n\nThe answer is 4.".to_string(),
+            Some("I need <parameter=x> here."),
+            "The answer is 4.",
+            0,
+        ),
+        (
+            format!("I will fill <parameter=v> now.\n</think>{call}"),
+            Some("I will fill <parameter=v> now."),
+            "",
+            1,
+        ),
+        (
+            format!("{call} has <parameter=v>\n</think>\n\nno"),
+            Some(format!("{call} has <parameter=v>").as_str()),
+            "no",
+            0,
+        ),
+        (
+            "<think>use <parameter=x></think>no".to_string(),
+            Some("use <parameter=x>"),
+            "no",
+            0,
+        ),
+        // A call tag that no function tag follows is only mentioned.
+        (
+            "I emit <tool_call> with <function=f> and <parameter=x>.\n</think>\n\nok".to_string(),
+            Some("I emit <tool_call> with <function=f> and <parameter=x>."),
+            "ok",
+            0,
+        ),
+        (
+            "<think>I emit <tool_call> with <parameter=x>.\n</think>\n\nok".to_string(),
+            Some("I emit <tool_call> with <parameter=x>."),
+            "ok",
+            0,
+        ),
+        // Without an open parameter, a call that was started is a draft.
+        (
+            "I emit <tool_call><function=f>.\n</think>\n\nok".to_string(),
+            Some("I emit <tool_call><function=f>."),
+            "ok",
+            0,
+        ),
+        // After `<think>`, even an open call is a draft.
+        (
+            "<think>I emit <tool_call><function=f><parameter=x>.\n</think>\n\nok".to_string(),
+            Some("I emit <tool_call><function=f><parameter=x>."),
+            "ok",
+            0,
+        ),
+        (
+            "  <think>I emit <tool_call><function=f><parameter=x>\n</think>\n\nok".to_string(),
+            Some("I emit <tool_call><function=f><parameter=x>"),
+            "ok",
+            0,
+        ),
+    ] {
+        let output = parse_tool_calls(&text)?;
+        assert_eq!(output.reasoning_content.as_deref(), reasoning, "{text}");
+        assert_eq!(
+            (output.content.as_str(), output.tool_calls.len()),
+            (content, calls),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+/// Reasoning ends at its own closing tag, not at one in a parameter value of the call after it.
+#[test]
+fn parser_keeps_a_closing_tag_in_a_value_after_a_mentioned_call_tag() -> TestResult {
+    let call = call_text("<parameter=v>\nsay </think> x\n</parameter>\n");
+    let output = parse_tool_calls(&format!("Use <tool_call> now.\n</think>\n\n{call}"))?;
+    let reasoning = output.reasoning_content.as_deref();
+    assert_eq!(reasoning, Some("Use <tool_call> now."));
+    assert_eq!((output.content.as_str(), output.tool_calls.len()), ("", 1));
+    assert_eq!(output.tool_calls[0].arguments["v"], "say </think> x");
+    Ok(())
+}
+
+#[test]
+fn parser_rejects_malformed_tags() {
+    let value = "<parameter=v>\n1\n</parameter>\n";
+    for text in [
+        "<think>\nnever closed".to_string(),
+        "<tool_call>".to_string(),
+        "<tool_call>\n{\"name\": \"act\"}\n</tool_call>".to_string(),
+        "text </tool_call>".to_string(),
+        "why\n</think>\n\nyes</think>".to_string(),
+        format!(
+            "{}\n</think>",
+            call_text("<parameter=v>\n</think>\n</parameter>\n")
+        ),
+        // The mentioned tag does not hide the unclosed call after it.
+        "Use <tool_call> now.\n<tool_call>\n<function=act>\n<parameter=v>\nsay </think> x"
+            .to_string(),
+        format!("<tool_call>\n<function=act>\n{value}</function>"),
+        format!("<tool_call>\n<function=act>\n{value}</tool_call>"),
+        format!("<tool_call>\n<function=>\n{value}</function>\n</tool_call>"),
+        format!("<tool_call>\n<function=act\n{value}</function>\n</tool_call>"),
+        call_text("<parameter=v>\n1\n"),
+        format!("<tool_call>\n<function=a<b >\n{value}</function>\n</tool_call>"),
+        format!("<tool_call>\n<function=a<b>\n{value}</function>\n</tool_call>"),
+        call_text("<parameter=a<b>\n1\n</parameter>\n"),
+        call_text("<parameter=>\n1\n</parameter>\n"),
+        call_text("<parameter=   >\n1\n</parameter>\n"),
+        format!("<tool_call>\n<function=   >\n{value}</function>\n</tool_call>"),
+        call_text("<parameter= v >\n1\n</parameter>\n"),
+        format!("<tool_call>\n<function= act >\n{value}</function>\n</tool_call>"),
+        call_text("<parameter=u>1<parameter=v>2</parameter>\n"),
+        call_text("<parameter=u>1</function></parameter>\n"),
+        call_text("stray text\n"),
+        call_text(&format!("<parameter=u>\n1\n{value}")),
+        call_text(&format!("{value}{value}")),
+        format!("{}\n{}", call_text("<parameter=u>\n1\n"), call_text(value)),
+    ] {
+        let result = parse_tool_calls(&text);
+        assert!(
+            matches!(result, Err(Qwen35Error::InvalidToolCall(_))),
+            "{text}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn parsed_calls_format_back_to_the_same_text() -> TestResult {
+    let call = call_text(
+        "<parameter=pose>\n{\"y\": 0.2, \"x\": [1e-05, 2]}\n</parameter>\n\
+         <parameter=fast>\nTrue\n</parameter>\n<parameter=note>\na\n\nb\n</parameter>\n",
+    );
+    let text = format!("Moving.\n\n{call}\n{call}");
+    let output = parse_tool_calls(&format!("<think>\nwhy\n</think>\n\n{text}"))?;
+    let mut message = Message::new(Role::Assistant, output.content);
+    message.reasoning_content = output.reasoning_content;
+    message.tool_calls = output.tool_calls;
+    let prompt = format_turns(&[Message::new(Role::User, "q"), message])?;
+    assert!(
+        prompt.ends_with(&format!("<think>\nwhy\n</think>\n\n{text}<|im_end|>\n")),
+        "{prompt}"
+    );
     Ok(())
 }
