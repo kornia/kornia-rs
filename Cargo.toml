@@ -102,6 +102,7 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 rerun = "0.47"
 rustc-hash = "2"
+safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde-big-array = "0.5"
 serde_json = "1"

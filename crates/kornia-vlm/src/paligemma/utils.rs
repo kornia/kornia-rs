@@ -1,6 +1,6 @@
 // Taken from candle-examples
 use super::PaligemmaError;
-use crate::hub::HubClient;
+use crate::hub::{is_plain_path, HubClient};
 use std::{collections::HashSet, fs, path::PathBuf};
 
 /// Loads the safetensors files for a model from the hub based on a json index file.
@@ -32,10 +32,8 @@ pub(super) fn hub_load_safetensors(
         if let Some(file) = value.as_str() {
             // The index file is remote content: only accept plain `.safetensors` file names so a
             // tampered index cannot make us resolve paths outside the repo snapshot.
-            let is_plain_name = !file.is_empty()
-                && !file.contains(['/', '\\'])
-                && file != ".."
-                && file.ends_with(".safetensors");
+            let is_plain_name =
+                is_plain_path(file) && !file.contains('/') && file.ends_with(".safetensors");
             if !is_plain_name {
                 return Err(candle_core::Error::Msg(format!(
                     "invalid safetensors file name in weight map: {file:?}"

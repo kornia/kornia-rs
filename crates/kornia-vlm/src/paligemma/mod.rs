@@ -1,4 +1,6 @@
 mod model;
+#[cfg(test)]
+mod tests;
 mod token_output_stream;
 mod utils;
 
