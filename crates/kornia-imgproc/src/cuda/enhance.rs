@@ -1,6 +1,6 @@
 //! Flat f32 brightness adjustment with a per-device NVRTC fallback.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kornia_oxide_kernels as oxide;
@@ -24,17 +24,9 @@ extern "C" __global__ void adjust_brightness_f32(
 "#;
 
 fn fallback(ctx: &Arc<CudaContext>) -> Result<&'static CudaKernel, CudaColorError> {
-    static SLOTS: OnceLock<Vec<KernelCell>> = OnceLock::new();
-    if SLOTS.get().is_none() {
-        let count = CudaContext::device_count().map_err(|e| CudaColorError::Cuda(e.to_string()))?;
-        SLOTS.get_or_init(|| (0..count).map(|_| KernelCell::new()).collect());
-    }
-    let slot = SLOTS
-        .get()
-        .and_then(|slots| slots.get(ctx.ordinal()))
-        .ok_or_else(|| CudaColorError::Cuda("brightness device not enumerated".into()))?;
+    static NVRTC: KernelCell = KernelCell::new();
     get_kernel_cached(
-        slot,
+        &NVRTC,
         ctx,
         BRIGHTNESS_SRC,
         oxide::entry::ADJUST_BRIGHTNESS_F32,

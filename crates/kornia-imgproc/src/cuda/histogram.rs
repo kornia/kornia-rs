@@ -14,10 +14,10 @@
 //!   byte-for-byte.
 //! * `apply_lut_u8`: `dst[i] = lut[src[i]]`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 super::define_cuda_error!(
     /// Error type for the CUDA histogram launchers.
@@ -111,9 +111,9 @@ extern "C" __global__ void apply_lut_u8(
 }
 "#;
 
-static HISTOGRAM_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static EQUALIZE_LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static APPLY_LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+static HISTOGRAM_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static EQUALIZE_LUT_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static APPLY_LUT_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
 
 /// Accumulate the u8 histogram of `src` into `hist` (`num_bins` u32 bins,
 /// zeroed by the caller). Counts are exactly equal to the CPU's

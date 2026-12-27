@@ -6,12 +6,12 @@
 //! fails to load, their NVRTC twins below run.
 
 use std::any::Any;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError};
 use kornia_oxide_kernels::{self as oxide, entry};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 use super::dispatch::{device_slices, dims_u32, pair_residency, untyped_device_err, Residency};
 use crate::depth::cuda_host::MAX_GRID_DIM_Y;
@@ -95,7 +95,7 @@ fn flip_u8_kernel(
     index: usize,
     which: FlipKernel,
 ) -> Result<(&'static CudaKernel, u32), ImageError> {
-    static NVRTC: [OnceLock<Result<CudaKernel, String>>; 4] = [const { OnceLock::new() }; 4];
+    static NVRTC: [KernelCache<CudaKernel>; 4] = [const { KernelCache::new() }; 4];
     let (entry, src, [oxide_units, nvrtc_units]) = KERNELS[index];
     if let FlipKernel::Auto = which {
         // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the
