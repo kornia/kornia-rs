@@ -1,4 +1,5 @@
 pub mod paligemma;
+pub mod qwen35;
 pub mod smolvlm;
 pub mod smolvlm2;
 
