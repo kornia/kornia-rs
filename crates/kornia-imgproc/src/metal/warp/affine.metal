@@ -43,8 +43,8 @@ kernel void warp_affine_f32_bilinear(device const float *src [[buffer(0)]],
     float sx = params.m_inv[0] * gx + sx0;
     float sy = params.m_inv[3] * gx + sy0;
     // Preserve negative zero when the coordinate already lies on the boundary.
-    float sx_c = sx == 0.0f ? sx : clamp(sx, 0.0f, float(params.src_w - 1u));
-    float sy_c = sy == 0.0f ? sy : clamp(sy, 0.0f, float(params.src_h - 1u));
+    float sx_c = sx == 0.0f ? sx : clamp(sx, 0.0f, float(params.src_w) - 1.0f);
+    float sy_c = sy == 0.0f ? sy : clamp(sy, 0.0f, float(params.src_h) - 1.0f);
 
     // A large last index can round up to the extent in float on a near-constant axis.
     uint x0 = sx_c >= float(params.src_w) ? params.src_w - 1u : uint(sx_c);
