@@ -163,29 +163,32 @@ fn parity_at_simd_step_widths() -> Result<(), ImageError> {
 /// block. The luma blocks take every sum of four samples, 0 to 1020.
 #[test]
 fn bilinear_half_size_is_the_rounded_block_mean() -> Result<(), ImageError> {
-    let (w, h) = (2048, 4);
-    // The four samples of block column `k` are `(k + i) / 4`, `i` in 0..4: they sum to `k`.
-    let sample = |x: usize, y: usize| ((x / 2 + x % 2 + y % 2 * 2) / 4).min(255) as u8;
-    let mut data = Vec::with_capacity(w * h * 2);
-    for y in 0..h {
-        for m in 0..w / 2 {
-            let (u, v) = (sample(m, y), 255 - sample(m, y));
-            data.extend([u, sample(2 * m, y), v, sample(2 * m + 1, y)]);
+    // The output of the second size, 256 KiB, is large enough to be split between threads.
+    for (w, h) in [(2048, 4), (1024, 512)] {
+        // The four samples of block column `c` in block row `r` are `(c + r + i) / 4`, `i` in
+        // 0..4: they sum to `c + r`.
+        let sample = |x: usize, y: usize| ((x / 2 + y / 2 + x % 2 + y % 2 * 2) / 4).min(255) as u8;
+        let mut data = Vec::with_capacity(w * h * 2);
+        for y in 0..h {
+            for m in 0..w / 2 {
+                let (u, v) = (sample(m, y), 255 - sample(m, y));
+                data.extend([u, sample(2 * m, y), v, sample(2 * m + 1, y)]);
+            }
         }
-    }
-    let src = Uyvy8::from_size_vec(sz(w, h), data)?;
-    let mut dst = Uyvy8::from_size_val(sz(w / 2, h / 2), 0)?;
-    resize_fast_uyvy(&src, &mut dst, InterpolationMode::Bilinear)?;
-    let mean = |i: [usize; 4]| {
-        let sum: u32 = i.iter().map(|&i| src.as_slice()[i] as u32).sum();
-        ((sum + 2) / 4) as u8
-    };
-    for (i, px) in dst.as_slice().as_chunks::<4>().0.iter().enumerate() {
-        let (y, m) = (i / (w / 4), i % (w / 4));
-        let (a, b) = (2 * y * w * 2 + m * 8, (2 * y + 1) * w * 2 + m * 8);
-        let want =
-            [(0, 4), (1, 3), (2, 6), (5, 7)].map(|(j, k)| mean([a + j, a + k, b + j, b + k]));
-        assert_eq!(px, &want, "row {y}, group {m}");
+        let src = Uyvy8::from_size_vec(sz(w, h), data)?;
+        let mut dst = Uyvy8::from_size_val(sz(w / 2, h / 2), 0)?;
+        resize_fast_uyvy(&src, &mut dst, InterpolationMode::Bilinear)?;
+        let mean = |i: [usize; 4]| {
+            let sum: u32 = i.iter().map(|&i| src.as_slice()[i] as u32).sum();
+            ((sum + 2) / 4) as u8
+        };
+        for (i, px) in dst.as_slice().as_chunks::<4>().0.iter().enumerate() {
+            let (y, m) = (i / (w / 4), i % (w / 4));
+            let (a, b) = (2 * y * w * 2 + m * 8, (2 * y + 1) * w * 2 + m * 8);
+            let want =
+                [(0, 4), (1, 3), (2, 6), (5, 7)].map(|(j, k)| mean([a + j, a + k, b + j, b + k]));
+            assert_eq!(px, &want, "{w}x{h}, row {y}, group {m}");
+        }
     }
     Ok(())
 }

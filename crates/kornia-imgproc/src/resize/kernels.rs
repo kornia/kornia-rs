@@ -3,9 +3,9 @@
 //! This module centralizes the arch-specific fast paths used by the resize
 //! algorithms (`pyramid::pyrdown_2x_rgb_u8`, `pyramid::pyrup_2x_rgb_u8`,
 //! `separable::resize_separable_u8`, `bilinear::resize_bilinear_u8_nch`).
-//! Each public kernel is a dispatcher that selects the best implementation at
-//! compile time via `cfg`; algorithm code never carries `#[cfg(target_arch)]`
-//! pairs of its own.
+//! Each public kernel is a dispatcher that selects the best implementation by
+//! `cfg` and, on x86_64, by the CPU features found at run time; algorithm code
+//! never carries `#[cfg(target_arch)]` pairs of its own.
 //!
 //! # Kernels exposed
 //!
@@ -14,23 +14,24 @@
 //! - [`hinterp_row_rgb_u8`]     — 2× horizontal bilinear upscale of one RGB u8
 //!   row (used by pyrup). Scalar + aarch64 NEON.
 //! - [`blend_75_25_row`]        — byte-wise `0.75·a + 0.25·b` (rounded) via
-//!   the `vrhaddq_u8(a, vrhaddq_u8(a, b))` identity. Scalar + aarch64 NEON.
+//!   the `vrhaddq_u8(a, vrhaddq_u8(a, b))` identity. Scalar + aarch64 NEON + AVX2.
 //! - [`horizontal_row_rgb_u8`]  — Q14 separable horizontal pass for RGB.
 //!   Generic over channels via the `const C: usize` parameter. Scalar +
-//!   aarch64 NEON (C=3 and C=1) + AVX2 (C=3).
+//!   aarch64 NEON and AVX2 (C=3 and C=1).
 //! - [`horizontal_rows_rgb_u8_x4`] — 4-row NEON variant of the above that
 //!   shares one coefficient LUT fetch across four src rows. aarch64 only.
 //! - [`vertical_row`]           — Q14 separable vertical pass. Scalar +
-//!   aarch64 NEON.
+//!   aarch64 NEON + AVX2.
 //! - [`bilinear_row_u8`]        — Q14 two-row bilinear blend for one
-//!   destination row (generic `C`). Scalar + aarch64 NEON and SSE2 (C=1 only).
+//!   destination row (generic `C`). Scalar + aarch64 NEON, AVX2 and SSE2 (C=1
+//!   only).
 //! - [`nearest_row_u8`]         — LUT-gather nearest row (generic `C`).
 //!   Scalar (memcpy-bound).
 //! - [`nearest_row_uyvy`]       — LUT-gather nearest packed UYVY row. Scalar.
 //! - [`planes_from_uyvy_row`] / [`uyvy_row_from_planes`] — UYVY row to planes
-//!   and back. Scalar + aarch64 NEON.
+//!   and back. Scalar + aarch64 NEON + AVX2.
 //! - [`pyrdown_row_uyvy`]       — 2× box average of two packed UYVY rows.
-//!   Scalar + aarch64 NEON.
+//!   Scalar + aarch64 NEON + AVX2.
 //!
 //! # Adding a new backend
 //!
@@ -419,7 +420,14 @@ fn horizontal_row_c1<X: Copy + Into<u32>>(
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
     let done = unsafe { horizontal_row_c1_neon(src, out, kx, xsrc, xw, round1) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if crate::simd::cpu_features().has_avx2 {
+        // SAFETY: the CPU has AVX2.
+        unsafe { horizontal_row_c1_avx2(src, out, kx, xsrc, xw, round1) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let (xsrc, xw) = (&xsrc[done * kx..], &xw[done * kx..]);
     horizontal_row_c1_scalar(src, &mut out[done..], kx, xsrc, xw, round1);
@@ -482,6 +490,88 @@ fn horizontal_row_c1_neon<X: Copy + Into<u32>>(
         let sums = vqshrn_n_s32::<14>(vaddq_s32(sums, vdupq_n_s32(round1)));
         // SAFETY: `o` holds four `i16`s.
         unsafe { vst1_s16(o.as_mut_ptr(), sums) };
+    }
+    done
+}
+
+/// Four outputs per step; returns how many are done. Same grouping as
+/// `horizontal_row_c1_neon`, in blocks of sixteen taps and then at most one of
+/// eight; the last block is masked to the taps left.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn horizontal_row_c1_avx2<X: Copy + Into<u32>>(
+    src: &[u8],
+    out: &mut [i16],
+    kx: usize,
+    xsrc: &[X],
+    xw: &[i16],
+    round1: i32,
+) -> usize {
+    use std::arch::x86_64::*;
+    let span = kx.next_multiple_of(8);
+    let wide = span - span % 16;
+    // Covers taps `span - 16..span`; its high half is the mask of a last block of eight.
+    let mask: [i16; 16] = std::array::from_fn(|t| if t + span < kx + 16 { -1 } else { 0 });
+    // SAFETY: `mask` holds sixteen `i16`s.
+    let mask = unsafe { _mm256_loadu_si256(mask.as_ptr().cast()) };
+    let mut done = 0;
+    for (o, xs) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(xsrc.chunks_exact(4 * kx))
+    {
+        let Some(w) = xw[done * kx..].get(..3 * kx + span) else {
+            break;
+        };
+        done += 4;
+        let col = |i: usize| xs[i].into() as usize;
+        let first = [col(0), col(kx), col(2 * kx), col(3 * kx)];
+        let whole =
+            |i: usize| first[i] + span <= src.len() && col(i * kx + kx - 1) + 1 == first[i] + kx;
+        if !(whole(0) && whole(1) && whole(2) && whole(3)) {
+            horizontal_row_c1_scalar(src, o, kx, xs, w, round1);
+            continue;
+        }
+        let mut acc = [_mm256_setzero_si256(); 4];
+        for t in (0..wide).step_by(16) {
+            for (i, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: `t + 16 <= span`, `first[i] + span <= src.len()` and
+                // `i * kx + span <= w.len()`.
+                let (p, w) = unsafe {
+                    let p = _mm_loadu_si128(src.as_ptr().add(first[i] + t).cast());
+                    (p, _mm256_loadu_si256(w.as_ptr().add(i * kx + t).cast()))
+                };
+                let last = t + 16 == span;
+                let w = if last { _mm256_and_si256(w, mask) } else { w };
+                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(_mm256_cvtepu8_epi16(p), w));
+            }
+        }
+        if wide < span {
+            for (i, acc) in acc.iter_mut().enumerate() {
+                // SAFETY: `wide + 8 == span`, `first[i] + span <= src.len()` and
+                // `i * kx + span <= w.len()`.
+                let (p, w) = unsafe {
+                    let p = _mm_loadl_epi64(src.as_ptr().add(first[i] + wide).cast());
+                    (p, _mm_loadu_si128(w.as_ptr().add(i * kx + wide).cast()))
+                };
+                let w = _mm_and_si128(w, _mm256_extracti128_si256::<1>(mask));
+                let sums = _mm_madd_epi16(_mm_cvtepu8_epi16(p), w);
+                *acc = _mm256_add_epi32(*acc, _mm256_zextsi128_si256(sums));
+            }
+        }
+        let sums = _mm256_hadd_epi32(
+            _mm256_hadd_epi32(acc[0], acc[1]),
+            _mm256_hadd_epi32(acc[2], acc[3]),
+        );
+        let (low, high) = (
+            _mm256_castsi256_si128(sums),
+            _mm256_extracti128_si256::<1>(sums),
+        );
+        let sums = _mm_add_epi32(_mm_add_epi32(low, high), _mm_set1_epi32(round1));
+        let sums = _mm_srai_epi32::<14>(sums);
+        // SAFETY: `o` holds four `i16`s.
+        unsafe { _mm_storel_epi64(o.as_mut_ptr().cast(), _mm_packs_epi32(sums, sums)) };
     }
     done
 }
@@ -1278,6 +1368,10 @@ fn bilinear_row_c1_simd(
 ) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
+        if crate::simd::cpu_features().has_avx2 {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { bilinear_row_c1_avx2(row0, row1, x, fy, fy1, dst_row) };
+        }
         // SAFETY: SSE2 is part of x86_64; every access is bounds-checked.
         return unsafe { bilinear_row_c1_sse2(row0, row1, x, fy, fy1, dst_row) };
     }
@@ -1369,6 +1463,102 @@ unsafe fn bilinear_row_c1_sse2(
         i += STEP;
     }
     i
+}
+
+/// Sixteen outputs per step with the arithmetic of [`bilinear_row_c1_sse2`]. Each
+/// 128-bit lane picks the taps of eight outputs from its own 32-column window;
+/// [`bilinear_row_c1_sse2`] takes groups that span more columns or start too close
+/// to the row end, and the outputs after the last group. Returns how many outputs
+/// are done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn bilinear_row_c1_avx2(
+    row0: &[u8],
+    row1: &[u8],
+    x: &BilinearXTaps<'_>,
+    fy: u32,
+    fy1: u32,
+    dst_row: &mut [u8],
+) -> usize {
+    use std::arch::x86_64::*;
+    let low14 = _mm256_set1_epi32((1 << 14) - 1);
+    let round = _mm256_set1_epi32(1 << 27);
+    // (fy1, fy) as i16 pairs; both <= 2^14.
+    let wy = _mm256_set1_epi32((fy1 | (fy << 16)) as i32);
+    let zero = _mm256_setzero_si256();
+    // Outputs `i..i + 4` in the low lane, `i + 8..i + 12` in the high one.
+    let quads = |v: &[u32; 16], i: usize| {
+        let (low, high) = (&v[i..i + 4], &v[i + 8..i + 12]);
+        // SAFETY: `low` and `high` hold four `u32`s each.
+        unsafe { _mm256_loadu2_m128i(high.as_ptr().cast(), low.as_ptr().cast()) }
+    };
+    let row_len = row0.len().min(row1.len());
+    let taps = x.ofs.as_chunks::<16>().0.iter();
+    let taps = taps
+        .zip(x.fx.as_chunks::<16>().0)
+        .zip(x.fx1.as_chunks::<16>().0);
+    let mut done = 0;
+    for (d, ((ofs, fx), fx1)) in dst_row.as_chunks_mut::<16>().0.iter_mut().zip(taps) {
+        done += 16;
+        let fits = |i: usize| ofs[i + 7] <= ofs[i] + 30 && ofs[i] as usize + 32 <= row_len;
+        if !(fits(0) && fits(8)) {
+            let x = BilinearXTaps { ofs, fx, fx1 };
+            // SAFETY: AVX2 implies SSE2; every access is bounds-checked.
+            unsafe { bilinear_row_c1_sse2(row0, row1, &x, fy, fy1, d) };
+            continue;
+        }
+        let first = _mm256_set_m128i(_mm_set1_epi32(ofs[8] as i32), _mm_set1_epi32(ofs[0] as i32));
+        let left = _mm256_packs_epi32(
+            _mm256_sub_epi32(quads(ofs, 0), first),
+            _mm256_sub_epi32(quads(ofs, 4), first),
+        );
+        // Byte pairs `(left, left + 1)`, biased so that the shuffle of each window half
+        // gives zero for the columns of the other half.
+        let columns = _mm256_or_si256(left, _mm256_slli_epi16::<8>(left));
+        let near = _mm256_add_epi8(columns, _mm256_set1_epi16(0x7170));
+        let far = _mm256_add_epi8(columns, _mm256_set1_epi16(0xF1F0_u16 as i16));
+        let pairs = |row: &[u8]| {
+            let half = |at: usize| {
+                let (low, high) = (ofs[0] as usize + at, ofs[8] as usize + at);
+                let (low, high) = (&row[low..low + 16], &row[high..high + 16]);
+                // SAFETY: `low` and `high` hold 16 bytes each.
+                unsafe { _mm256_loadu2_m128i(high.as_ptr().cast(), low.as_ptr().cast()) }
+            };
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(half(0), near),
+                _mm256_shuffle_epi8(half(16), far),
+            )
+        };
+        let (a, b) = (pairs(row0), pairs(row1));
+        let blend = |pa: __m256i, pb: __m256i, i: usize| {
+            let wx = _mm256_or_si256(quads(fx1, i), _mm256_slli_epi32::<16>(quads(fx, i)));
+            let (top, bot) = (_mm256_madd_epi16(pa, wx), _mm256_madd_epi16(pb, wx));
+            let hi = _mm256_or_si256(
+                _mm256_srli_epi32::<14>(top),
+                _mm256_slli_epi32::<16>(_mm256_srli_epi32::<14>(bot)),
+            );
+            let lo = _mm256_or_si256(
+                _mm256_and_si256(top, low14),
+                _mm256_slli_epi32::<16>(_mm256_and_si256(bot, low14)),
+            );
+            let l = _mm256_add_epi32(_mm256_madd_epi16(lo, wy), round);
+            let sum = _mm256_add_epi32(_mm256_madd_epi16(hi, wy), _mm256_srli_epi32::<14>(l));
+            _mm256_srli_epi32::<14>(sum)
+        };
+        let (a_low, b_low) = (_mm256_unpacklo_epi8(a, zero), _mm256_unpacklo_epi8(b, zero));
+        let (a_high, b_high) = (_mm256_unpackhi_epi8(a, zero), _mm256_unpackhi_epi8(b, zero));
+        let v = _mm256_packs_epi32(blend(a_low, b_low, 0), blend(a_high, b_high, 4));
+        let v = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi16(v, v));
+        // SAFETY: `d` holds sixteen `u8`s.
+        unsafe { _mm_storeu_si128(d.as_mut_ptr().cast(), _mm256_castsi256_si128(v)) };
+    }
+    let tail = BilinearXTaps {
+        ofs: &x.ofs[done..],
+        fx: &x.fx[done..],
+        fx1: &x.fx1[done..],
+    };
+    // SAFETY: AVX2 implies SSE2; every access is bounds-checked.
+    done + unsafe { bilinear_row_c1_sse2(row0, row1, &tail, fy, fy1, &mut dst_row[done..]) }
 }
 
 /// Eight outputs per step, the same integers as [`bilinear_row_u8_scalar`]: the
@@ -1626,7 +1816,14 @@ pub(super) fn planes_from_uyvy_row(src_row: &[u8], planes: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
     let done = unsafe { planes_from_uyvy_row_neon(src_row, y, u, v) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if crate::simd::cpu_features().has_avx2 {
+        // SAFETY: the CPU has AVX2.
+        unsafe { planes_from_uyvy_row_avx2(src_row, y, u, v) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let luma = y[done * 2..].as_chunks_mut::<2>().0.iter_mut();
     let groups = src_row[done * 4..].as_chunks::<4>().0.iter();
@@ -1658,6 +1855,44 @@ fn planes_from_uyvy_row_neon(src: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8
     done
 }
 
+/// Sixteen `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn planes_from_uyvy_row_avx2(src: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let even = _mm256_set1_epi16(0xFF);
+    // Packing works per 128-bit lane, so 64-bit blocks come out in order 0, 2, 1, 3.
+    let evens = |a, b| _mm256_packus_epi16(_mm256_and_si256(a, even), _mm256_and_si256(b, even));
+    let odds = |a, b| _mm256_packus_epi16(_mm256_srli_epi16::<8>(a), _mm256_srli_epi16::<8>(b));
+    let luma = y.as_chunks_mut::<32>().0.iter_mut();
+    let chroma = u.as_chunks_mut::<16>().0.iter_mut();
+    let chroma = chroma.zip(v.as_chunks_mut::<16>().0);
+    let mut done = 0;
+    for ((px, y), (u, v)) in src.as_chunks::<64>().0.iter().zip(luma).zip(chroma) {
+        // SAFETY: `px` holds 64 bytes.
+        let (a, b) = unsafe {
+            let p = px.as_ptr();
+            (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+            )
+        };
+        let luma = _mm256_permute4x64_epi64::<0xD8>(odds(a, b));
+        let uv = _mm256_permute4x64_epi64::<0xD8>(evens(a, b));
+        let uv = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+            _mm256_and_si256(uv, even),
+            _mm256_srli_epi16::<8>(uv),
+        ));
+        // SAFETY: `y` holds 32 bytes, `u` and `v` 16 each.
+        unsafe {
+            _mm256_storeu_si256(y.as_mut_ptr().cast(), luma);
+            _mm256_storeu2_m128i(v.as_mut_ptr().cast(), u.as_mut_ptr().cast(), uv);
+        }
+        done += 16;
+    }
+    done
+}
+
 /// Inverse of [`planes_from_uyvy_row`].
 #[inline]
 pub(super) fn uyvy_row_from_planes(planes: &[u8], dst_row: &mut [u8]) {
@@ -1666,7 +1901,14 @@ pub(super) fn uyvy_row_from_planes(planes: &[u8], dst_row: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
     let done = unsafe { uyvy_row_from_planes_neon(y, u, v, dst_row) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if crate::simd::cpu_features().has_avx2 {
+        // SAFETY: the CPU has AVX2.
+        unsafe { uyvy_row_from_planes_avx2(y, u, v, dst_row) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let luma = y[done * 2..].as_chunks::<2>().0.iter();
     let groups = dst_row[done * 4..].as_chunks_mut::<4>().0.iter_mut();
@@ -1699,6 +1941,37 @@ fn uyvy_row_from_planes_neon(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) -> us
     done
 }
 
+/// Sixteen `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn uyvy_row_from_planes_avx2(y: &[u8], u: &[u8], v: &[u8], dst: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let luma = y.as_chunks::<32>().0.iter();
+    let chroma = u.as_chunks::<16>().0.iter().zip(v.as_chunks::<16>().0);
+    let mut done = 0;
+    for ((px, y), (u, v)) in dst.as_chunks_mut::<64>().0.iter_mut().zip(luma).zip(chroma) {
+        // SAFETY: `y` holds 32 bytes, `u` and `v` 16 each.
+        let (y, u, v) = unsafe {
+            (
+                _mm256_loadu_si256(y.as_ptr().cast()),
+                _mm_loadu_si128(u.as_ptr().cast()),
+                _mm_loadu_si128(v.as_ptr().cast()),
+            )
+        };
+        let uv = _mm256_set_m128i(_mm_unpackhi_epi8(u, v), _mm_unpacklo_epi8(u, v));
+        // Groups 0-3 and 8-11, then 4-7 and 12-15.
+        let (a, b) = (_mm256_unpacklo_epi8(uv, y), _mm256_unpackhi_epi8(uv, y));
+        // SAFETY: `px` holds 64 bytes.
+        unsafe {
+            let p = px.as_mut_ptr();
+            _mm256_storeu_si256(p.cast(), _mm256_permute2x128_si256::<0x20>(a, b));
+            _mm256_storeu_si256(p.add(32).cast(), _mm256_permute2x128_si256::<0x31>(a, b));
+        }
+        done += 16;
+    }
+    done
+}
+
 /// Halve two packed UYVY rows into one: each output sample is the rounded mean
 /// `(a + b + c + d + 2) >> 2` of a 2x2 block of its own component. This equals
 /// [`bilinear_row_u8`] with every fraction at one half.
@@ -1707,7 +1980,14 @@ pub(super) fn pyrdown_row_uyvy(row0: &[u8], row1: &[u8], dst_row: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is baseline on aarch64.
     let done = unsafe { pyrdown_row_uyvy_neon(row0, row1, dst_row) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if crate::simd::cpu_features().has_avx2 {
+        // SAFETY: the CPU has AVX2.
+        unsafe { pyrdown_row_uyvy_avx2(row0, row1, dst_row) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let rows = row0[done * 8..].as_chunks::<8>().0.iter();
     let rows = rows.zip(row1[done * 8..].as_chunks::<8>().0);
@@ -1752,13 +2032,50 @@ fn pyrdown_row_uyvy_neon(row0: &[u8], row1: &[u8], dst_row: &mut [u8]) -> usize 
     done
 }
 
+/// Eight output `U Y0 V Y1` groups per step; returns how many groups are done.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn pyrdown_row_uyvy_avx2(row0: &[u8], row1: &[u8], dst_row: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    // Two source groups become the pairs `UU YY VV YY`, summed in output order.
+    let pairs = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 4, 1, 3, 2, 6, 5, 7, 8, 12, 9, 11, 10, 14, 13, 15,
+    ));
+    let sums = |v| _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, pairs), _mm256_set1_epi8(1));
+    let rows = row0
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(row1.as_chunks::<64>().0);
+    let mut done = 0;
+    for (px, (a, b)) in dst_row.as_chunks_mut::<32>().0.iter_mut().zip(rows) {
+        let mean = |i: usize| {
+            let (a, b) = (&a[i..i + 32], &b[i..i + 32]);
+            // SAFETY: `a` and `b` hold 32 bytes each.
+            let (a, b) = unsafe {
+                (
+                    _mm256_loadu_si256(a.as_ptr().cast()),
+                    _mm256_loadu_si256(b.as_ptr().cast()),
+                )
+            };
+            let sum = _mm256_add_epi16(sums(a), sums(b));
+            _mm256_srli_epi16::<2>(_mm256_add_epi16(sum, _mm256_set1_epi16(2)))
+        };
+        let out = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(mean(0), mean(32)));
+        // SAFETY: `px` holds 32 bytes.
+        unsafe { _mm256_storeu_si256(px.as_mut_ptr().cast(), out) };
+        done += 8;
+    }
+    done
+}
+
 #[cfg(test)]
 mod bilinear_row_tests {
     use super::super::bilinear::{bilinear_axis_lut, bilinear_tap, Q14_SCALE};
     use super::*;
 
     /// The dispatched single-channel row (SIMD + scalar tail) equals the scalar
-    /// row byte for byte on every ORB pyramid level size and on odd widths.
+    /// row byte for byte on every ORB pyramid level size, on odd widths and on wide rows.
     #[test]
     fn simd_c1_row_equals_scalar() {
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
@@ -1778,6 +2095,11 @@ mod bilinear_row_tests {
             ((17, 5), (9, 3)),
             ((101, 4), (64, 3)),
             ((9, 3), (17, 5)),
+            // Eight outputs within 32 columns, then spanning more.
+            ((128, 4), (32, 3)),
+            ((101, 4), (17, 3)),
+            // Column offsets past 16 bits.
+            ((70_000, 2), (60_000, 1)),
         ];
         for ((sw, sh), (dw, dh)) in pairs.into_iter().chain(odd) {
             let src: Vec<u8> = (0..sw * sh)
@@ -1856,7 +2178,7 @@ mod tests {
     fn check_c1<X: Copy + Into<u32>>(column: impl Fn(i32) -> X) {
         let noise = |i: i32| ((i as u32).wrapping_mul(0x9E37_79B1) >> 24) as u8;
         let src: Vec<u8> = (0..67).map(noise).collect();
-        for kx in [1, 2, 4, 7, 8, 12, 18] {
+        for kx in [1, 2, 4, 7, 8, 12, 16, 18, 24, 25] {
             let windows = (1 - kx..67).flat_map(|x0| x0..x0 + kx);
             let xsrc: Vec<X> = windows.map(|x| column(x.clamp(0, 66))).collect();
             let weight = |i| (noise(i + 9) as i16 - 100) * 100;
