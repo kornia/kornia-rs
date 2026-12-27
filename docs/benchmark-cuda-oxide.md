@@ -16,6 +16,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
+| `vertical_flip_u8` (1, 3, 4 channels) | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.288, 0.384 | 1.55, 2.80, 3.52 (16 threads) | new op, no kernel on main |
 | `adjust_brightness_f32` | sm_87 (Orin), PTX sm_75 | yes | 0.891-0.894 | 1.57-1.61 (6 threads) | new op, no kernel on main |
 | `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.101, 0.445, 0.532 | not recorded | 0.97, 1.00, 1.00 median (unlocked) |
 
@@ -372,6 +373,29 @@ new too.
 - `bench_cuda_oxide` agrees where memory is the limit: fastest cycle 0.288 and 0.385 ms at 4K
   with 3 and 4 channels. Its other GPU times are not quoted: this GPU clocks down while the CPU
   arm runs and takes 0.2-0.4 s to recover, longer than a GPU arm.
+
+## `vertical_flip_u8`
+
+Reverse the order of the rows of a u8 image with any number of channels, 8 bytes/thread in
+blocks of 32x4. When both buffers and the row length in bytes are multiples of 4, a thread
+copies two words, when they are even, four half-words, else bytes. These units are one block
+stride apart. New op: the NVRTC fallback, which copies the same units, is new too.
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 36 registers, 0 bytes stack, 0 spills.
+- **Against NPP 12.4.1** (`nppiMirror_8u_C{1,3,4}R_Ctx`), measured like the horizontal flips
+  above, ms, kornia / NPP; the script is in the pull request that added the kernel:
+
+  | Channels | Pairs | 1920x1080 | 1918x1080 | 1919x1080 | 3840x2160 |
+  |---:|---:|---:|---:|---:|---:|
+  | 1 | 1 | 0.0082 / 0.0223 | 0.0105 / 0.0211 | 0.0107 / 0.0212 | 0.0166 / 0.0761 |
+  | 1 | 8 | 0.0222 / 0.0359 | 0.0225 / 0.0364 | 0.0225 / 0.0365 | 0.0958 / 0.1388 |
+  | 3 | 1 | 0.0120 / 0.0264 | 0.0182 / 0.0297 | 0.0237 / 0.0300 | 0.2879 / 0.2781 |
+  | 3 | 8 | 0.0718 / 0.0713 | 0.0701 / 0.0715 | 0.0702 / 0.0715 | 0.2875 / 0.2781 |
+  | 4 | 1 | 0.0170 / 0.0219 | 0.0188 / 0.0240 | 0.0192 / 0.0250 | 0.4018 / 0.3884 |
+  | 4 | 8 | 0.0960 / 0.0932 | 0.0938 / 0.0905 | 0.0939 / 0.0906 | 0.3841 / 0.3777 |
+- **Bytes per thread:** 4 take as long as 8 from memory and up to 1.5 times as long from the
+  cache. 16 need a 16-byte stack frame; they take about as long as 8 when the row length is
+  even, and 1.3 to 4.0 times as long when it is odd.
 
 ## `adjust_brightness_f32`
 

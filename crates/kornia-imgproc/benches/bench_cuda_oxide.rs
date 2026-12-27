@@ -34,7 +34,7 @@ use kornia_imgproc::{
         swizzle::{launch_bgr_from_rgb_u8, launch_rgb_from_rgba_u8},
         CudaColorError,
     },
-    flip::horizontal_flip,
+    flip::{horizontal_flip, vertical_flip},
     interpolation::InterpolationMode,
     warp::{get_rotation_matrix2d, warp_affine_u8},
 };
@@ -256,6 +256,15 @@ const fn hflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     }
 }
 
+/// `vertical_flip` at `size`, as [`hflip`].
+const fn vflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
+    Case {
+        cpu: |size, input| cpu_op::<C, C>(size, input, vertical_flip),
+        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, vertical_flip),
+        ..hflip::<C>(op, size)
+    }
+}
+
 /// `warp_affine_u8` with nearest sampling: a rotation by 30 degrees about the center.
 fn rotate_nearest<const C: usize>(
     src: &Image<u8, C>,
@@ -306,6 +315,15 @@ const CASES: &[Case] = &[
     hflip::<4>("horizontal_flip_u8_c4", (320, 240)),
     hflip::<4>("horizontal_flip_u8_c4", (1920, 1080)),
     hflip::<4>("horizontal_flip_u8_c4", (3840, 2160)),
+    vflip::<1>("vertical_flip_u8 (1 ch)", (320, 240)),
+    vflip::<1>("vertical_flip_u8 (1 ch)", (1920, 1080)),
+    vflip::<1>("vertical_flip_u8 (1 ch)", (3840, 2160)),
+    vflip::<3>("vertical_flip_u8 (3 ch)", (320, 240)),
+    vflip::<3>("vertical_flip_u8 (3 ch)", (1920, 1080)),
+    vflip::<3>("vertical_flip_u8 (3 ch)", (3840, 2160)),
+    vflip::<4>("vertical_flip_u8 (4 ch)", (320, 240)),
+    vflip::<4>("vertical_flip_u8 (4 ch)", (1920, 1080)),
+    vflip::<4>("vertical_flip_u8 (4 ch)", (3840, 2160)),
     warp_nearest::<1>("warp_affine_u8_nearest_c1", (320, 240)),
     warp_nearest::<1>("warp_affine_u8_nearest_c1", (1920, 1080)),
     warp_nearest::<1>("warp_affine_u8_nearest_c1", (3840, 2160)),
@@ -415,7 +433,7 @@ fn main() {
         Err(_) => "NVRTC fallback",
     };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  warp: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  vflip: {}  warp: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
         path("gray_from_rgb_u8"),
         path("bgr_from_rgb_u8"),
@@ -423,6 +441,7 @@ fn main() {
         path("rgb_from_rgba_u8"),
         path("rgb_from_bgra_u8"),
         path("horizontal_flip_u8_c3"),
+        path("vertical_flip_u8"),
         path("warp_affine_u8_nearest_c3"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
@@ -437,8 +456,8 @@ fn main() {
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     for case in CASES {
-        // On a base without the kernel, `horizontal_flip` only has a CPU path.
-        if case.op.starts_with("horizontal_flip") && !ENTRIES.contains(&case.op) {
+        // On a base without the kernel, a flip only has a CPU path.
+        if case.op.contains("_flip_") && !ENTRIES.iter().any(|e| case.op.starts_with(e)) {
             continue;
         }
         let (w, h) = case.size;
