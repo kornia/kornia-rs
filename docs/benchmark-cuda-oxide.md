@@ -392,8 +392,9 @@ stride apart. New op: the NVRTC fallback, which copies the same units, is new to
   | 3 | 8 | 0.0718 / 0.0713 | 0.0701 / 0.0715 | 0.0702 / 0.0715 | 0.2875 / 0.2781 |
   | 4 | 1 | 0.0170 / 0.0219 | 0.0188 / 0.0240 | 0.0192 / 0.0250 | 0.4018 / 0.3884 |
   | 4 | 8 | 0.0960 / 0.0932 | 0.0938 / 0.0905 | 0.0939 / 0.0906 | 0.3841 / 0.3777 |
-- **Bytes per thread:** from memory, 4, 8 and 16 take equally long. From the cache, 4 take
-  up to 1.5 times as long as 8, and 16 up to 7% less, with 56 registers.
+- **Bytes per thread:** 4 take as long as 8 from memory and up to 1.5 times as long from the
+  cache. 16 need a 16-byte stack frame; they take about as long as 8 when the row length is
+  even, and 1.3 to 4.0 times as long when it is odd.
 
 ## `adjust_brightness_f32`
 

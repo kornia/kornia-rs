@@ -100,18 +100,22 @@ fn check_sizes<const C: usize>(flip: Flip, which: FlipKernel) {
 }
 
 /// `Auto` picks the cuda-oxide kernels wherever they can load; otherwise the
-/// parity tests would pass without them.
+/// parity tests would pass without them. The units per thread are written out: a
+/// number too small in `KERNELS` launches threads that repeat work, which changes
+/// only the speed.
 fn check_kernel_selection() {
     let stream = default_stream();
     let sm = stream.context().compute_capability().unwrap();
     let has_oxide = !oxide::IS_STUB && sm >= oxide::MIN_SM;
-    for (index, (entry, _, [oxide_units, nvrtc_units])) in KERNELS.into_iter().enumerate() {
+    let units_per_thread = [[4, 1], [4, 1], [4, 1], [8, 8]];
+    for (index, [oxide_units, nvrtc_units]) in units_per_thread.into_iter().enumerate() {
+        let (entry, ..) = KERNELS[index];
         let (auto, auto_units) = flip_u8_kernel(&stream, index, FlipKernel::Auto).unwrap();
         let (nvrtc, units) = flip_u8_kernel(&stream, index, FlipKernel::Nvrtc).unwrap();
         assert_eq!(!std::ptr::eq(auto, nvrtc), has_oxide, "{entry}");
-        assert_eq!(units, nvrtc_units);
+        assert_eq!(units, nvrtc_units, "{entry}");
         let want = if has_oxide { oxide_units } else { nvrtc_units };
-        assert_eq!(auto_units, want);
+        assert_eq!(auto_units, want, "{entry}");
     }
 }
 
@@ -263,6 +267,8 @@ fn horizontal_flip_u8_launcher_checks() {
     let rejected = [
         ((4, 1), 3, "a buffer is shorter than 4x1x3"),
         ((max_width, MAX_ROWS), 4, "a buffer is shorter than"),
+        // 2^32 bytes, which is 0 in 32 bits.
+        ((65_536, 65_536), 1, "a buffer is shorter than"),
         ((max_width + 1, 1), 1, "is too large"),
         ((1, MAX_ROWS + 1), 1, "is too large"),
         ((2, 1), 2, "Unsupported channel count 2"),
@@ -277,6 +283,8 @@ fn vertical_flip_u8_launcher_checks() {
     let rejected = [
         ((4, 1), 3, "a buffer is shorter than 4x1x3"),
         ((max_row_bytes, MAX_ROWS), 1, "a buffer is shorter than"),
+        // 2^32 bytes, which is 0 in 32 bits.
+        ((65_536, 65_536), 1, "a buffer is shorter than"),
         // One byte more, with a width that would be allowed.
         ((max_row_bytes / 2 + 1, 1), 2, "is too large"),
         ((1, MAX_ROWS + 1), 1, "is too large"),

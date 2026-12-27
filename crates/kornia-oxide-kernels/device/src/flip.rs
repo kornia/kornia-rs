@@ -153,9 +153,9 @@ pub unsafe fn horizontal_flip_u8_c4(src: *const u8, dst: *mut u8, width: u32, he
 /// buffers and `row_bytes` are multiples of 4 (every row then starts on a word),
 /// else 4 half-words if they are even, else 8 bytes.
 ///
-/// With another row length, the two rows that change places in an image of even
-/// height never start at the same offset from a word, so none could be copied in
-/// words.
+/// With both buffers on a word and another row length, the two rows that change
+/// places in an image of even height never start at the same offset from a word,
+/// so none could be copied in words.
 ///
 /// # Safety
 ///
