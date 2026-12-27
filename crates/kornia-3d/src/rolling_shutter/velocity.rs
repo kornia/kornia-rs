@@ -16,8 +16,7 @@ use kornia_algebra::{
 #[cfg(test)]
 mod tests;
 
-/// Each match also says that the camera stood still, with this fraction of the weight
-/// of its image point.
+/// Multiplier on the zero-motion residual per match. The quadratic penalty uses its square.
 ///
 /// The errors of a map and of a calibration are shared by many matches. With little
 /// depth in view they look like a velocity, and the more matches agree on it, the
@@ -46,11 +45,12 @@ pub struct PoseVelocity {
 }
 
 impl PoseVelocity {
-    /// Pose of the camera, camera to world, at a time near `t_ref`.
+    /// Camera-to-world pose at a time near `t_ref`. The centre moves at the fitted
+    /// velocity in the reference camera frame. The callback supplies the relative turn.
     ///
     /// # Arguments
     ///
-    /// * `t` - Time, in the clock of `t_ref`.
+    /// * `t` - Time in seconds, in the clock of `t_ref`.
     /// * `rotation_at` - The orientation over time that
     ///   [`derotate_normalized`](super::derotate_normalized) took.
     pub fn pose_at(&self, t: f64, rotation_at: impl Fn(f64) -> SO3F64) -> SE3F64 {
@@ -66,10 +66,10 @@ impl PoseVelocity {
 /// the camera during the readout.
 ///
 /// De-rotation leaves in the points what the translation of the camera did between
-/// `t_ref` and their rows: near points moved more than far ones. Where the matches say
-/// little about it, as with little depth in view, the velocity stays near zero and the
-/// pose near that of a still camera. It is exactly that pose if every match was
-/// captured at `t_ref`.
+/// `t_ref` and their rows. Near points move more than far ones. With little variation in
+/// depth the matches constrain velocity weakly. A prior per match penalizes image motion
+/// from translation, pulling the velocity toward zero and the pose toward the de-rotated
+/// estimate. If every match was captured at `t_ref`, the velocity is zero.
 ///
 /// Give it all matches, not only the inliers of the RANSAC that found the start pose:
 /// the RANSAC held the camera still, so it also drops correct matches that moved. A
@@ -93,6 +93,7 @@ impl PoseVelocity {
 /// * [`PnPError::InvalidInput`] if the start pose, `t_ref` or `noise` is not finite, or
 ///   `noise` is not positive.
 /// * [`PnPError::InsufficientCorrespondences`] if fewer than 3 matches can be used.
+/// * [`PnPError::RefinementFailed`] if the damped system cannot yield a finite step.
 ///
 /// # Example
 ///
@@ -116,6 +117,11 @@ impl PoseVelocity {
 /// )?;
 /// assert!(fit.pose.translation.length() < 1e-3);
 /// assert!((fit.velocity.x - 0.5).abs() < 0.05);
+/// // No rotation in this example. Over 10 ms the centre moves about 5 mm.
+/// let rotation = |_| kornia_algebra::SO3F64::IDENTITY;
+/// let start = fit.pose_at(0.0, rotation);
+/// let later = fit.pose_at(0.01, rotation);
+/// assert!(((later.t - start.t).x - 0.005).abs() < 0.0005);
 /// # Ok::<(), kornia_3d::pnp::PnPError>(())
 /// ```
 pub fn refine_pose_velocity(
@@ -155,7 +161,9 @@ pub fn refine_pose_velocity(
             image: [image.x.into(), image.y.into()],
             tau: t - t_ref,
         })
-        .filter(|m| depth_of(m) > 0.0 && (depth_of(m) + m.image[0] + m.image[1] + m.tau).is_finite())
+        .filter(|m| {
+            depth_of(m) > 0.0 && (depth_of(m) + m.image[0] + m.image[1] + m.tau).is_finite()
+        })
         .collect();
     // The geometric mean: a few wrong matches change it little, however close or far.
     let log_depth: f64 = matches.iter().map(|m| depth_of(m).ln()).sum();
