@@ -19,7 +19,17 @@ use kornia_image::{Image, ImageError, ImageSize};
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// Ok(()) on success.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::MixedResidency`] if one image is on the host and the other on
+///   a CUDA device.
+/// * [`ImageError::DeviceMismatch`] if the images are on different CUDA devices.
+/// * [`ImageError::Cuda`] if CUDA images are not `u8`, have more than 4 channels
+///   or an empty side, if the structuring element is too large for the device
+///   kernel, or if the driver fails.
 pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
@@ -126,7 +136,17 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Returns
 ///
-/// Ok(()) on success, or [`ImageError`] if shapes don't match.
+/// Ok(()) on success.
+///
+/// # Errors
+///
+/// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
+/// * [`ImageError::MixedResidency`] if one image is on the host and the other on
+///   a CUDA device.
+/// * [`ImageError::DeviceMismatch`] if the images are on different CUDA devices.
+/// * [`ImageError::Cuda`] if CUDA images are not `u8`, have more than 4 channels
+///   or an empty side, if the structuring element is too large for the device
+///   kernel, or if the driver fails.
 pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     src: &Image<T, C>,
     dst: &mut Image<T, C>,
