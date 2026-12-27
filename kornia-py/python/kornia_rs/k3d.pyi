@@ -657,6 +657,74 @@ class LaserScan:
 
 def constant_velocity(delta: SE3F64, t0: float, t1: float) -> Callable[[float], SE3F64]: ...
 
+def first_per_voxel(
+    points: npt.NDArray[np.float64], voxel_size: float
+) -> npt.NDArray[np.float64]: ...
+
+class VoxelPointMap:
+    """Local map of a lidar odometry: at most ``max_points`` points per voxel,
+    none too close to another."""
+
+    def __init__(self, voxel_size: float, max_points: int) -> None: ...
+    @property
+    def voxel_size(self) -> float: ...
+    @property
+    def num_points(self) -> int: ...
+    @property
+    def num_voxels(self) -> int: ...
+    def points(self) -> npt.NDArray[np.float64]: ...
+    def add_points(self, points: npt.NDArray[np.float64]) -> None: ...
+    def remove_far(
+        self, origin: Sequence[float] | npt.NDArray[np.float64], max_distance: float
+    ) -> None: ...
+    def clear(self) -> None: ...
+
+class MapIcpParams:
+    """Stopping rule and mode of ``align_to_map``. Immutable."""
+
+    def __init__(
+        self,
+        *,
+        max_iterations: int = 500,
+        convergence: float = 1e-4,
+        planar: bool = False,
+    ) -> None: ...
+    @property
+    def max_iterations(self) -> int: ...
+    @property
+    def convergence(self) -> float: ...
+    @property
+    def planar(self) -> bool: ...
+
+class MapIcpResult:
+    """Result of ``align_to_map``. Immutable."""
+
+    @property
+    def pose(self) -> SE3F64: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def num_correspondences(self) -> int: ...
+    @property
+    def information(self) -> npt.NDArray[np.float64]: ...
+
+def align_to_map(
+    scan: npt.NDArray[np.float64],
+    map: VoxelPointMap,
+    initial: SE3F64,
+    max_distance: float,
+    kernel: float,
+    params: Optional[MapIcpParams] = None,
+) -> MapIcpResult: ...
+
+class AdaptiveThreshold:
+    """Correspondence threshold of an odometry, from its prediction errors."""
+
+    def __init__(self, initial: float, min_motion: float, max_range: float) -> None: ...
+    @property
+    def threshold(self) -> float: ...
+    def update(self, deviation: SE3F64) -> None: ...
+
 class TsdfVolume:
     """Sparse TSDF volume (8^3 voxel blocks) fused from pinhole depth images.
     ``stream`` (a ``kornia_rs.cuda.Stream``) runs it on the GPU with the CPU's
