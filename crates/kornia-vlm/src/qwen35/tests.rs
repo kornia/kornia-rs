@@ -976,13 +976,14 @@ fn write_tokenizer(tokens: &[&str]) -> Result<tempfile::TempDir, Box<dyn Error>>
     Ok(dir)
 }
 
-const SPECIAL_TOKENS: [&str; 6] = [
+const SPECIAL_TOKENS: [&str; 7] = [
     "<|endoftext|>",
     "<|im_end|>",
     "<|vision_start|>",
     "<|vision_end|>",
     "<|image_pad|>",
     "<|video_pad|>",
+    "<|im_start|>",
 ];
 
 #[test]
@@ -991,7 +992,7 @@ fn tokenizer_stops_at_the_end_of_turn_and_of_text() -> TestResult {
     let tokenizer = Qwen35Tokenizer::from_dir(dir.path())?;
     assert_eq!(tokenizer.stop_token_ids(), [1, 0]);
     let ids = tokenizer.encode("<|vision_start|><|image_pad|><|vision_end|>a<|im_end|>")?;
-    assert_eq!(ids, [2, 4, 3, 6, 1]);
+    assert_eq!(ids, [2, 4, 3, 7, 1]);
     assert_eq!(format!("{tokenizer:?}"), "Qwen35Tokenizer { .. }");
     Ok(())
 }

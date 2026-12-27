@@ -146,8 +146,14 @@ impl Qwen35Tokenizer {
             let missing = || Qwen35Error::Tokenizer(format!("missing token {token}").into());
             tokenizer.token_to_id(&token).ok_or_else(missing)
         };
-        let media = ["vision_start", "vision_end", "image_pad", "video_pad"];
-        media.iter().try_for_each(|name| id(name).map(drop))?;
+        let required = [
+            "im_start",
+            "vision_start",
+            "vision_end",
+            "image_pad",
+            "video_pad",
+        ];
+        required.iter().try_for_each(|name| id(name).map(drop))?;
         let stop = [id("im_end")?, id("endoftext")?];
         Ok(Self { tokenizer, stop })
     }
@@ -302,7 +308,9 @@ pub(super) fn json(value: &Value) -> String {
 
 /// Splits a completion into reasoning, text and tool calls.
 /// The reasoning may lack its `<think>` tag, which ends a thinking prompt; prepend it if drafts may
-/// leave calls open. Without `</think>` it is returned as content.
+/// leave calls open. Text without `</think>` is returned as content only when it does not start with
+/// `<think>` (an unclosed leading `<think>` returns [`Qwen35Error::InvalidToolCall`]), and a doubled
+/// leading `<think>` before `</think>` is accepted because callers may prepend one.
 ///
 /// `tools` are the definitions the prompt was formatted with, each with or without its `"function"`
 /// wrapper. They decide how the values are read, and do not restrict which functions may be called:
