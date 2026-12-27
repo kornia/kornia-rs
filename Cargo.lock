@@ -19126,6 +19126,7 @@ dependencies = [
  "ahash",
  "bitcannon",
  "dary_heap",
+ "fancy-regex 0.19.2",
  "log",
  "memchr",
  "ptr_hash",
