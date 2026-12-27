@@ -1,0 +1,1 @@
+Expose `QuatF32` and `QuatF64` unit quaternion bindings in `kornia_rs.algebra` (`identity`, `from_xyzw`, `from_wxyz`, `from_numpy`, `as_numpy`, `inverse`, `to_matrix`, and `@` with quaternions and `Vec3`). `from_numpy` and `as_numpy` use `[x, y, z, w]` order, and constructors reject non-finite or non-unit inputs beyond `1e-6`.

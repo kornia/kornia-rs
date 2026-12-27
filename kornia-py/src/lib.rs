@@ -376,6 +376,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
     algebra_mod.add_class::<algebra::PyMat3F32>()?;
     algebra_mod.add_class::<algebra::PyMat3F64>()?;
+    algebra_mod.add_class::<algebra::PyQuatF32>()?;
+    algebra_mod.add_class::<algebra::PyQuatF64>()?;
     algebra_mod.add_class::<algebra::PySE3F64>()?;
     m.add_submodule(&algebra_mod)?;
 

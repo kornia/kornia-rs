@@ -1,10 +1,14 @@
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F32, Mat3F64, Vec3F32, Vec3F64, SE3F64, SO3F64};
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, ToPyArray};
+use kornia_algebra::{
+    Mat3AF32, Mat3F32, Mat3F64, QuatF32, QuatF64, Vec3F32, Vec3F64, SE3F64, SO3F64,
+};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods, ToPyArray,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::{mat3_cols_to_py, unpack_mat3_cols, value_err};
+use crate::pyutils::{mat3_cols_to_py, require_aligned, unpack_mat3_cols, value_err};
 use crate::tsdf::{pose_from_matrix, pose_to_numpy};
 
 /// Python binding for `kornia_algebra::Vec3F32`.
@@ -184,8 +188,158 @@ macro_rules! impl_mat3 {
 impl_mat3!(PyMat3F32, Mat3F32, PyVec3F32, f32);
 impl_mat3!(PyMat3F64, Mat3F64, PyVec3F64, f64);
 
-/// Largest deviation from a rotation (or unit quaternion) that `SE3F64` accepts.
+/// Largest deviation from a rotation (or unit quaternion) that `SE3F64`, `QuatF32`, and `QuatF64` accept.
 const ROTATION_TOLERANCE: f64 = 1e-6;
+
+/// Immutable unit float32 quaternion stored in `[x, y, z, w]` order.
+///
+/// `from_numpy` and `as_numpy` use `[x, y, z, w]` order to match the Rust type.
+/// Constructors reject non-finite inputs and inputs whose length differs from 1
+/// by more than `1e-6`. Use `@` with a `QuatF32` to compose rotations or with a
+/// `Vec3F32` to rotate a vector. Repeated `@` products can drift off unit length,
+/// scaling `to_matrix()` and `q @ v` by `|q|²` and shifting `inverse()` (conjugate)
+/// away from the true inverse.
+#[pyclass(name = "QuatF32", module = "kornia_rs.algebra", frozen)]
+pub struct PyQuatF32(QuatF32);
+
+/// Immutable unit float64 quaternion stored in `[x, y, z, w]` order.
+///
+/// `from_numpy` and `as_numpy` use `[x, y, z, w]` order to match the Rust type.
+/// Constructors reject non-finite inputs and inputs whose length differs from 1
+/// by more than `1e-6`. Use `@` with a `QuatF64` to compose rotations or with a
+/// `Vec3F64` to rotate a vector. Repeated `@` products can drift off unit length,
+/// scaling `to_matrix()` and `q @ v` by `|q|²` and shifting `inverse()` (conjugate)
+/// away from the true inverse.
+#[pyclass(name = "QuatF64", module = "kornia_rs.algebra", frozen)]
+pub struct PyQuatF64(QuatF64);
+
+macro_rules! impl_quat {
+    ($class:ident, $quat:ident, $vec_py:ident, $vec:ident, $mat_py:ident, $scalar:ty, $to_mat:expr) => {
+        #[pymethods]
+        impl $class {
+            /// Returns:
+            ///     The identity unit quaternion `[0, 0, 0, 1]` in `[x, y, z, w]` order.
+            #[staticmethod]
+            fn identity() -> Self {
+                Self($quat::IDENTITY)
+            }
+
+            /// Build a unit quaternion from `(x, y, z, w)` components, keeping input bits verbatim.
+            ///
+            /// Raises:
+            ///     ValueError: Any component is not finite, or `|q|` differs from 1 by more than `1e-6`.
+            #[staticmethod]
+            fn from_xyzw(x: $scalar, y: $scalar, z: $scalar, w: $scalar) -> PyResult<Self> {
+                let xyzw = [x, y, z, w];
+                let q = $quat::from_xyzw(x, y, z, w);
+                if !xyzw.iter().all(|v| v.is_finite())
+                    || (q.length() - 1.0).abs() > (ROTATION_TOLERANCE as $scalar)
+                {
+                    return Err(PyValueError::new_err(
+                        "expected a finite unit quaternion within 1e-6 of unit length",
+                    ));
+                }
+                Ok(Self(q))
+            }
+
+            /// Build a unit quaternion from `(w, x, y, z)` components, keeping input bits verbatim.
+            ///
+            /// Stored internally in `[x, y, z, w]` order, so `as_numpy()` returns `[x, y, z, w]`.
+            ///
+            /// Raises:
+            ///     ValueError: Any component is not finite, or `|q|` differs from 1 by more than `1e-6`.
+            #[staticmethod]
+            fn from_wxyz(w: $scalar, x: $scalar, y: $scalar, z: $scalar) -> PyResult<Self> {
+                Self::from_xyzw(x, y, z, w)
+            }
+
+            /// Copy a `(4,)` NumPy array in `[x, y, z, w]` order into a unit quaternion.
+            ///
+            /// Args:
+            ///     values: A `(4,)` array in `[x, y, z, w]` order with matching dtype.
+            ///         Aligned strided and read-only views are supported.
+            ///
+            /// Returns:
+            ///     A new unit quaternion independent of the input array, keeping input bits verbatim.
+            ///
+            /// Raises:
+            ///     TypeError: The array has the wrong dtype or is not one-dimensional.
+            ///     ValueError: The shape differs from `(4,)`, the data pointer or byte
+            ///         strides are misaligned, a mutable borrow is active, any entry is
+            ///         not finite, or `|q|` differs from 1 by more than `1e-6`.
+            #[staticmethod]
+            fn from_numpy(values: Bound<'_, PyArray1<$scalar>>) -> PyResult<Self> {
+                let s = values.shape();
+                if s != [4] {
+                    return Err(PyValueError::new_err(format!(
+                        "expected (4,) {} array in [x, y, z, w] order, got ({},)",
+                        values.dtype(),
+                        s[0]
+                    )));
+                }
+                require_aligned(&values, "quaternion")?;
+                let readonly = values.try_readonly().map_err(value_err)?;
+                let view = readonly.as_array();
+                Self::from_xyzw(view[0], view[1], view[2], view[3])
+            }
+
+            /// Returns:
+            ///     A new C-contiguous `(4,)` NumPy array in `[x, y, z, w]` order.
+            fn as_numpy<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<$scalar>> {
+                self.0.to_array().to_pyarray(py)
+            }
+
+            /// Returns:
+            ///     The inverse unit quaternion (conjugate; see class note on `@` drift).
+            fn inverse(&self) -> Self {
+                Self(self.0.inverse())
+            }
+
+            /// Returns:
+            ///     The equivalent 3×3 rotation matrix.
+            fn to_matrix(&self) -> $mat_py {
+                let to_mat: fn($quat) -> _ = $to_mat;
+                $mat_py(to_mat(self.0))
+            }
+
+            /// Compose with another quaternion (`a @ b` applies `b` then `a`) or rotate a vector.
+            fn __matmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+                if let Ok(quat) = other.cast::<Self>() {
+                    return Ok(Py::new(py, Self(self.0 * quat.get().0))?.into_any());
+                }
+                if let Ok(vector) = other.cast::<$vec_py>() {
+                    let v = &vector.get().0;
+                    let rotated = self.0.mul_vec3([v.x, v.y, v.z]);
+                    return Ok(Py::new(
+                        py,
+                        $vec_py($vec::new(rotated[0], rotated[1], rotated[2])),
+                    )?
+                    .into_any());
+                }
+                Ok(py.NotImplemented())
+            }
+        }
+    };
+}
+
+impl_quat!(
+    PyQuatF32,
+    QuatF32,
+    PyVec3F32,
+    Vec3F32,
+    PyMat3F32,
+    f32,
+    |q| Mat3F32::from_cols_array(&Mat3AF32::from_quat(q).to_cols_array())
+);
+impl_quat!(
+    PyQuatF64,
+    QuatF64,
+    PyVec3F64,
+    Vec3F64,
+    PyMat3F64,
+    f64,
+    Mat3F64::from_quat
+);
 
 /// Immutable float64 rigid transform: a unit quaternion and a translation.
 ///
