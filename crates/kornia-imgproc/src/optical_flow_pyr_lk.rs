@@ -246,6 +246,8 @@ fn mirror_coord(x: f32, max: f32) -> f32 {
     t
 }
 
+/// Bilinearly samples a nonempty image after applying the border mode.
+/// For `Reject`, the caller must supply in-bounds coordinates.
 #[inline]
 fn sample_at(img: &Image<f32, 1>, x: f32, y: f32, mode: BorderMode) -> f32 {
     let max_x = img.cols() as f32 - 1.0;
@@ -282,6 +284,8 @@ fn is_interior_for_lk(cx: f32, cy: f32, cols: usize, rows: usize) -> bool {
     window_inside(cx, cy, cols, rows, LK_HALF_WIN)
 }
 
+/// Checks that the window of radius `margin` fits with the extra row and
+/// column needed for bilinear interpolation.
 #[inline]
 fn window_inside(cx: f32, cy: f32, cols: usize, rows: usize, margin: f32) -> bool {
     cx >= margin
@@ -697,6 +701,8 @@ struct BilinearWeights {
     w11: f32,
 }
 
+/// Splits a nonnegative window center into its integer base and the
+/// bilinear weights shared by all pixels in the window.
 #[inline(always)]
 fn weights_for(cx: f32, cy: f32) -> (i32, i32, BilinearWeights) {
     let iu_base = cx.trunc() as i32;
@@ -706,6 +712,7 @@ fn weights_for(cx: f32, cy: f32) -> (i32, i32, BilinearWeights) {
     (iu_base, iv_base, bilinear_weights(fu, fv))
 }
 
+/// Computes the four corner weights from horizontal and vertical fractions.
 #[inline]
 fn bilinear_weights(fu: f32, fv: f32) -> BilinearWeights {
     let fuu = 1.0 - fu;
@@ -1277,6 +1284,8 @@ fn tabulated_clamp(mode: BorderMode) -> bool {
 // policy to these taps before blending, including at negative coordinates.
 const LK_TAPS: usize = LK_WIN_SIZE + 1;
 
+/// Interpolates a 21×21 patch from 22×22 taps with the border policy
+/// already applied, using the fractional offset of the window center.
 fn blend_window(taps: &[[f32; LK_TAPS]; LK_TAPS], cx: f32, cy: f32, out: &mut [f32; 441]) {
     // Just below zero the fraction can round to 1.0. Keep that weight
     // on the second tap instead of truncating the fraction again.
@@ -1291,6 +1300,7 @@ fn blend_window(taps: &[[f32; LK_TAPS]; LK_TAPS], cx: f32, cy: f32, out: &mut [f
     }
 }
 
+/// Reflects image taps without repeating edge pixels, then interpolates the patch.
 fn reflected_window(img: &Image<f32, 1>, cx: f32, cy: f32, out: &mut [f32; 441]) {
     let axis = |center: f32, len: usize| -> [usize; LK_TAPS] {
         let start = center.floor() as i32 - LK_HALF_WIN as i32;
@@ -1301,9 +1311,10 @@ fn reflected_window(img: &Image<f32, 1>, cx: f32, cy: f32, out: &mut [f32; 441])
     blend_window(&taps, cx, cy, out);
 }
 
-// Cached Scharr planes use replicated neighbours only on the outer ring.
-// Recompute just those stencils locally so pyramids can serve every mode.
 // Keep the two tap arrays out of the stack frame of every Clamp track.
+/// Builds `Reflect101` gradient patches from cached interior derivatives.
+/// Recomputes boundary Scharr stencils with reflected image neighbors and
+/// zeroes off-image derivative taps before interpolation.
 #[inline(never)]
 fn gradient_window(
     prev: &Image<f32, 1>,
@@ -1350,6 +1361,8 @@ fn gradient_window(
     blend_window(&gy, cx, cy, dy);
 }
 
+/// Tracks one point from coarse to fine, returning its full-resolution
+/// endpoint and mean absolute patch error, or `None` if tracking fails.
 fn track_feature(
     pt: [f32; 2],
     initial_flow: Option<[f32; 2]>,
