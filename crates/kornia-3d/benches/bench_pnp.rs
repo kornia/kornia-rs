@@ -24,6 +24,13 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 const N_POINTS: usize = 200;
 
+/// The pinhole of [`scene`]: focal length and principal point, in pixels.
+const SCENE_FOCAL: f64 = 800.0;
+const SCENE_CENTRE: [f64; 2] = [640.0, 480.0];
+/// The world-to-camera pose of [`scene`]: a rotation about y in degrees, and a translation.
+const SCENE_YAW_DEG: f64 = 12.0;
+const SCENE_TRANSLATION: [f64; 3] = [0.2, -0.1, 4.0];
+
 /// `n` world points in `[-1, 1]³` (`z = 0` when `planar`) seen by
 /// `K` (f = 800 px, c = (640, 480)) from 4 units away, rotated 12° about y.
 /// The first `inlier_ratio · n` observations carry uniform ±1 px noise;
@@ -35,14 +42,19 @@ fn scene(
     seed: u64,
 ) -> (Vec<Vec3AF32>, Vec<Vec2F32>, Mat3AF32) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let k = Mat3AF32::from_cols_array(&[800.0, 0.0, 0.0, 0.0, 800.0, 0.0, 640.0, 480.0, 1.0]);
-    let (s, c) = 12.0f32.to_radians().sin_cos();
+    let (f, cx, cy) = (
+        SCENE_FOCAL as f32,
+        SCENE_CENTRE[0] as f32,
+        SCENE_CENTRE[1] as f32,
+    );
+    let k = Mat3AF32::from_cols_array(&[f, 0.0, 0.0, 0.0, f, 0.0, cx, cy, 1.0]);
+    let (s, c) = (SCENE_YAW_DEG as f32).to_radians().sin_cos();
     let r = Mat3AF32::from_cols(
         Vec3AF32::new(c, 0.0, -s),
         Vec3AF32::new(0.0, 1.0, 0.0),
         Vec3AF32::new(s, 0.0, c),
     );
-    let t = Vec3AF32::new(0.2, -0.1, 4.0);
+    let t = Vec3AF32::from_array(SCENE_TRANSLATION.map(|v| v as f32));
     let n_inliers = (n as f32 * inlier_ratio).round() as usize;
     let mut world = Vec::with_capacity(n);
     let mut image = Vec::with_capacity(n);
@@ -57,8 +69,8 @@ fn scene(
         if i < n_inliers {
             let pc = r * p + t;
             image.push(Vec2F32::new(
-                800.0 * pc.x / pc.z + 640.0 + rng.random_range(-1.0..1.0),
-                800.0 * pc.y / pc.z + 480.0 + rng.random_range(-1.0..1.0),
+                f * pc.x / pc.z + cx + rng.random_range(-1.0..1.0),
+                f * pc.y / pc.z + cy + rng.random_range(-1.0..1.0),
             ));
         } else {
             image.push(Vec2F32::new(
@@ -199,20 +211,38 @@ fn side_from_primary() -> Pose3d {
     )
 }
 
-/// `scene`'s matches as rig observations of `camera` (f = 800 px, c = (640, 480)). With `side`,
-/// every second one is seen through it instead, with the same pixel offset from its projection.
+/// The pinhole of [`scene`] without distortion.
+fn scene_camera() -> PinholeCamera {
+    PinholeCamera {
+        fx: SCENE_FOCAL,
+        fy: SCENE_FOCAL,
+        cx: SCENE_CENTRE[0],
+        cy: SCENE_CENTRE[1],
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    }
+}
+
+/// `scene`'s matches as rig observations of `camera`, [`scene_camera`]. With `side`, every second
+/// one is seen through it instead, with the same pixel offset from its projection.
 fn rig_observations<'a>(
     world: &[Vec3AF32],
     image: &[Vec2F32],
     camera: &'a PinholeCamera,
     side: Option<&'a Pose3d>,
 ) -> Vec<RigObservation<'a>> {
-    // The pose `scene` projects through.
     let truth = Pose3d::new(
-        SO3F64::exp(Vec3F64::new(0.0, 12f64.to_radians(), 0.0)).matrix(),
-        Vec3F64::new(0.2, -0.1, 4.0),
+        SO3F64::exp(Vec3F64::new(0.0, SCENE_YAW_DEG.to_radians(), 0.0)).matrix(),
+        Vec3F64::from_array(SCENE_TRANSLATION),
     );
-    let pixel = |p: Vec3F64| [800.0 * p.x / p.z + 640.0, 800.0 * p.y / p.z + 480.0];
+    let pixel = |p: Vec3F64| {
+        [
+            camera.fx * p.x / p.z + camera.cx,
+            camera.fy * p.y / p.z + camera.cy,
+        ]
+    };
     world
         .iter()
         .zip(image)
@@ -246,16 +276,7 @@ fn bench_refine_analytic(c: &mut Criterion) {
     let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
     let translation = Vec3AF32::new(0.22, -0.12, 4.03);
     let start = Pose3d::new(Mat3F64::from(rotation), Vec3F64::from(translation));
-    let camera = PinholeCamera {
-        fx: 800.0,
-        fy: 800.0,
-        cx: 640.0,
-        cy: 480.0,
-        k1: 0.0,
-        k2: 0.0,
-        p1: 0.0,
-        p2: 0.0,
-    };
+    let camera = scene_camera();
     let side_from_primary = side_from_primary();
     let pose_text = |p: &Pose3d| {
         let values = [
@@ -270,7 +291,11 @@ fn bench_refine_analytic(c: &mut Criterion) {
             .join(" ")
     };
     let mut dump = format!(
-        "camera 800 800 640 480\nside_from_primary {}\n",
+        "camera {} {} {} {}\nside_from_primary {}\n",
+        camera.fx,
+        camera.fy,
+        camera.cx,
+        camera.cy,
         pose_text(&side_from_primary)
     );
     let l2 = LMRefineParams::default();

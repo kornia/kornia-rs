@@ -2,6 +2,68 @@
 
 Add a dated section when you measure again after a change or on another machine.
 
+## Analytic rig refine against kornia-slam's LM and PoseLib 2.0.5: 2026-12-27
+
+| Field | Value |
+|---|---|
+| Commit | `aab13e42` (#2058) against main `823c32a0`, same worktree and target dir |
+| Machine | x86_64 laptop, Linux, 12 threads, one core pinned |
+| Rust | 1.98.1, `bench` profile |
+
+```sh
+RAYON_NUM_THREADS=1 taskset -c 3 cargo bench -p kornia-3d --bench bench_pnp -- \
+  '^refine_pose_lm_analytic/|^kslam_rig_lm_reference/' --warm-up-time 1 --measurement-time 3
+KORNIA_REFINE_OBSERVATIONS=/tmp/refine.txt \
+  cargo bench -p kornia-3d --bench bench_pnp -- '^refine_pose_lm_analytic/'
+OMP_NUM_THREADS=1 taskset -c 3 python crates/kornia-3d/benches/bench_poselib_refine.py /tmp/refine.txt
+```
+
+The `refine_pose_lm_analytic` group refines `scene` from a start 1° and about 1 % of the depth
+off: L2 at 20, 200 and 1000 points, and Huber (4 px) at 200 points with 25 % outliers.
+`two_camera` cases see every second observation through a second camera turned 0.5 rad and 12 cm
+to the side. Main ran only the `mono_*` cases, as a throwaway copy of the group; main and the
+branch ran interleaved, three rounds. Each cell is the criterion median in µs, per round.
+
+| Case | main | branch |
+|---|--:|--:|
+| `mono_l2/20` | 1.97, 1.97, 2.03 | 1.95, 1.96, 1.95 |
+| `mono_l2/200` | 15.89, 15.42, 15.41 | 15.43, 15.36, 15.35 |
+| `mono_l2/1000` | 77.19, 75.00, 77.98 | 75.12, 74.92, 74.69 |
+| `mono_huber/200` | 16.65, 16.68, 16.62 | 16.53, 16.64, 16.55 |
+| `rig_l2/20` | | 1.80, 1.79, 1.86 |
+| `rig_l2/200` | | 13.94, 13.99, 13.93 |
+| `rig_l2/1000` | | 67.87, 68.06, 67.74 |
+| `rig_huber/200` | | 15.69, 16.15, 15.68 |
+| `rig_two_camera_l2/200` | | 16.83, 17.18, 16.81 |
+| `rig_two_camera_huber/200` | | 19.12, 18.72, 18.70 |
+
+kornia-slam's rig LM core (`rig_pnp.rs` at kornia-slam `71f4e3d`, its `refine` and helpers
+ported verbatim into a throwaway bench group; the patch is in #2058) on the same observations
+and start, at most 50 iterations. The pose difference is against `refine_rig_pose_lm_analytic`.
+
+| Case | kornia-slam LM, µs | `refine_rig_pose_lm_analytic`, µs | Iterations (kornia / kornia-slam) | Pose difference |
+|---|--:|--:|--:|--:|
+| `l2/20` | 2.74, 2.75, 2.75 | 1.80 | 3 / 4 | 1.4e-7 rad, 1.2e-7 |
+| `l2/200` | 21.88, 21.99, 21.34 | 13.94 | 3 / 4 | 7.1e-8 rad, 4.4e-8 |
+| `l2/1000` | 104.38, 107.22, 104.52 | 67.87 | 3 / 4 | 2.4e-8 rad, 2.8e-8 |
+| `huber/200` | 23.20, 23.67, 23.10 | 15.69 | 3 / 4 | 5.7e-10 rad, 1.8e-8 |
+| `two_camera_l2/200` | 23.99, 24.02, 24.28 | 16.83 | 3 / 4 | 4.4e-8 rad, 3.8e-8 |
+| `two_camera_huber/200` | 25.43, 25.47, 25.85 | 18.72 | 3 / 4 | 1.9e-9 rad, 1.8e-8 |
+
+PoseLib 2.0.5 (numpy 2.4.6) on the observations the branch binary wrote: `refine_absolute_pose`
+for one camera, `refine_generalized_absolute_pose` for two, with the same loss (`TRIVIAL` for L2,
+`HUBER` at 4 px) and PoseLib's default stopping rule. Its time is the median per call from Python
+with `timeit`, so it includes the binding call and the array conversion on every call.
+
+| Case | Iterations (kornia / PoseLib) | Rotation, rad | Translation | PoseLib, µs | kornia, µs |
+|---|--:|--:|--:|--:|--:|
+| `rig_l2/20` | 3 / 3 | 1.4e-7 | 1.2e-7 | 8.09 | 1.80 |
+| `rig_l2/200` | 3 / 3 | 7.2e-8 | 4.4e-8 | 44.82 | 13.94 |
+| `rig_l2/1000` | 3 / 3 | 2.4e-8 | 2.8e-8 | 203.97 | 67.87 |
+| `rig_huber/200` | 3 / 4 | 5.6e-10 | 1.8e-8 | 60.42 | 15.69 |
+| `rig_two_camera_l2/200` | 3 / 3 | 4.4e-8 | 3.8e-8 | 43.25 | 16.83 |
+| `rig_two_camera_huber/200` | 3 / 4 | 1.9e-9 | 1.8e-8 | 59.59 | 18.72 |
+
 ## UP2P against P3P in the PnP RANSAC: 2026-12-23
 
 | Field | Value |

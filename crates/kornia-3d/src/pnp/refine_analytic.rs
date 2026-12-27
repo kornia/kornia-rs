@@ -547,8 +547,9 @@ pub struct RigRefineResult {
 /// tolerances and `monotone` rule) over [`RigObservation`]s: each world point
 /// goes through the world-to-primary pose being refined, then through its
 /// camera's fixed `camera_from_primary` when there is one, and is projected
-/// with that camera's pinhole intrinsics. The pose stays in `f64`. The start
-/// rotation is projected onto SO(3) through its unit quaternion first.
+/// with that camera's pinhole intrinsics. The pose stays in `f64`; its accuracy is
+/// set by `step_tolerance` and `cost_tolerance` of `params`, not by the `f64` precision.
+/// The start rotation is projected onto SO(3) through its unit quaternion first.
 ///
 /// With one camera and no extrinsic the solve runs the same operations as
 /// [`refine_pose_lm_analytic`] on the same values: from an identity start
