@@ -240,6 +240,7 @@ def test_rejects_bad_grids():
         (dict(resolution=1e-5), "the grid would hold"),
         (dict(sigma=np.nan), "sigma must be finite and positive"),
         (dict(sigma=1e-200), "sigma is out of range"),
+        (dict(resolution=5e153, sigma=1e154), "sigma is out of range"),
         (dict(points=ROOM + np.inf), "must be finite"),
         (dict(points=ROOM * 1e20), "cells from the origin"),
         (dict(anchor=[0, np.nan]), "must be finite"),

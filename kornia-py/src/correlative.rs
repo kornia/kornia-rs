@@ -59,8 +59,8 @@ impl PyLikelihoodGrid2d {
         sigma: f64,
         anchor: [f64; 2],
     ) -> PyResult<Self> {
-        // The blur divides by the square of sigma: at 0 every cell would silently be 0.
-        if sigma > 0.0 && !(sigma * sigma).is_normal() {
+        // The blur divides by this: at 0 or infinity the cells would silently be wrong.
+        if sigma > 0.0 && !(2.0 * sigma * sigma).is_normal() {
             let message = format!("smear sigma is out of range, got {sigma}");
             return Err(CorrelativeError::new_err(message));
         }
