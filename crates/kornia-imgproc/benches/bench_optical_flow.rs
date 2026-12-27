@@ -14,8 +14,8 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::optical_flow_pyr_lk::{
     build_lk_precomputed, build_lk_pyramid, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
-    calc_optical_flow_pyr_lk_with_precomputed, calc_optical_flow_pyr_lk_with_pyramids, LkPyramidU8,
-    PyrLKParams, PyrLKPrecomputed,
+    calc_optical_flow_pyr_lk_with_precomputed, calc_optical_flow_pyr_lk_with_pyramids, BorderMode,
+    LkPyramidU8, PyrLKParams, PyrLKPrecomputed,
 };
 use std::hint::black_box;
 
@@ -198,23 +198,36 @@ fn bench_optical_flow(c: &mut Criterion) {
                 .expect("u8 cached LK")
         };
         let (f, u) = (build_float(), build_fixed());
-        let f_out = solve_float(&f, &points, &float_params);
         let u_out = solve_fixed(&u);
-        check_tracks(case, "f32", &points, &f_out.next_pts, &f_out.status);
         check_tracks(case, "u8", &points, &u_out.next_pts, &u_out.status);
 
         group.throughput(Throughput::Elements(points.len() as u64));
-        group.bench_function(BenchmarkId::new("f32_end_to_end", case.name), |b| {
-            b.iter(|| {
-                black_box(
-                    calc_optical_flow_pyr_lk(&f1, &f2, black_box(&points), None, &float_params)
-                        .expect("f32 LK"),
-                )
-            })
-        });
-        group.bench_function(BenchmarkId::new("f32_cached", case.name), |b| {
-            b.iter(|| black_box(solve_float(&f, &points, &float_params)))
-        });
+        // Keep the original benchmark IDs for Clamp baselines.
+        for (name, mode) in [
+            ("f32", BorderMode::Clamp),
+            ("f32_reflect101", BorderMode::Reflect101),
+        ] {
+            let params = PyrLKParams {
+                border_mode: mode,
+                ..float_params.clone()
+            };
+            let out = solve_float(&f, &points, &params);
+            check_tracks(case, name, &points, &out.next_pts, &out.status);
+            group.bench_function(
+                BenchmarkId::new(format!("{name}_end_to_end"), case.name),
+                |b| {
+                    b.iter(|| {
+                        black_box(
+                            calc_optical_flow_pyr_lk(&f1, &f2, black_box(&points), None, &params)
+                                .expect("f32 LK"),
+                        )
+                    })
+                },
+            );
+            group.bench_function(BenchmarkId::new(format!("{name}_cached"), case.name), |b| {
+                b.iter(|| black_box(solve_float(&f, &points, &params)))
+            });
+        }
         let mut prev = build_lk_pyramid(&f1, case.level).expect("f32 prev pyramid");
         prev.compute_gradients().expect("f32 prev gradients");
         let mut spare = build_lk_pyramid(&f2, case.level).expect("f32 spare pyramid");
