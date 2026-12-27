@@ -1,5 +1,6 @@
 //! Device levels use the same padded layout as the host planes.
 
+use super::super::cuda_err;
 use super::{PyrLKParams, PyrLKResult, PyrLkU8Error, TermCriteria, WinShape};
 use crate::cuda::{dispatch::untyped_device_err, make_config, pyramid::REFLECT_101};
 use crate::depth::cuda_host::MAX_LAUNCH_HEIGHT;
@@ -48,10 +49,6 @@ extern "C" __global__ void lk_scharr_i16(const unsigned char* src, short* dx, sh
     dy[i] = 3*(a-b) + 10*(p[s]-p[-s]);
 }
 "#;
-
-fn cuda_err(e: impl std::fmt::Display) -> ImageError {
-    ImageError::Cuda(e.to_string())
-}
 
 const NAMES: [&str; 2] = [oxide::entry::LK_LEVEL_U8, oxide::entry::LK_SCHARR_I16];
 
