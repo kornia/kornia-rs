@@ -1,1 +1,1 @@
-In `kornia-calib` SfM, the first local bundle adjustment after camera registration skips sightings that fail the new pose’s reprojection check. Later solves can still use them.
+In `kornia-calib` SfM, bundle adjustment excludes sightings that fail the new camera’s reprojection check. Track completion can restore them after refinement. With `complete_tracks: false`, they stay excluded.
