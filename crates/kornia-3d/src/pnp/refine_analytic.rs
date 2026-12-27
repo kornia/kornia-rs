@@ -17,7 +17,8 @@
 // Fixed-size matrix loops read as the math they implement.
 #![allow(clippy::needless_range_loop)]
 
-use super::ops::{vec2_is_finite, vec3_is_finite};
+use super::ops::vec3_is_finite;
+use super::refine::{checked_intrinsics, validate_image_points};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
@@ -244,7 +245,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// scale fails [`refine_pose_lm_analytic_supports`],
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
-/// [`PnPError::SvdFailed`] if a damped system is not positive definite.
+/// [`PnPError::RefinementFailed`] if the damped system is not positive definite
+/// or the computed step is not finite.
 ///
 /// # Example
 ///
@@ -306,23 +308,13 @@ pub fn refine_pose_lm_analytic(
             "world point {i} is not finite"
         )));
     }
-    if let Some(i) = points_image.iter().position(|&p| !vec2_is_finite(p)) {
-        return Err(PnPError::InvalidInput(format!(
-            "image point {i} is not finite"
-        )));
-    }
+    validate_image_points(points_image)?;
     if !(rotation.is_finite() && vec3_is_finite(*translation)) {
         return Err(PnPError::InvalidInput(
             "the initial pose is not finite".to_string(),
         ));
     }
-    let (fx, fy, cx, cy) = (k.x_axis().x, k.y_axis().y, k.z_axis().x, k.z_axis().y);
-    // Otherwise a NaN cost passes a zero-iteration solve as `Ok`.
-    if !(fx.is_finite() && fy.is_finite() && cx.is_finite() && cy.is_finite()) {
-        return Err(PnPError::InvalidInput(
-            "the intrinsics are not finite".to_string(),
-        ));
-    }
+    let (fx, fy, cx, cy) = checked_intrinsics(k)?;
     let kernel = kernel_from_params(params).ok_or_else(|| {
         PnPError::InvalidInput(format!(
             "analytic refinement does not support {:?} with robust_scale_sq = {}",
@@ -361,7 +353,10 @@ pub fn refine_pose_lm_analytic(
             break;
         }
         let delta = damped_step(h, g, lambda).ok_or_else(|| {
-            PnPError::SvdFailed("damped normal equations are not positive definite".to_string())
+            PnPError::RefinementFailed(
+                "damped normal equations are not positive definite or the step is not finite"
+                    .to_string(),
+            )
         })?;
         if delta.norm() < f64::from(params.step_tolerance) {
             converged = true;
@@ -786,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn a_point_behind_the_start_pose_fails_like_the_generic_solver() {
+    fn a_point_behind_the_start_pose_fails_in_both_refiners() {
         let (mut world, image, k, _) = scene(true);
         world[0] = Vec3AF32::new(0.0, 0.0, -1.0);
         let out = refine_pose_lm_analytic(
@@ -799,6 +794,38 @@ mod tests {
             false,
         );
         assert!(matches!(out, Err(PnPError::CheiralityCheckFailed)));
+        let generic = refine_pose_lm(
+            &world,
+            &image,
+            &k,
+            &Mat3AF32::IDENTITY,
+            &Vec3AF32::ZERO,
+            None,
+            &params(),
+        );
+        assert!(
+            matches!(&generic, Err(PnPError::RefinementFailed(reason))
+                if reason.contains("Point behind or too close to camera")),
+            "{generic:?}"
+        );
+    }
+
+    #[test]
+    fn singular_undamped_step_reports_refinement_failure() {
+        // Repeated points leave the pose underdetermined. A nonzero residual forces a step.
+        let result = refine_pose_lm_analytic(
+            &[Vec3AF32::new(0.0, 0.0, 1.0); 3],
+            &[Vec2F32::new(1.0, 0.0); 3],
+            &Mat3AF32::IDENTITY,
+            &Mat3AF32::IDENTITY,
+            &Vec3AF32::ZERO,
+            &LMRefineParams::default().with_initial_lambda(0.0),
+            false,
+        );
+        assert!(
+            matches!(result, Err(PnPError::RefinementFailed(_))),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -894,12 +921,6 @@ mod tests {
             "{ours:?}"
         );
         assert_eq!(format!("{ours:?}"), format!("{generic:?}"));
-        let mut bad_image = image.clone();
-        bad_image[3].x = f32::INFINITY;
-        assert!(matches!(
-            refine(&world, &bad_image, Vec3AF32::ZERO),
-            Err(PnPError::InvalidInput(r)) if r == "image point 3 is not finite"
-        ));
         assert!(matches!(
             refine(&world, &image, Vec3AF32::new(0.0, f32::NAN, 0.0)),
             Err(PnPError::InvalidInput(r)) if r == "the initial pose is not finite"
@@ -907,26 +928,46 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_image_point_is_invalid_in_both_refiners() {
+        let (world, mut image, k, _) = scene(false);
+        image[3].x = f32::INFINITY;
+        let (r, t) = (Mat3AF32::IDENTITY, Vec3AF32::ZERO);
+        for result in [
+            refine_pose_lm(&world, &image, &k, &r, &t, None, &params()),
+            refine_pose_lm_analytic(&world, &image, &k, &r, &t, &params(), false),
+        ] {
+            assert!(
+                matches!(&result, Err(PnPError::InvalidInput(reason)) if reason == "image point 3 is not finite"),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn non_finite_intrinsics_are_invalid_even_without_iterations() {
         let (world, image, k, _) = scene(false);
-        let k = Mat3AF32::from_cols(Vec3AF32::new(f32::NAN, 0.0, 0.0), k.y_axis(), k.z_axis());
         let no_iterations = LMRefineParams {
             max_iterations: 0,
             ..params()
         };
-        let out = refine_pose_lm_analytic(
-            &world,
-            &image,
-            &k,
-            &Mat3AF32::IDENTITY,
-            &Vec3AF32::ZERO,
-            &no_iterations,
-            false,
-        );
-        assert!(
-            matches!(&out, Err(PnPError::InvalidInput(r)) if r == "the intrinsics are not finite"),
-            "{out:?}"
-        );
+        let (r, t) = (Mat3AF32::IDENTITY, Vec3AF32::ZERO);
+        let mut bad = [k; 4];
+        bad[0].x_axis.x = f32::NAN;
+        bad[1].y_axis.y = f32::INFINITY;
+        bad[2].z_axis.x = f32::NEG_INFINITY;
+        bad[3].z_axis.y = f32::NAN;
+        for k in &bad {
+            for result in [
+                refine_pose_lm(&world, &image, k, &r, &t, None, &no_iterations),
+                refine_pose_lm_analytic(&world, &image, k, &r, &t, &no_iterations, false),
+            ] {
+                assert!(
+                    matches!(&result, Err(PnPError::InvalidInput(reason))
+                        if reason == "the intrinsics are not finite"),
+                    "{k:?}: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]
