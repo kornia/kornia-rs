@@ -1,9 +1,6 @@
 use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
 
 use hf_hub::{HFClientSync, HFError};
 use safetensors::{Dtype, SafeTensorError};
@@ -814,48 +811,6 @@ fn offline_hub_loads_a_cached_single_file() -> TestResult {
     Ok(())
 }
 
-/// Serves `/owner/name/resolve/<revision>/<file>` from `repo/<commit>/<file>` on a local port,
-/// where `commits` maps a revision to its commit. Returns the endpoint and the requested paths.
-fn mock_hub(
-    repo: PathBuf,
-    commits: Vec<(&'static str, &'static str)>,
-) -> std::io::Result<(String, Arc<Mutex<Vec<String>>>)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let log = requests.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            let request = lines.next().unwrap().unwrap();
-            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
-            let mut parts = request.split(' ');
-            let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
-            let path = path.trim_start_matches("/owner/name/resolve/");
-            log.lock().unwrap().push(path.to_string());
-            let (revision, file) = path.split_once('/').unwrap();
-            let found = commits.iter().find(|(r, _)| *r == revision);
-            let commit = found.map_or("", |(_, commit)| *commit);
-            let (status, body) = match fs::read(repo.join(commit).join(file)) {
-                Ok(body) => ("200 OK", body),
-                Err(_) => ("404 Not Found", Vec::new()),
-            };
-            let head = format!(
-                "HTTP/1.1 {status}\r\nX-Repo-Commit: {commit}\r\nETag: \"{commit}-{}\"\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
-                file.replace('/', "-"),
-                body.len()
-            );
-            stream.write_all(head.as_bytes()).unwrap();
-            if method == "GET" {
-                stream.write_all(&body).unwrap();
-            }
-        }
-    });
-    Ok((endpoint, requests))
-}
-
 #[test]
 fn hub_shards_come_from_the_commit_of_the_index() -> TestResult {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -885,7 +840,7 @@ fn hub_shards_come_from_the_commit_of_the_index() -> TestResult {
             fs::copy(hub.path().join(A).join(file), snapshot.join(file))?;
         }
         let commits = vec![("main", B), (A, commit_of_a)];
-        let (endpoint, requests) = mock_hub(hub.path().to_path_buf(), commits)?;
+        let (endpoint, requests) = crate::hub::mock_hub(hub.path().to_path_buf(), commits)?;
         let inner = hf_hub::HFClient::builder()
             .cache_dir(cache.path())
             .endpoint(endpoint)
