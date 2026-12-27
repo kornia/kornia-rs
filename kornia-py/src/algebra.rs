@@ -1,9 +1,11 @@
-use kornia_algebra::{Mat3F32, Mat3F64, Vec3F32, Vec3F64};
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::{Mat3F32, Mat3F64, Vec3F32, Vec3F64, SE3F64, SO3F64};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, ToPyArray};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::pyutils::{mat3_cols_to_py, unpack_mat3_cols};
+use crate::pyutils::{mat3_cols_to_py, unpack_mat3_cols, value_err};
+use crate::tsdf::{pose_from_matrix, pose_to_numpy};
 
 /// Python binding for `kornia_algebra::Vec3F32`.
 #[pyclass(name = "Vec3F32", module = "kornia_rs.algebra", frozen)]
@@ -181,3 +183,72 @@ macro_rules! impl_mat3 {
 
 impl_mat3!(PyMat3F32, Mat3F32, PyVec3F32, f32);
 impl_mat3!(PyMat3F64, Mat3F64, PyVec3F64, f64);
+
+/// Largest deviation from a rotation (or unit quaternion) that `SE3F64` accepts.
+const ROTATION_TOLERANCE: f64 = 1e-6;
+
+/// Immutable float64 rigid transform: a unit quaternion and a translation.
+///
+/// to_array and from_array keep every bit. A matrix does not: a pose that goes through matrix and
+/// from_matrix can differ in the last bits.
+#[pyclass(name = "SE3F64", module = "kornia_rs.algebra", frozen)]
+pub struct PySE3F64(pub(crate) SE3F64);
+
+#[pymethods]
+impl PySE3F64 {
+    /// Returns:
+    ///     The identity transform.
+    #[staticmethod]
+    fn identity() -> Self {
+        Self(SE3F64::IDENTITY)
+    }
+
+    /// Args:
+    ///     values: The 7 numbers [qx, qy, qz, qw, tx, ty, tz], kept as given.
+    ///
+    /// Raises:
+    ///     ValueError: There are not 7 values, one is not finite, or the quaternion does not have
+    ///         unit length within 1e-6.
+    #[staticmethod]
+    fn from_array(values: [f64; 7]) -> PyResult<Self> {
+        let pose = SE3F64::from_array(values);
+        let unit = (pose.r.q.length() - 1.0).abs() <= ROTATION_TOLERANCE;
+        if !unit || !values.iter().all(|v| v.is_finite()) {
+            return Err(PyValueError::new_err(
+                "expected a finite [qx, qy, qz, qw, tx, ty, tz] with a unit quaternion",
+            ));
+        }
+        Ok(Self(pose))
+    }
+
+    /// Returns:
+    ///     A new (7,) float64 array [qx, qy, qz, qw, tx, ty, tz].
+    fn to_array<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.0.to_array().to_pyarray(py)
+    }
+
+    /// Args:
+    ///     matrix: C-contiguous (4, 4) float64 rigid transform with last row [0, 0, 0, 1].
+    ///
+    /// Raises:
+    ///     ValueError: The shape or last row is wrong, a value is not finite, or the upper-left
+    ///         block is not a rotation within 1e-6.
+    #[staticmethod]
+    fn from_matrix(matrix: Bound<'_, PyArray2<f64>>) -> PyResult<Self> {
+        let pose = pose_from_matrix(&matrix, "matrix")?;
+        if !pose.translation.to_array().iter().all(|v| v.is_finite()) {
+            return Err(PyValueError::new_err("the translation is not finite"));
+        }
+        let rotation = SO3F64::try_from_matrix(&pose.rotation, ROTATION_TOLERANCE);
+        Ok(Self(SE3F64::new(
+            rotation.map_err(value_err)?,
+            pose.translation,
+        )))
+    }
+
+    /// Returns:
+    ///     A new (4, 4) float64 homogeneous matrix.
+    fn matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        pose_to_numpy(py, &Pose3d::new(self.0.r.matrix(), self.0.t))
+    }
+}

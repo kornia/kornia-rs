@@ -37,6 +37,7 @@ mod hough;
 mod icp;
 mod image;
 mod io;
+mod lidar;
 mod morphology;
 mod normalize;
 mod orb;
@@ -373,6 +374,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
     algebra_mod.add_class::<algebra::PyMat3F32>()?;
     algebra_mod.add_class::<algebra::PyMat3F64>()?;
+    algebra_mod.add_class::<algebra::PySE3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
     // Deprecated root-level functions
@@ -642,6 +644,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_function(wrap_pyfunction!(pgo::pose_graph_optimize_py, &k3d_mod)?)?;
     k3d_mod.add_class::<stereo_matcher::PyStereoMatches>()?;
     k3d_mod.add_class::<stereo_matcher::PyStereoMatcher>()?;
+    k3d_mod.add("LidarError", py.get_type::<lidar::LidarError>())?;
+    k3d_mod.add_class::<lidar::PyScan>()?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;

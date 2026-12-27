@@ -101,7 +101,15 @@ def test_native_work_releases_the_gil(tmp_path):
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
     small, out = array[:500].copy(), str(tmp_path / "out")
     mask = np.ones(large.shape[:2], dtype=np.uint8)
+    # Two distinct times: deskew holds the GIL only while it asks for the poses.
+    n = 2_000_000
+    scan = K.k3d.Scan(rng.random((n, 3)) * 50, np.arange(n) % 2 / 2)
+    still = K.algebra.SE3F64.identity()
     calls = {
+        "deskew": lambda: scan.deskew(0.0, lambda t: still),
+        "deskew times": lambda: pytest.raises(KeyError, scan.deskew, 0.0, {}.__getitem__),
+        "deskew_constant_velocity": lambda: scan.deskew_constant_velocity(still, 1.0, 0.0),
+        "deskew_first_per_voxel": lambda: scan.deskew_first_per_voxel(still, 1.0, 0.0, 0.5),
         "find_contours": lambda: K.imgproc.find_contours(mask),
         "decode jpeg": lambda: Image.decode(jpeg),
         "decode png": lambda: Image.decode(png),
