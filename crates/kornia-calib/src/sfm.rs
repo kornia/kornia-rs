@@ -191,10 +191,10 @@ fn filter_points(
         // contract, and observations are emitted in this order — `swap_remove` would be cheaper but
         // permutes the track, breaking that for every track that loses a sighting.
         //
-        // A DROPPED point keeps every observation, so `triangulate_new` can rebuild that track from
-        // better poses later; only surviving points shed sightings. Observations of UNREGISTERED
-        // cameras are kept regardless — they are that camera's future PnP correspondences, and
-        // judging them against a pose that does not exist yet is meaningless.
+        // A dropped point keeps its current observations. `triangulate_new` can rebuild it from
+        // those views, excluding sightings already rejected at registration. Track completion
+        // can revisit those sightings once the point exists again. Observations from
+        // unregistered cameras are kept for their future PnP solves.
         let keep: Vec<bool> = norm[ti]
             .iter()
             .map(|(c, uv)| match &poses[*c] {
