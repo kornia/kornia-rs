@@ -1444,8 +1444,9 @@ impl<T, const N: usize> Tensor<T, N> {
     ///
     /// Elements are paired by logical index. The fast path zips the storages and
     /// keeps `self`'s strides only when both storages have the same length, strides
-    /// agree on every axis of extent greater than 1, no extent is zero, and the
-    /// layout covers every storage slot exactly once after ignoring axes of extent 1 or stride 0.
+    /// agree on every axis of extent greater than 1, and either `T` is zero-sized
+    /// or the shape is nonempty and the layout covers every storage slot exactly
+    /// once after ignoring axes of extent 1 or stride 0.
     /// This includes dense layouts, transposes and broadcasts over dense storage.
     ///
     /// Otherwise the operation walks logical indices and returns row-major strides.
@@ -1512,11 +1513,12 @@ impl<T, const N: usize> Tensor<T, N> {
         }
 
         // Equal lengths and matching strides on non-unit axes let us check coverage
-        // once for both tensors. Only zip and keep `self`'s strides when the shape
-        // is nonempty and every slot is reached, so `op` never sees padding.
+        // once for both tensors so `op` never sees padding. For zero-sized `T`,
+        // both slices are empty, so zipping never calls `op`.
         if self.numel() == other.numel()
             && strides_agree_on_addressed_axes(&self.shape, &self.strides, &other.strides)
-            && layout_covers_storage(&self.shape, &self.strides, self.numel())
+            && (core::mem::size_of::<T>() == 0
+                || layout_covers_storage(&self.shape, &self.strides, self.numel()))
         {
             let data = self
                 .as_slice()
@@ -2723,6 +2725,21 @@ mod tests {
     }
 
     #[test]
+    fn element_wise_op_skips_zero_sized_elements() -> Result<(), TensorError> {
+        fn check<const N: usize>(t: Tensor<(), N>) -> Result<(), TensorError> {
+            let calls = Cell::new(0usize);
+            let out = t.element_wise_op(&t, |_, _| calls.set(calls.get() + 1))?;
+            assert_eq!(calls.get(), 0);
+            assert!(out.as_slice().is_empty());
+            assert_eq!(out.strides, t.strides);
+            Ok(())
+        }
+
+        check(Tensor::<(), 1>::from_shape_vec([3], vec![(); 3])?)?;
+        check(Tensor::<(), 0>::from_shape_vec([], vec![()])?)
+    }
+
+    #[test]
     fn element_wise_op_preserves_dense_layouts() -> Result<(), TensorError> {
         for strides in [[2, 1], [1, 2]] {
             let a = tensor_with_storage([2, 2], strides, vec![8, 15, 24, 35]);
@@ -2741,7 +2758,7 @@ mod tests {
             let b = tensor_with_storage([], [], divisors);
             let out = a.element_wise_op(&b, |x, y| x / y)?;
             assert_eq!(out.as_slice(), &[4]);
-            assert_eq!(out.strides, []);
+            assert_eq!(out.strides, [0usize; 0]);
         }
         Ok(())
     }
