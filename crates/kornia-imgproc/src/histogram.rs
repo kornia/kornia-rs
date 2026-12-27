@@ -9,16 +9,14 @@ use kornia_image::{Image, ImageError};
 /// # Arguments
 ///
 /// * `src` - The input image to compute the histogram.
-/// * `hist` - The output histogram.
+/// * `hist` - The histogram, `num_bins` long. The counts are added to the values
+///   it holds, so fill it with zeros first to get the counts of `src` alone.
 /// * `num_bins` - The number of bins to use for the histogram.
-///
-/// # Returns
-///
-/// A vector of size `num_bins` containing the histogram.
 ///
 /// # Errors
 ///
-/// Returns an error if the number of bins is invalid.
+/// Returns an error if `num_bins` is not in `[1, 256]` or differs from
+/// `hist.len()`, or if the device computation fails.
 ///
 /// # Example
 ///
@@ -252,7 +250,7 @@ mod cuda_adapters {
         let host: Vec<u32> = stream.clone_dtoh(&d_hist).map_err(err)?;
         stream.synchronize().map_err(err)?;
         for (h, v) in hist.iter_mut().zip(host) {
-            *h = v as usize;
+            *h += v as usize;
         }
         Ok(())
     }
@@ -289,21 +287,23 @@ mod cuda_tests {
 
     /// Device histogram counts must EXACTLY equal the CPU's (same binning
     /// expression, commutative integer atomics), for 256 and coarse bins,
-    /// odd sizes and tiny images.
+    /// odd sizes and tiny images. Both add to what `hist` holds.
     #[test]
     fn histogram_device_equals_host_exact() {
         let stream = default_stream();
         for (w, h) in [(64usize, 48usize), (67, 43), (5, 4), (1, 1)] {
             for num_bins in [256usize, 64, 10, 1] {
                 let src = Image::<u8, 1>::new(sz(w, h), pattern_u8(w * h)).unwrap();
-                let mut cpu = vec![0usize; num_bins];
+                let initial: Vec<usize> = (1..=num_bins).collect();
+                let mut cpu = initial.clone();
                 compute_histogram(&src, &mut cpu, num_bins).unwrap();
 
                 let d_src = src.to_cuda(&stream).unwrap();
-                let mut gpu = vec![0usize; num_bins];
+                let mut gpu = initial.clone();
                 compute_histogram(&d_src, &mut gpu, num_bins).unwrap();
                 assert_eq!(cpu, gpu, "{w}x{h} bins={num_bins}");
-                assert_eq!(gpu.iter().sum::<usize>(), w * h);
+                let added = gpu.iter().sum::<usize>() - initial.iter().sum::<usize>();
+                assert_eq!(added, w * h);
             }
         }
     }

@@ -1,5 +1,7 @@
 use kornia_image::{Image, ImageError};
 
+use super::sum_terms;
+
 /// Compute the L1 loss between two images.
 ///
 /// The L1 loss is defined as the sum of the absolute differences between the two images.
@@ -67,13 +69,9 @@ pub fn l1_loss<const C: usize>(
         ));
     }
 
-    let l1 = image1
-        .as_slice()
-        .iter()
-        .zip(image2.as_slice().iter())
-        .fold(0f32, |acc, (&a, &b)| acc + (a - b).abs());
+    let l1 = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| (a - b).abs());
 
-    Ok(l1 / (image1.numel() as f32))
+    Ok((l1 / image1.numel() as f64) as f32)
 }
 
 #[cfg(test)]
@@ -100,6 +98,23 @@ mod tests {
 
         let l1_loss = crate::metrics::l1_loss(&image1, &image2)?;
         assert_eq!(l1_loss, 3.0);
+
+        Ok(())
+    }
+
+    /// Regression for issue #1959: 4097 x 4097 values is just above 2^24, where
+    /// a single `f32` sum of ones stops growing.
+    #[test]
+    fn test_l1_loss_large_image() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 4097,
+            height: 4097,
+        };
+        let image1 = Image::<_, 1>::from_size_val(size, 0f32)?;
+        let image2 = Image::<_, 1>::from_size_val(size, 1f32)?;
+
+        let l1_loss = crate::metrics::l1_loss(&image1, &image2)?;
+        assert_eq!(l1_loss, 1.0);
 
         Ok(())
     }

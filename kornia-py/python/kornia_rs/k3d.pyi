@@ -20,12 +20,13 @@ Each polished model is returned unless it keeps too few inliers.
 ``two_view_estimate`` controls final LM pose refinement via ``refine='lm'``.
 """
 
-from typing import Any, Literal, Optional, Sequence, overload
+from typing import Any, Callable, Literal, Optional, Sequence, overload
 
 import numpy as np
 import numpy.typing as npt
 
 
+from .algebra import SE3F64
 from .cuda import Stream
 
 def __getattr__(name: str) -> Any: ...
@@ -575,6 +576,238 @@ def solve_pnp_ransac_normalized(
     higher_is_better: Optional[bool] = None,
     return_stats: bool,
 ) -> _PnPResult | _PnPWithStats: ...
+
+class LidarError(ValueError):
+    """Scan data does not fit together."""
+
+class Scan:
+    """One lidar sweep: points with a capture time each. Immutable; the
+    arrays it returns are read-only views."""
+
+    def __init__(
+        self,
+        points: npt.NDArray[np.float64],
+        times: npt.NDArray[np.float64],
+        intensities: Optional[npt.NDArray[np.float32]] = None,
+    ) -> None: ...
+    def __len__(self) -> int: ...
+    @property
+    def points(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def times(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def intensities(self) -> Optional[npt.NDArray[np.float32]]: ...
+    @property
+    def time_span(self) -> Optional[tuple[float, float]]: ...
+    def deskew(self, t_ref: float, pose_at: Callable[[float], SE3F64]) -> Scan: ...
+    def deskew_constant_velocity(
+        self,
+        delta: SE3F64,
+        duration: float,
+        t_ref: float,
+        *,
+        min_range: float = 0.0,
+        max_range: float = ...,
+    ) -> Scan: ...
+    def deskew_first_per_voxel(
+        self,
+        delta: SE3F64,
+        duration: float,
+        t_ref: float,
+        voxel_size: float,
+        *,
+        min_range: float = 0.0,
+        max_range: float = ...,
+    ) -> npt.NDArray[np.float64]: ...
+    def transformed(self, base_t_sensor: SE3F64) -> Scan: ...
+    @staticmethod
+    def merge(scans: Sequence[tuple[Scan, SE3F64]]) -> Scan: ...
+    def to_pointcloud(self) -> npt.NDArray[np.float64]: ...
+
+class LaserScan:
+    """One sweep of a planar lidar: a range per beam. Immutable; the arrays it
+    returns are read-only views."""
+
+    def __init__(
+        self,
+        ranges: npt.NDArray[np.float32],
+        intensities: Optional[npt.NDArray[np.float32]] = None,
+        *,
+        angle_min: float,
+        angle_increment: float,
+        time_increment: float,
+        range_min: float,
+        range_max: float,
+    ) -> None: ...
+    @property
+    def ranges(self) -> npt.NDArray[np.float32]: ...
+    @property
+    def intensities(self) -> Optional[npt.NDArray[np.float32]]: ...
+    @property
+    def angle_min(self) -> float: ...
+    @property
+    def angle_increment(self) -> float: ...
+    @property
+    def time_increment(self) -> float: ...
+    @property
+    def range_min(self) -> float: ...
+    @property
+    def range_max(self) -> float: ...
+    def to_scan(self) -> Scan: ...
+
+def constant_velocity(delta: SE3F64, t0: float, t1: float) -> Callable[[float], SE3F64]: ...
+
+def first_per_voxel(
+    points: npt.NDArray[np.float64], voxel_size: float
+) -> npt.NDArray[np.float64]: ...
+
+class VoxelPointMap:
+    """Local map of a lidar odometry: at most ``max_points`` points per voxel,
+    none too close to another."""
+
+    def __init__(self, voxel_size: float, max_points: int) -> None: ...
+    @property
+    def voxel_size(self) -> float: ...
+    @property
+    def num_points(self) -> int: ...
+    @property
+    def num_voxels(self) -> int: ...
+    def points(self) -> npt.NDArray[np.float64]: ...
+    def add_points(self, points: npt.NDArray[np.float64]) -> None: ...
+    def remove_far(
+        self, origin: Sequence[float] | npt.NDArray[np.float64], max_distance: float
+    ) -> None: ...
+    def clear(self) -> None: ...
+
+class MapIcpParams:
+    """Stopping rule and mode of ``align_to_map``. Immutable."""
+
+    def __init__(
+        self,
+        *,
+        max_iterations: int = 500,
+        convergence: float = 1e-4,
+        planar: bool = False,
+    ) -> None: ...
+    @property
+    def max_iterations(self) -> int: ...
+    @property
+    def convergence(self) -> float: ...
+    @property
+    def planar(self) -> bool: ...
+
+class MapIcpResult:
+    """Result of ``align_to_map``. Immutable."""
+
+    @property
+    def pose(self) -> SE3F64: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def num_correspondences(self) -> int: ...
+    @property
+    def information(self) -> npt.NDArray[np.float64]: ...
+
+def align_to_map(
+    scan: npt.NDArray[np.float64],
+    map: VoxelPointMap,
+    initial: SE3F64,
+    max_distance: float,
+    kernel: float,
+    params: Optional[MapIcpParams] = None,
+) -> MapIcpResult: ...
+
+class AdaptiveThreshold:
+    """Correspondence threshold of an odometry, from its prediction errors."""
+
+    def __init__(self, initial: float, min_motion: float, max_range: float) -> None: ...
+    @property
+    def threshold(self) -> float: ...
+    def update(self, deviation: SE3F64) -> None: ...
+
+class CorrelativeError(ValueError):
+    """A likelihood grid cannot be built, or a scan cannot be matched against it."""
+
+class LikelihoodGrid2d:
+    """Map points of a planar lidar, blurred onto a grid with a cell centre on
+    ``anchor``, for ``correlative_match``."""
+
+    def __init__(
+        self,
+        points: npt.NDArray[np.float64],
+        resolution: float,
+        sigma: float,
+        anchor: Sequence[float] | npt.NDArray[np.float64],
+    ) -> None: ...
+    def rebuild(
+        self,
+        points: npt.NDArray[np.float64],
+        anchor: Sequence[float] | npt.NDArray[np.float64],
+    ) -> None: ...
+    def snap(
+        self, point: Sequence[float] | npt.NDArray[np.float64]
+    ) -> tuple[float, float]: ...
+
+class CorrelativeParams:
+    """Search windows and odometry penalty of ``correlative_match``, in metres
+    and radians. Immutable."""
+
+    def __init__(
+        self,
+        *,
+        linear_window: float = 0.15,
+        angular_window: float = ...,
+        coarse_angle_step: float = ...,
+        fine_angle_step: float = ...,
+        penalize: bool = True,
+        distance_variance: float = 0.09,
+        angle_variance: float = ...,
+        min_distance_penalty: float = 0.5,
+        min_angle_penalty: float = 0.9,
+        beam_count: Optional[int] = None,
+    ) -> None: ...
+    @property
+    def linear_window(self) -> float: ...
+    @property
+    def angular_window(self) -> float: ...
+    @property
+    def coarse_angle_step(self) -> float: ...
+    @property
+    def fine_angle_step(self) -> float: ...
+    @property
+    def penalize(self) -> bool: ...
+    @property
+    def distance_variance(self) -> float: ...
+    @property
+    def angle_variance(self) -> float: ...
+    @property
+    def min_distance_penalty(self) -> float: ...
+    @property
+    def min_angle_penalty(self) -> float: ...
+    @property
+    def beam_count(self) -> Optional[int]: ...
+
+class CorrelativeResult:
+    """Result of ``correlative_match``. Immutable."""
+
+    @property
+    def pose(self) -> SE3F64: ...
+    @property
+    def response(self) -> float: ...
+    @property
+    def covariance(self) -> npt.NDArray[np.float64]: ...
+
+def correlative_match(
+    grid: LikelihoodGrid2d,
+    scan: npt.NDArray[np.float64],
+    guess: SE3F64,
+    params: Optional[CorrelativeParams] = None,
+) -> CorrelativeResult: ...
+
+def facing_points(
+    points: npt.NDArray[np.float64],
+    viewpoint: Sequence[float] | npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]: ...
 
 class TsdfVolume:
     """Sparse TSDF volume (8^3 voxel blocks) fused from pinhole depth images.

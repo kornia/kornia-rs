@@ -19,6 +19,8 @@ mod canny;
 mod ccl;
 mod color;
 mod color_space;
+mod contours;
+mod correlative;
 mod cpu;
 mod crop;
 mod cuda_ext;
@@ -36,6 +38,8 @@ mod hough;
 mod icp;
 mod image;
 mod io;
+mod lidar;
+mod lidar_odometry;
 mod morphology;
 mod normalize;
 mod orb;
@@ -372,6 +376,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
     algebra_mod.add_class::<algebra::PyMat3F32>()?;
     algebra_mod.add_class::<algebra::PyMat3F64>()?;
+    algebra_mod.add_class::<algebra::PySE3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
     // Deprecated root-level functions
@@ -529,6 +534,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imgproc_mod.add_class::<sift::Sift>()?;
     imgproc_mod.add_class::<sift::PyKeypoint>()?;
     imgproc_mod.add_function(wrap_pyfunction!(canny::canny, &imgproc_mod)?)?;
+    imgproc_mod.add_function(wrap_pyfunction!(contours::find_contours, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(hough::hough_lines, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(
         ccl::connected_components_op,
@@ -640,6 +646,25 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     k3d_mod.add_function(wrap_pyfunction!(pgo::pose_graph_optimize_py, &k3d_mod)?)?;
     k3d_mod.add_class::<stereo_matcher::PyStereoMatches>()?;
     k3d_mod.add_class::<stereo_matcher::PyStereoMatcher>()?;
+    k3d_mod.add("LidarError", py.get_type::<lidar::LidarError>())?;
+    k3d_mod.add_class::<lidar::PyScan>()?;
+    k3d_mod.add_class::<lidar::PyLaserScan>()?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar::constant_velocity, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar_odometry::first_per_voxel, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(lidar_odometry::align_to_map, &k3d_mod)?)?;
+    k3d_mod.add_class::<lidar_odometry::PyVoxelPointMap>()?;
+    k3d_mod.add_class::<lidar_odometry::PyMapIcpParams>()?;
+    k3d_mod.add_class::<lidar_odometry::PyMapIcpResult>()?;
+    k3d_mod.add_class::<lidar_odometry::PyAdaptiveThreshold>()?;
+    k3d_mod.add(
+        "CorrelativeError",
+        py.get_type::<correlative::CorrelativeError>(),
+    )?;
+    k3d_mod.add_class::<correlative::PyLikelihoodGrid2d>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeParams>()?;
+    k3d_mod.add_class::<correlative::PyCorrelativeResult>()?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::correlative_match, &k3d_mod)?)?;
+    k3d_mod.add_function(wrap_pyfunction!(correlative::facing_points, &k3d_mod)?)?;
     k3d_mod.add_class::<tsdf::PyTsdfVolume>()?;
     k3d_mod.add_class::<tsdf::PyTsdfSensor>()?;
     k3d_mod.add_class::<tsdf::PySubmapTsdf>()?;

@@ -55,6 +55,8 @@ mod tests {
         assert!(ENTRIES.contains(&entry::APPLY_COLORMAP_U8));
         assert!(ENTRIES.contains(&entry::RGB_FROM_RGBA_U8));
         assert!(ENTRIES.contains(&entry::RGB_FROM_BGRA_U8));
+        assert!(ENTRIES.contains(&entry::HORIZONTAL_FLIP_U8_C3));
+        assert!(ENTRIES.contains(&entry::ADJUST_BRIGHTNESS_F32));
         assert!(IS_STUB || ENTRIES.iter().all(|e| PTX.contains(e)));
     }
 

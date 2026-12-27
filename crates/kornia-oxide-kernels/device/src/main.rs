@@ -6,6 +6,9 @@
 //! keeps the name of the NVRTC kernel it replaces.
 
 mod color;
+mod enhance;
+mod flip;
+mod lk;
 mod tsdf;
 // Shared TSDF math, also the host lib's `tsdf_core`.
 mod tsdf_core;

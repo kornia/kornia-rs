@@ -231,3 +231,55 @@ def test_mat3_matmul_rejects_mismatched_types():
     # Returning NotImplemented falls through to ndarray.__rmatmul__, which rejects a 0-D operand.
     with pytest.raises(ValueError):
         _ = m32 @ np.eye(3, dtype=np.float32)
+
+
+# A rotation about z with sine 0.96 and cosine 0.28, and a translation.
+SE3_VALUES = [0.0, 0.0, 0.6, 0.8, 1.0, -2.0, 1 / 3]
+SE3_MATRIX = [[0.28, -0.96, 0, 1], [0.96, 0.28, 0, -2], [0, 0, 1, 1 / 3], [0, 0, 0, 1]]
+
+
+def test_se3_array_roundtrip_keeps_every_bit():
+    values = np.array(SE3_VALUES)
+    values[3] += 1e-9  # renormalising would change it
+    for source in (values, values.tolist()):
+        array = kornia_rs.algebra.SE3F64.from_array(source).to_array()
+        assert array.dtype == np.float64
+        np.testing.assert_array_equal(array, values)
+
+
+def test_se3_matrix():
+    SE3F64 = kornia_rs.algebra.SE3F64
+    np.testing.assert_array_equal(SE3F64.identity().matrix(), np.eye(4))
+    matrix = SE3F64.from_array(SE3_VALUES).matrix()
+    np.testing.assert_allclose(matrix, SE3_MATRIX, rtol=0, atol=1e-15)
+    pose = SE3F64.from_matrix(np.array(SE3_MATRIX))
+    np.testing.assert_allclose(pose.to_array(), SE3_VALUES, rtol=0, atol=1e-15)
+
+
+@pytest.mark.parametrize("index, value", [(3, 0.9), (0, np.nan), (4, np.inf)])
+def test_se3_from_array_rejects(index, value):
+    values = list(SE3_VALUES)
+    values[index] = value
+    with pytest.raises(ValueError, match="unit quaternion"):
+        kornia_rs.algebra.SE3F64.from_array(values)
+    with pytest.raises(ValueError):
+        kornia_rs.algebra.SE3F64.from_array(SE3_VALUES[:6])
+
+
+@pytest.mark.parametrize("cell, value", [((0, 0), 0.3), ((2, 2), -1), ((3, 0), 1), ((0, 3), np.nan)])
+def test_se3_from_matrix_rejects(cell, value):
+    matrix = np.array(SE3_MATRIX)
+    matrix[cell] = value
+    with pytest.raises(ValueError):
+        kornia_rs.algebra.SE3F64.from_matrix(matrix)
+
+
+def test_se3_product_and_inverse():
+    SE3F64 = kornia_rs.algebra.SE3F64
+    a = SE3F64.from_array(SE3_VALUES)
+    b = SE3F64.from_array([0.6, 0.0, 0.0, 0.8, 0.5, 0.25, -4.0])
+    np.testing.assert_allclose((a @ b).matrix(), a.matrix() @ b.matrix(), rtol=0, atol=1e-14)
+    np.testing.assert_allclose(a.inverse().matrix(), np.linalg.inv(a.matrix()), rtol=0, atol=1e-14)
+    for wrong in (2.0, kornia_rs.algebra.Vec3F64(1.0, 2.0, 3.0)):
+        with pytest.raises(TypeError):
+            a @ wrong

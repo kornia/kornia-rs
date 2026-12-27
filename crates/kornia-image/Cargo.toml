@@ -42,6 +42,7 @@ arrow = ["dep:arrow", "std"]
 # Verify absence: `cargo tree -p kornia-image -e features | grep -i cudarc`
 cuda = ["dep:cudarc", "kornia-tensor/cuda", "std"]
 dlpack = ["dep:dlpack-rs", "kornia-tensor/dlpack", "std"]
+metal = ["kornia-tensor/metal", "std"]
 # Data-parallel image ops on the rayon pool; implies `std`.
 rayon = ["dep:rayon", "kornia-tensor/rayon", "std"]
 # The standard library. Without it the crate builds with `core` + `alloc` only.

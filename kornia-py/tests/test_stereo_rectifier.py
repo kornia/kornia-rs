@@ -1,3 +1,5 @@
+import sys
+
 import numpy as np
 import pytest
 
@@ -57,10 +59,17 @@ def test_invalid_translation(translation):
         rectifier(translation=translation)
 
 
-@pytest.mark.parametrize("size", [(0, 7), (9, -1)])
+@pytest.mark.parametrize("size", [(0, 7), (9, -1), (sys.maxsize, 1)])
 def test_invalid_size(size):
     with pytest.raises(ValueError):
         rectifier(image_size=size)
+
+
+@pytest.mark.skipif(sys.maxsize < 2**63 - 1, reason="requires a 64-bit address space")
+def test_unallocatable_maps():
+    # A single float32 plane fits the byte-count check but needs almost 8 EiB.
+    with pytest.raises(MemoryError):
+        rectifier(image_size=(sys.maxsize // 4, 1))
 
 
 def test_invalid_images():

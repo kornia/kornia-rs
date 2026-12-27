@@ -239,6 +239,7 @@ cuda = [
   "kornia-image/cuda",
   "kornia-tensor/cuda",
 ]
+metal = ["kornia-image/metal", "kornia-tensor/metal"]
 opencv_bench = ["dep:opencv"]
 # Data-parallel kernels on the rayon pool. Without it every operation runs
 # serially on the calling thread and computes the same result.

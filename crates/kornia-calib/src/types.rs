@@ -92,6 +92,10 @@ impl CalibConfig {
 /// Note: `robust_scale_sq`, `min_parallax_deg`, and `max_reprojection_error`
 /// live in **normalized** image coordinates because bundle adjustment runs on
 /// an identity pinhole (per-camera intrinsics are folded into the observations).
+///
+/// Every floating-point field must be finite, or [`crate::reconstruct`] returns an error that names
+/// it. Two fields differ: [`Self::tag_size_m`] counts a non-finite size as unset, and
+/// [`Self::robust_scale_sq`] accepts infinity.
 pub struct ReconstructionConfig {
     /// Side length in metres of the tag passed to [`crate::reconstruct`] as the scale bar.
     ///
@@ -102,6 +106,9 @@ pub struct ReconstructionConfig {
     /// Maximum bundle-adjustment LM iterations.
     pub max_iterations: usize,
     /// Squared Huber scale (normalized units). `(0.01)^2` ≈ 5 px at focal 500.
+    ///
+    /// Infinity, zero or a negative value turns the robust loss off (plain least squares). NaN is an
+    /// error.
     pub robust_scale_sq: f32,
     /// Minimum parallax (degrees) for a triangulated free point.
     pub min_parallax_deg: f64,

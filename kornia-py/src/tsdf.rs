@@ -85,7 +85,7 @@ fn camera_from_k(k: &Bound<'_, PyArray2<f64>>) -> PyResult<PinholeCamera> {
 }
 
 /// A row-major `(4, 4)` float64 `a_from_b` with last row `[0, 0, 0, 1]`.
-fn pose_from_matrix(m: &Bound<'_, PyArray2<f64>>, what: &str) -> PyResult<Pose3d> {
+pub(crate) fn pose_from_matrix(m: &Bound<'_, PyArray2<f64>>, what: &str) -> PyResult<Pose3d> {
     let d = c_slice(m, what)?;
     if d.len() != 16 || m.shape()[0] != 4 || d[12..] != [0.0, 0.0, 0.0, 1.0] {
         return Err(PyValueError::new_err(format!(
@@ -98,7 +98,10 @@ fn pose_from_matrix(m: &Bound<'_, PyArray2<f64>>, what: &str) -> PyResult<Pose3d
     Ok(Pose3d::new(rotation, Vec3F64::new(d[3], d[7], d[11])))
 }
 
-fn pose_to_numpy<'py>(py: Python<'py>, p: &Pose3d) -> PyResult<Bound<'py, PyArray2<f64>>> {
+pub(crate) fn pose_to_numpy<'py>(
+    py: Python<'py>,
+    p: &Pose3d,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let r = p.rotation.to_cols_array();
     let t = p.translation;
     #[rustfmt::skip]

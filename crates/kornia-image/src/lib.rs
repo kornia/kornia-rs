@@ -31,7 +31,9 @@
 //!
 //! - `std` (default): the standard library. Without it the crate builds with
 //!   `core` + `alloc` only (for example `thumbv7em-none-eabihf`); the optional
-//!   `arrow`, `cuda` and `dlpack` features turn `std` back on.
+//!   `arrow`, `cuda`, `dlpack` and `metal` features turn `std` back on.
+//! - `metal` (off by default, implies `std`): shared Metal buffers and
+//!   synchronized host views on Apple targets.
 //! - `rayon` (default, implies `std`): data-parallel loops on the rayon pool.
 //!   Without it they run on the calling thread and return the same values.
 
@@ -72,3 +74,6 @@ pub mod dlpack;
 /// CUDA device-memory integration: [`Image::to_cuda`].
 #[cfg(feature = "cuda")]
 pub mod cuda;
+
+#[cfg(all(feature = "metal", target_vendor = "apple"))]
+pub mod metal;

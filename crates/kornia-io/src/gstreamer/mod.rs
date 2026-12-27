@@ -62,20 +62,24 @@ pub(crate) fn quote_pipeline_value(value: &str) -> Result<String, StreamCaptureE
 /// Sets the `location` property of the element called `name` in `pipeline` to `path`.
 ///
 /// File paths are set as a property after parsing instead of being interpolated into the
-/// `gst_parse_launch` description, so any path (spaces, `!`, `"`, Windows `\`
+/// `gst_parse_launch` description, so any UTF-8 path (spaces, `!`, `"`, Windows `\`
 /// separators, ...) works verbatim and can never inject pipeline syntax.
 ///
 /// # Errors
 ///
 /// Returns [`StreamCaptureError::GetElementByNameError`] if the pipeline has no element
-/// called `name`, or [`StreamCaptureError::InvalidConfig`] if that element has no
-/// writable string `location` property.
+/// called `name`, or [`StreamCaptureError::InvalidConfig`] if `path` is not valid UTF-8 or
+/// that element has no writable string `location` property.
 pub(crate) fn set_location_property(
     pipeline: &gstreamer::Pipeline,
     name: &str,
     path: &std::path::Path,
 ) -> Result<(), StreamCaptureError> {
     use gstreamer::prelude::*;
+    // A lossy conversion would name another file.
+    let location = path.to_str().ok_or_else(|| {
+        StreamCaptureError::InvalidConfig(format!("path {path:?} is not valid UTF-8"))
+    })?;
     let element = pipeline
         .by_name(name)
         .ok_or(StreamCaptureError::GetElementByNameError)?;
@@ -89,7 +93,7 @@ pub(crate) fn set_location_property(
             "element {name:?} has no writable string `location` property"
         )));
     }
-    element.set_property("location", path.to_string_lossy().as_ref());
+    element.set_property("location", location);
     Ok(())
 }
 
@@ -488,6 +492,27 @@ mod tests {
             .find(|e| e.name() != "src")
             .ok_or("missing fakesink")?;
         assert!(super::set_location_property(&pipeline, &fakesink.name(), path).is_err());
+        Ok(())
+    }
+
+    /// A path that is not UTF-8 is an error, not the name of another file.
+    #[cfg(unix)]
+    #[test]
+    fn location_property_rejects_a_path_that_is_not_utf8() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use gstreamer::prelude::*;
+        use std::os::unix::ffi::OsStrExt;
+        gstreamer::init()?;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/clip-\xff.mp4"));
+        let pipeline = gstreamer::parse::launch("filesrc name=src ! fakesink")?
+            .dynamic_cast::<gstreamer::Pipeline>()
+            .map_err(|_| "not a pipeline")?;
+        assert!(matches!(
+            super::set_location_property(&pipeline, "src", path),
+            Err(StreamCaptureError::InvalidConfig(_))
+        ));
+        let src = pipeline.by_name("src").ok_or("missing src")?;
+        assert_eq!(src.property::<Option<String>>("location"), None);
         Ok(())
     }
 

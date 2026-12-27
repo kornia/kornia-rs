@@ -32,6 +32,10 @@
 //!
 //! # Public API
 //!
+//! For grayscale, RGB or RGBA `f32` images on CUDA, use
+//! [`remap`](crate::interpolation::remap) with nearest or bilinear interpolation.
+//! The low-level `f32` launchers retain their RGB interface.
+//!
 //! * [`launch_remap_bilinear_cuda`]    — bilinear remap, 3-ch f32.
 //! * [`launch_remap_nearest_cuda`]     — nearest-neighbor remap, 3-ch f32.
 //!
@@ -42,7 +46,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr};
+use kornia_image::InterpolationMode;
 use kornia_tensor::CudaKernel;
 
 use super::{check_geometry, make_config, try_compile_with_l1};
@@ -57,8 +62,11 @@ use super::{check_geometry, make_config, try_compile_with_l1};
 // pitch-alignment constraint). OOB source coordinates (from the map) produce
 // BORDER_CONSTANT = 0 via an explicit bounds check before sampling.
 
-static BILINEAR_SRC: &str = r#"
-extern "C" __global__ void remap_bilinear_3c(
+fn remap_f32_bilinear_src(channels: usize) -> String {
+    format!(
+        r#"
+#define C {channels}
+extern "C" __global__ void remap_bilinear_c{channels}(
     const float* __restrict__ src,
     const float* __restrict__ map_x,
     const float* __restrict__ map_y,
@@ -67,7 +75,7 @@ extern "C" __global__ void remap_bilinear_3c(
     unsigned int src_h,
     unsigned int dst_w,
     unsigned int dst_h
-) {
+) {{
     unsigned int gx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int gy = blockIdx.y * blockDim.y + threadIdx.y;
     if (gx >= dst_w || gy >= dst_h) return;
@@ -75,24 +83,23 @@ extern "C" __global__ void remap_bilinear_3c(
     unsigned long long idx = (unsigned long long)gy * dst_w + gx;
     float sx = __ldg(&map_x[idx]);
     float sy = __ldg(&map_y[idx]);
-    unsigned long long out = idx * 3ull;
+    unsigned long long out = idx * C;
 
     // BORDER_CONSTANT = 0 for any OOB source coordinate.
     // Negated conjunction catches NaN (all NaN comparisons are false).
-    if (!(sx >= 0.0f && sx < (float)src_w && sy >= 0.0f && sy < (float)src_h)) {
-        dst[out] = 0.0f; dst[out+1] = 0.0f; dst[out+2] = 0.0f;
+    if (!(sx >= 0.0f && sx < (float)src_w && sy >= 0.0f && sy < (float)src_h)) {{
+        #pragma unroll
+        for (unsigned int c = 0u; c < C; ++c) dst[out + c] = 0.0f;
         return;
-    }
+    }}
 
-    float sxc = fmaxf(fminf(sx, (float)(src_w - 1u)), 0.0f);
-    float syc = fmaxf(fminf(sy, (float)(src_h - 1u)), 0.0f);
-
-    unsigned int x0 = (unsigned int)sxc;
-    unsigned int y0 = (unsigned int)syc;
-    unsigned int x1 = min(x0 + 1u, src_w - 1u);
-    unsigned int y1 = min(y0 + 1u, src_h - 1u);
-    float fx = sxc - (float)x0;
-    float fy = syc - (float)y0;
+    // Match bilinear_interpolation: keep fractional weights at the edge.
+    // Each missing tap, including the diagonal, falls back to the top left.
+    unsigned int x0 = (unsigned int)sx;
+    unsigned int y0 = (unsigned int)sy;
+    // Match Rust's fract() even for -0.0, which loses its sign in x0/y0.
+    float fx = sx - truncf(sx);
+    float fy = sy - truncf(sy);
 
     float fxx = 1.0f - fx;
     float fyy = 1.0f - fy;
@@ -101,28 +108,34 @@ extern "C" __global__ void remap_bilinear_3c(
     float w01 = fy  * fxx;
     float w11 = fy  * fx;
 
-    unsigned long long r0 = (unsigned long long)y0 * src_w;
-    unsigned long long r1 = (unsigned long long)y1 * src_w;
-    unsigned long long b00 = (r0 + x0) * 3ull;
-    unsigned long long b10 = (r0 + x1) * 3ull;
-    unsigned long long b01 = (r1 + x0) * 3ull;
-    unsigned long long b11 = (r1 + x1) * 3ull;
+    bool right = x0 + 1u < src_w;
+    bool down = y0 + 1u < src_h;
+    unsigned long long stride = (unsigned long long)src_w * C;
+    unsigned long long b00 = ((unsigned long long)y0 * src_w + x0) * C;
+    unsigned long long b10 = right ? b00 + C : b00;
+    unsigned long long b01 = down ? b00 + stride : b00;
+    unsigned long long b11 = right && down ? b00 + stride + C : b00;
 
     #pragma unroll
-    for (unsigned int c = 0u; c < 3u; ++c) {
+    for (unsigned int c = 0u; c < C; ++c) {{
         float v00 = __ldg(&src[b00 + c]);
         float v10 = __ldg(&src[b10 + c]);
         float v01 = __ldg(&src[b01 + c]);
         float v11 = __ldg(&src[b11 + c]);
         dst[out + c] = w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11;
-    }
+    }}
+}}
+"#
+    )
 }
-"#;
 
 // ── CUDA C source: nearest-neighbor remap via __ldg ───────────────────────────
 
-static NEAREST_SRC: &str = r#"
-extern "C" __global__ void remap_nearest_3c(
+fn remap_f32_nearest_src(channels: usize) -> String {
+    format!(
+        r#"
+#define C {channels}
+extern "C" __global__ void remap_nearest_c{channels}(
     const float* __restrict__ src,
     const float* __restrict__ map_x,
     const float* __restrict__ map_y,
@@ -131,7 +144,7 @@ extern "C" __global__ void remap_nearest_3c(
     unsigned int src_h,
     unsigned int dst_w,
     unsigned int dst_h
-) {
+) {{
     unsigned int gx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int gy = blockIdx.y * blockDim.y + threadIdx.y;
     if (gx >= dst_w || gy >= dst_h) return;
@@ -139,34 +152,33 @@ extern "C" __global__ void remap_nearest_3c(
     unsigned long long idx = (unsigned long long)gy * dst_w + gx;
     float sx = __ldg(&map_x[idx]);
     float sy = __ldg(&map_y[idx]);
-    unsigned long long out = idx * 3ull;
+    unsigned long long out = idx * C;
 
     // BORDER_CONSTANT = 0 for any OOB source coordinate.
     // Negated conjunction catches NaN (all NaN comparisons are false).
-    if (!(sx >= 0.0f && sx < (float)src_w && sy >= 0.0f && sy < (float)src_h)) {
-        dst[out] = 0.0f; dst[out+1] = 0.0f; dst[out+2] = 0.0f;
+    if (!(sx >= 0.0f && sx < (float)src_w && sy >= 0.0f && sy < (float)src_h)) {{
+        #pragma unroll
+        for (unsigned int c = 0u; c < C; ++c) dst[out + c] = 0.0f;
         return;
-    }
+    }}
 
     unsigned int xi = min((unsigned int)roundf(sx), src_w - 1u);
     unsigned int yi = min((unsigned int)roundf(sy), src_h - 1u);
 
-    unsigned long long b = ((unsigned long long)yi * src_w + xi) * 3ull;
-    dst[out]   = __ldg(&src[b]);
-    dst[out+1] = __ldg(&src[b+1]);
-    dst[out+2] = __ldg(&src[b+2]);
+    unsigned long long b = ((unsigned long long)yi * src_w + xi) * C;
+    #pragma unroll
+    for (unsigned int c = 0u; c < C; ++c) dst[out + c] = __ldg(&src[b + c]);
+}}
+"#
+    )
 }
-"#;
 
 // ── Kernel cache ──────────────────────────────────────────────────────────────
 
-// f32 kernels are single-template (always 3-ch), keyed by device ordinal only.
-type F32KernelCache = Mutex<HashMap<usize, Arc<CudaKernel>>>;
-static BILINEAR_KERNEL: OnceLock<F32KernelCache> = OnceLock::new();
-static NEAREST_KERNEL: OnceLock<F32KernelCache> = OnceLock::new();
-
-// u8 kernels are compiled per (device_ordinal, channel_count).
+// Each kernel is specialized for one channel count on one device.
 type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
+static BILINEAR_KERNEL: OnceLock<PerCKernelCache> = OnceLock::new();
+static NEAREST_KERNEL: OnceLock<PerCKernelCache> = OnceLock::new();
 static BILINEAR_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 static NEAREST_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 
@@ -180,11 +192,9 @@ super::define_cuda_error!(
 
 // ── Private launcher core ─────────────────────────────────────────────────────
 
+/// Select the channel-specific kernel for both the image API and the RGB launchers.
 #[allow(clippy::too_many_arguments)]
-fn launch_remap(
-    kernel_cell: &OnceLock<F32KernelCache>,
-    kernel_src: &'static str,
-    fn_name: &'static str,
+pub(crate) fn launch_remap_f32(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
     src: &CudaSlice<f32>,
@@ -195,67 +205,31 @@ fn launch_remap(
     src_height: u32,
     dst_width: u32,
     dst_height: u32,
+    channels: u32,
+    interpolation: InterpolationMode,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaRemapError> {
-    check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
-        .map_err(CudaRemapError::Cuda)?;
-    CudaRemapError::check_slice(
-        "src",
-        src.len(),
-        (src_width as usize) * (src_height as usize) * 3,
-    )?;
-    CudaRemapError::check_slice(
-        "dst",
-        dst.len(),
-        (dst_width as usize) * (dst_height as usize) * 3,
-    )?;
-    CudaRemapError::check_slice(
-        "map_x",
-        map_x.len(),
-        (dst_width as usize) * (dst_height as usize),
-    )?;
-    CudaRemapError::check_slice(
-        "map_y",
-        map_y.len(),
-        (dst_width as usize) * (dst_height as usize),
-    )?;
-
-    let device_ord = ctx.ordinal();
-    let cache = kernel_cell.get_or_init(Default::default);
-    let cached = cache
-        .lock()
-        .map_err(|_| CudaRemapError::Cuda("remap kernel cache mutex poisoned".into()))?
-        .get(&device_ord)
-        .cloned();
-    let kernel = if let Some(hit) = cached {
-        hit
-    } else {
-        let built =
-            Arc::new(try_compile_with_l1(ctx, kernel_src, fn_name).map_err(CudaRemapError::Cuda)?);
-        cache
-            .lock()
-            .map_err(|_| CudaRemapError::Cuda("remap kernel cache mutex poisoned".into()))?
-            .entry(device_ord)
-            .or_insert(built)
-            .clone()
+    let (cache, source, name) = match interpolation {
+        InterpolationMode::Bilinear => (
+            &BILINEAR_KERNEL,
+            remap_f32_bilinear_src as fn(usize) -> String,
+            "remap_bilinear",
+        ),
+        InterpolationMode::Nearest => (
+            &NEAREST_KERNEL,
+            remap_f32_nearest_src as fn(usize) -> String,
+            "remap_nearest",
+        ),
+        other => {
+            return Err(CudaRemapError::Cuda(format!(
+                "remap CUDA: {other:?} is not GPU-accelerated — move images to host for this mode"
+            )))
+        }
     };
-
-    kernel
-        .launch_builder(stream)
-        .arg(src)
-        .arg(map_x)
-        .arg(map_y)
-        .arg(dst)
-        .arg(&src_width)
-        .arg(&src_height)
-        .arg(&dst_width)
-        .arg(&dst_height)
-        .launch_2d(
-            dst_width,
-            dst_height,
-            make_config(dst_width, dst_height, block_dim),
-        )
-        .map_err(|e| CudaRemapError::Cuda(e.to_string()))
+    launch_remap(
+        cache, source, name, ctx, stream, src, map_x, map_y, dst, src_width, src_height, dst_width,
+        dst_height, channels, block_dim,
+    )
 }
 
 // ── Public launchers ──────────────────────────────────────────────────────────
@@ -265,7 +239,8 @@ fn launch_remap(
 /// Each output pixel at `(gx, gy)` samples `src` at
 /// `(map_x[gy*dst_w+gx], map_y[gy*dst_w+gx])` using bilinear interpolation.
 /// Source coordinates outside `[0, src_w) × [0, src_h)` produce 0 output
-/// (`BORDER_CONSTANT = 0`), matching the OpenCV default.
+/// (`BORDER_CONSTANT = 0`). For in-bounds coordinates, missing neighbors
+/// take the top-left sample's value, preserving the fractional weights.
 ///
 /// Source reads go through `__ldg` (L1 read-only cache); works at any image
 /// width with no pitch-alignment constraint.
@@ -304,10 +279,7 @@ pub fn launch_remap_bilinear_cuda(
     dst_height: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaRemapError> {
-    launch_remap(
-        &BILINEAR_KERNEL,
-        BILINEAR_SRC,
-        "remap_bilinear_3c",
+    launch_remap_f32(
         ctx,
         stream,
         src,
@@ -318,6 +290,8 @@ pub fn launch_remap_bilinear_cuda(
         src_height,
         dst_width,
         dst_height,
+        3,
+        InterpolationMode::Bilinear,
         block_dim,
     )
 }
@@ -356,10 +330,7 @@ pub fn launch_remap_nearest_cuda(
     dst_height: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaRemapError> {
-    launch_remap(
-        &NEAREST_KERNEL,
-        NEAREST_SRC,
-        "remap_nearest_3c",
+    launch_remap_f32(
         ctx,
         stream,
         src,
@@ -370,6 +341,8 @@ pub fn launch_remap_nearest_cuda(
         src_height,
         dst_width,
         dst_height,
+        3,
+        InterpolationMode::Nearest,
         block_dim,
     )
 }
@@ -480,16 +453,16 @@ extern "C" __global__ void remap_nearest_u8_c{channels}(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_remap_u8(
+fn launch_remap<T: DeviceRepr>(
     kernel_cell: &OnceLock<PerCKernelCache>,
     kernel_src: fn(usize) -> String,
     fn_name_prefix: &'static str,
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
-    src: &CudaSlice<u8>,
+    src: &CudaSlice<T>,
     map_x: &CudaSlice<f32>,
     map_y: &CudaSlice<f32>,
-    dst: &mut CudaSlice<u8>,
+    dst: &mut CudaSlice<T>,
     src_width: u32,
     src_height: u32,
     dst_width: u32,
@@ -502,26 +475,16 @@ fn launch_remap_u8(
     }
     check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
         .map_err(CudaRemapError::Cuda)?;
-    CudaRemapError::check_slice(
-        "src",
-        src.len(),
-        (src_width as usize) * (src_height as usize) * (channels as usize),
-    )?;
-    CudaRemapError::check_slice(
-        "dst",
-        dst.len(),
-        (dst_width as usize) * (dst_height as usize) * (channels as usize),
-    )?;
-    CudaRemapError::check_slice(
-        "map_x",
-        map_x.len(),
-        (dst_width as usize) * (dst_height as usize),
-    )?;
-    CudaRemapError::check_slice(
-        "map_y",
-        map_y.len(),
-        (dst_width as usize) * (dst_height as usize),
-    )?;
+    let elements = |w: u32, h: u32, c: u32| {
+        kornia_image::ImageSize::from([w as usize, h as usize])
+            .checked_len(c as usize)
+            .map_err(|e| CudaRemapError::Cuda(e.to_string()))
+    };
+    CudaRemapError::check_slice("src", src.len(), elements(src_width, src_height, channels)?)?;
+    CudaRemapError::check_slice("dst", dst.len(), elements(dst_width, dst_height, channels)?)?;
+    let pixels = elements(dst_width, dst_height, 1)?;
+    CudaRemapError::check_slice("map_x", map_x.len(), pixels)?;
+    CudaRemapError::check_slice("map_y", map_y.len(), pixels)?;
 
     let device_ord = ctx.ordinal();
     let cache_key = (device_ord, channels);
@@ -607,7 +570,7 @@ pub fn launch_remap_bilinear_u8_cuda(
     channels: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaRemapError> {
-    launch_remap_u8(
+    launch_remap(
         &BILINEAR_U8_KERNELS,
         remap_u8_bilinear_src,
         "remap_bilinear_u8",
@@ -658,7 +621,7 @@ pub fn launch_remap_nearest_u8_cuda(
     channels: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaRemapError> {
-    launch_remap_u8(
+    launch_remap(
         &NEAREST_U8_KERNELS,
         remap_u8_nearest_src,
         "remap_nearest_u8",
@@ -681,7 +644,6 @@ pub fn launch_remap_nearest_u8_cuda(
 mod tests {
     use super::*;
     use crate::cuda::color::test_utils::{default_stream, pattern_f32};
-    use crate::interpolation::InterpolationMode;
     use kornia_image::{Image, ImageSize};
 
     #[cfg(feature = "cuda")]
@@ -782,19 +744,15 @@ mod tests {
         assert_bit_exact(w, h, mx, my, InterpolationMode::Nearest);
     }
 
-    /// Sub-pixel bilinear: non-integer source coordinates in the image interior —
-    /// exercises the weight expression against bilinear_interpolation's shape.
+    /// Fractional coordinates include the last column and row.
     #[test]
     fn remap_subpixel_bilinear() {
         let (w, h) = (97, 65);
-        // Each output pixel maps to (x+0.3, y+0.4); clamped to keep both taps
-        // strictly inside [0, w-2] × [0, h-2] — avoids the replication edge path
-        // which the CPU and GPU handle via different arithmetic.
         let mx: Vec<f32> = (0..h)
-            .flat_map(|_| (0..w).map(|x| (x as f32 + 0.3).min((w - 2) as f32)))
+            .flat_map(|_| (0..w).map(|x| x as f32 + 0.3))
             .collect();
         let my: Vec<f32> = (0..h)
-            .flat_map(|y| (0..w).map(move |_| (y as f32 + 0.4).min((h - 2) as f32)))
+            .flat_map(|y| (0..w).map(move |_| y as f32 + 0.4))
             .collect();
         assert_bit_exact(w, h, mx, my, InterpolationMode::Bilinear);
     }

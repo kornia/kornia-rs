@@ -182,7 +182,7 @@ impl PyVideoReader {
     /// Raises:
     ///     FileNotFoundError: If `path` does not exist.
     ///     ValueError: If `path` is not a file.
-    ///     Exception: If the GStreamer pipeline cannot be initialized.
+    ///     Exception: If `path` is not valid UTF-8 or the GStreamer pipeline cannot be initialized.
     #[new]
     #[pyo3(signature = (path, format = PyImageFormat::Rgb8))]
     fn new(py: Python<'_>, path: PathBuf, format: PyImageFormat) -> PyResult<Self> {
@@ -285,6 +285,7 @@ impl PyVideoReader {
     ///     sec: Target timestamp in seconds (must be finite and non-negative).
     ///     accurate: If `True` (default), seek frame-accurately; if `False`,
     ///         snap to the nearest keyframe at or before `sec` (`KEY_UNIT`).
+    ///         MPEG-TS files guarantee neither: the seek can land before or after.
     ///
     /// Raises:
     ///     ValueError: If `sec` is negative, non-finite, or out of range.
@@ -312,6 +313,7 @@ impl PyVideoReader {
     }
 
     /// Fast seek to the nearest keyframe at or before `sec` seconds.
+    /// In MPEG-TS files it can also land after `sec`.
     ///
     /// Equivalent to `seek_time(sec, accurate=False)`. Requires the pipeline to
     /// be started and prerolled (e.g. after grabbing the first frame).

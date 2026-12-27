@@ -93,10 +93,10 @@ impl VideoWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamCaptureError::InvalidConfig`] if `fps` is not positive or the size cannot
-    /// be encoded (MP4 needs a width and height of at least 16, and H.264 4:2:0 needs them even),
-    /// and [`StreamCaptureError::GStreamerError`] if GStreamer cannot be initialized or the
-    /// pipeline cannot be built (e.g. `x264enc` is not installed).
+    /// Returns [`StreamCaptureError::InvalidConfig`] if `path` is not valid UTF-8, `fps` is not
+    /// positive or the size cannot be encoded (MP4 needs a width and height of at least 16, and
+    /// H.264 4:2:0 needs them even), and [`StreamCaptureError::GStreamerError`] if GStreamer
+    /// cannot be initialized or the pipeline cannot be built (e.g. `x264enc` is not installed).
     pub fn new(
         path: impl AsRef<Path>,
         codec: VideoCodec,
@@ -592,7 +592,7 @@ impl VideoReader {
     ///
     /// # Errors
     ///
-    /// Returns a reader error if the path or pipeline cannot be configured.
+    /// Returns a reader error if `path` is not valid UTF-8 or the pipeline cannot be configured.
     pub fn new(path: impl AsRef<Path>, format: ImageFormat) -> Result<Self, VideoReaderError> {
         let pixels = match format {
             ImageFormat::Mono8 => "GRAY8",
@@ -948,7 +948,8 @@ impl VideoReader {
     ///
     /// * `seek_flags` - Include `FLUSH` to unblock the decoder and discard the
     ///   previous segment's samples.
-    /// * `pos` - Target position in the file.
+    /// * `pos` - Target position in the file. In MPEG-TS files the seek can land before or
+    ///   after it, whatever the flags.
     ///
     /// # Returns
     ///

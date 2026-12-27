@@ -2,6 +2,7 @@ use alloc::string::String;
 
 /// An error type for the image module.
 #[derive(thiserror::Error, Debug)]
+#[non_exhaustive]
 pub enum ImageError {
     /// Error when the pixels type are not compatible.
     #[error("Incompatible pixel types")]
@@ -107,6 +108,10 @@ pub enum ImageError {
     #[error("CUDA error: {0}")]
     Cuda(String),
 
+    /// A Metal device, queue, buffer, or kernel error occurred while executing a device operation.
+    #[error("Metal error: {0}")]
+    Metal(String),
+
     /// A device-only entry point received a host-resident image. A caller ROUTING bug,
     /// deliberately distinct from [`ImageError::Cuda`] (genuine driver / nvrtc failures):
     /// a demote-to-CPU policy must be able to tell "CUDA broke" from "you handed the
@@ -148,4 +153,17 @@ pub enum ImageError {
     #[cfg(feature = "dlpack")]
     #[error("dlpack shape error: {0}")]
     DlpackShapeError(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageError;
+
+    #[test]
+    fn metal_error_display() {
+        assert_eq!(
+            ImageError::Metal("oom".into()).to_string(),
+            "Metal error: oom"
+        );
+    }
 }

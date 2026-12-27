@@ -5,10 +5,11 @@ use crate::image::{image_err, numpy_as_image};
 use crate::pyutils::{
     c_slice, checked_numel, require_c_contig_aligned, rows_to_numpy, unpack_mat3, value_err,
 };
-use kornia_3d::stereo::{CameraCalib, StereoRectifier};
+use kornia_3d::stereo::{CameraCalib, StereoError, StereoRectifier};
 use kornia_algebra::Vec3F64;
-use kornia_image::{Image, ImageSize};
+use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::calibration::distortion::PolynomialDistortion;
+use kornia_tensor::{allocator::TensorAllocatorError, TensorError};
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
@@ -51,6 +52,7 @@ fn calibration(camera: &PyPinholeCamera, size: ImageSize) -> PyResult<CameraCali
 ///
 /// Raises:
 ///     ValueError: Invalid calibration, size, rotation or degenerate baseline.
+///     MemoryError: A rectification map could not be allocated.
 #[pyclass(name = "StereoRectifier", module = "kornia_rs.k3d", frozen)]
 pub struct PyStereoRectifier {
     inner: StereoRectifier,
@@ -93,7 +95,14 @@ impl PyStereoRectifier {
         }
         let inner = py
             .detach(move || StereoRectifier::from_calib(&left, &right, rotation, translation))
-            .map_err(value_err)?;
+            .map_err(|err| match err {
+                StereoError::Image(
+                    e @ ImageError::InvalidImageShape(TensorError::StorageError(
+                        TensorAllocatorError::AllocationFailed(_),
+                    )),
+                ) => image_err(e),
+                other => value_err(other),
+            })?;
         Ok(Self { inner, size })
     }
 

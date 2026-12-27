@@ -1,5 +1,7 @@
 use kornia_image::{Image, ImageError};
 
+use super::sum_terms;
+
 /// Compute the mean squared error (MSE) between two images.
 ///
 /// The MSE is defined as:
@@ -61,14 +63,9 @@ pub fn mse<const C: usize>(
         ));
     }
 
-    let mse = image1
-        .as_slice()
-        .iter()
-        .zip(image2.as_slice().iter())
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f32>();
+    let mse = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| (a - b).powi(2));
 
-    Ok(mse / (image1.numel() as f32))
+    Ok((mse / image1.numel() as f64) as f32)
 }
 
 /// Compute the peak signal-to-noise ratio (PSNR) between two images.
@@ -246,6 +243,27 @@ mod tests {
         let image3 = Image::<_, 1>::new(size, vec![10.5f32, 20.0, 30.0, 40.0])?;
         let closer = crate::metrics::psnr(&image1, &image3, 255.0)?;
         assert!(closer > 48.130_804, "psnr = {closer}");
+
+        Ok(())
+    }
+
+    /// Regression for issue #1959: 4097 x 4097 values is just above 2^24, where
+    /// a single `f32` sum of ones stops growing.
+    #[test]
+    fn test_large_image() -> Result<(), ImageError> {
+        let size = ImageSize {
+            width: 4097,
+            height: 4097,
+        };
+        let image1 = Image::<_, 1>::from_size_val(size, 0f32)?;
+        let image2 = Image::<_, 1>::from_size_val(size, 1f32)?;
+
+        let mse = crate::metrics::mse(&image1, &image2)?;
+        assert_eq!(mse, 1.0);
+
+        // MSE = 1 with max_value = 1 is 0 dB.
+        let psnr = crate::metrics::psnr(&image1, &image2, 1.0)?;
+        assert!(psnr.abs() < 1e-6, "psnr = {psnr}");
 
         Ok(())
     }
