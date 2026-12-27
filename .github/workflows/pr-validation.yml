@@ -25,8 +25,8 @@ jobs:
             const prAuthor = pr.user.login;
 
             // Extract issue numbers from PR description
-            // Matches patterns like: Fixes #123, Closes #456, Relates to #789, etc.
-            const issuePattern = /(?:fixes?|closes?|resolves?|relates?\s+to|see|refs?)\s+#(\d+)/gi;
+            // Matches patterns like: Fixes #123, Closes #456, Part of #789, etc.
+            const issuePattern = /\b(?:fixes?|closes?|resolves?|part\s+of|relates?\s+to|see|refs?)\s+#(\d+)/gi;
             // Ignore template comments so placeholder text never counts as a link.
             const matches = [...prBody.replace(/<!--[\s\S]*?-->/g, '').matchAll(issuePattern)];
             // Cap the number of issues checked to bound API calls on crafted PR bodies.
@@ -36,7 +36,7 @@ jobs:
             const warnings = [];
 
             if (issueNumbers.length === 0) {
-              warnings.push('❌ **No linked issue found**: This PR does not reference any issue. Please link to an issue using "Fixes #123" or "Closes #123" in the PR description.');
+              warnings.push('❌ **No linked issue found**: This PR does not reference any issue. Please link to an issue using "Closes #123", or "Part of #123" if the issue stays open, in the PR description.');
             } else {
               // Check each linked issue
               for (const issueNumber of issueNumbers) {
