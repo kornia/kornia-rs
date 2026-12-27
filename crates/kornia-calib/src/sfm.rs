@@ -596,17 +596,21 @@ fn refine_in_place(
 /// # Arguments
 ///
 /// * `cameras` - intrinsics per view, indexed the same way as `FeatureTrack::obs`. Distortion is
-///   applied when normalising observations.
+///   applied when normalising observations. Every intrinsic must be finite, also for a view that no
+///   track uses.
 /// * `tags_for_scale` - optional scale bar. Only the first tag is used, and only for the metric
 ///   scale: the world frame stays the bootstrap view's. The result is [`ScaleSource::UpToScale`]
 ///   when the slice is empty, when [`ReconstructionConfig::tag_size_m`] is not usable, or when
-///   fewer than two registered views see the tag or none of its sides triangulates.
+///   fewer than two registered views see the tag or none of its sides triangulates. A corner with a
+///   non-finite pixel counts as not seen.
 /// * `tracks` - multi-view feature tracks. A track needs at least two views to triangulate, and
-///   the reconstruction needs enough shared tracks between views to register them.
+///   the reconstruction needs enough shared tracks between views to register them. An observation
+///   with a non-finite pixel is dropped.
 /// * `config` - solver settings; see [`ReconstructionConfig`].
 /// * `obs_depth` - optional metric depth per observation, shaped exactly like `tracks`:
 ///   `obs_depth[i][j]` is the depth of `tracks[i].obs[j]`. `None` for the classic depth-free solve;
-///   ignored unless [`ReconstructionConfig::depth_prior_rel_sigma`] is positive.
+///   ignored unless [`ReconstructionConfig::depth_prior_rel_sigma`] is positive. A depth that is
+///   not positive and finite (as `f32`) counts as no reading, like `None`.
 ///
 /// # Depth
 ///
@@ -626,7 +630,9 @@ fn refine_in_place(
 /// # Errors
 ///
 /// [`CalibError`] if the inputs cannot produce a reconstruction — too few views or tracks, no
-/// viable bootstrap pair, or a bundle-adjustment failure.
+/// viable bootstrap pair, or a bundle-adjustment failure. [`CalibError::BundleAdjust`] also names
+/// the setting or the camera when a [`ReconstructionConfig`] value or an intrinsic is NaN or
+/// infinite; that struct lists the exceptions.
 ///
 /// # Example
 ///
@@ -700,6 +706,7 @@ fn reconstruct_inner(
     growth_ba: bool,
     ranked_seed: bool,
 ) -> Result<Reconstruction, CalibError> {
+    check_finite_inputs(cameras, config)?;
     let n_cams = cameras.len();
     let idcam = PinholeCamera::IDENTITY;
     let tcfg = TriangulationConfig {
@@ -1146,6 +1153,46 @@ fn reconstruct_inner(
         camera_correction,
     })
 }
+
+/// Reject the settings and intrinsics that no solve can use, naming the first one found.
+///
+/// Up front because nothing downstream reports them: the solver clamps a NaN sigma to its stiffest
+/// value, and a NaN threshold passes or fails every comparison.
+fn check_finite_inputs(
+    cameras: &[PinholeCamera],
+    config: &ReconstructionConfig,
+) -> Result<(), CalibError> {
+    // `tag_size_m` is absent: `tag_scale` counts a bad size as unset.
+    for (name, value) in [
+        ("min_parallax_deg", config.min_parallax_deg),
+        ("max_reprojection_error", config.max_reprojection_error),
+        ("depth_prior_rel_sigma", config.depth_prior_rel_sigma),
+        ("up_prior_sigma", config.up_prior_sigma),
+        ("motion_prior_sigma", config.motion_prior_sigma),
+    ] {
+        if !value.is_finite() {
+            return Err(CalibError::BundleAdjust(format!(
+                "ReconstructionConfig::{name} must be finite, got {value}"
+            )));
+        }
+    }
+    // Infinity is valid here: it turns the robust loss off.
+    if config.robust_scale_sq.is_nan() {
+        return Err(CalibError::BundleAdjust(
+            "ReconstructionConfig::robust_scale_sq must not be NaN".into(),
+        ));
+    }
+    for (c, k) in cameras.iter().enumerate() {
+        let intrinsics = [k.fx, k.fy, k.cx, k.cy, k.k1, k.k2, k.p1, k.p2];
+        if !intrinsics.iter().all(|v| v.is_finite()) {
+            return Err(CalibError::BundleAdjust(format!(
+                "cameras[{c}] has a non-finite intrinsic: {k:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The reference reprojection sigma every prior family is deflated by, in NORMALISED units.
 ///
 /// Bundle adjustment here runs against `PinholeCamera::IDENTITY`, so its residuals are in
@@ -1663,8 +1710,8 @@ fn select_bootstrap_pair(
 ///
 /// `norm_depth[ti]` is parallel to `norm[ti]`: depth per observation, or `None`. All-`None` when
 /// `obs_depth` is `None`, so downstream sites index it unconditionally; a wrong-shaped caller array
-/// yields `None`. An observation its camera cannot undistort (past its distortion fold) is dropped
-/// from both.
+/// or a depth that is not finite in `f32` yields `None`. An observation its camera cannot undistort
+/// (past its distortion fold) is dropped from both.
 ///
 /// Both are built in ONE pass over `tracks[ti].obs`, keyed by the observation's index `j` there
 /// (which is what `obs_depth[ti][j]` refers to), so a dropped observation drops its depth too.
@@ -1692,7 +1739,9 @@ fn normalize_tracks(
                         .and_then(|r| r.get(j))
                         .copied()
                         .flatten()
-                        .map(|v| v as f32);
+                        .map(|v| v as f32)
+                        // After the cast: a finite `f64` can overflow to infinity in `f32`.
+                        .filter(|d| d.is_finite());
                     Some(((*c, n), depth))
                 })
                 .unzip()
@@ -3647,6 +3696,133 @@ mod tests {
         assert_eq!(without.points.len(), with.points.len());
         for (a, b) in without.points.iter().zip(&with.points) {
             assert_eq!(a.position, b.position, "depth leaked into a disarmed solve");
+        }
+    }
+
+    /// Solve a scene that every default setting solves, with `edit` applied to the config, and
+    /// return the error message.
+    fn config_error(edit: impl FnOnce(&mut ReconstructionConfig)) -> String {
+        let (cams, _, tracks) = converging_rig(500.0, 0.4);
+        let mut config = ReconstructionConfig::new(0.0);
+        edit(&mut config);
+        match reconstruct(&cams, &[], &tracks, &config, None) {
+            Ok(r) => panic!("accepted, with {} points in the map", r.points.len()),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    const NON_FINITE: [f64; 3] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+    #[test]
+    fn a_non_finite_min_parallax_is_an_error() {
+        for v in NON_FINITE {
+            let e = config_error(|c| c.min_parallax_deg = v);
+            assert!(e.contains("min_parallax_deg must be finite"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_max_reprojection_error_is_an_error() {
+        for v in NON_FINITE {
+            let e = config_error(|c| c.max_reprojection_error = v);
+            assert!(
+                e.contains("max_reprojection_error must be finite"),
+                "{v}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_finite_depth_prior_sigma_is_an_error() {
+        for v in NON_FINITE {
+            let e = config_error(|c| c.depth_prior_rel_sigma = v);
+            assert!(
+                e.contains("depth_prior_rel_sigma must be finite"),
+                "{v}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_finite_up_prior_sigma_is_an_error() {
+        for v in NON_FINITE {
+            let e = config_error(|c| c.up_prior_sigma = v);
+            assert!(e.contains("up_prior_sigma must be finite"), "{v}: {e}");
+        }
+    }
+
+    /// NaN used to reach the solver as its stiffest sigma and cost half the map.
+    #[test]
+    fn a_non_finite_motion_prior_sigma_is_an_error() {
+        for v in NON_FINITE {
+            let e = config_error(|c| c.motion_prior_sigma = v);
+            assert!(e.contains("motion_prior_sigma must be finite"), "{v}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_nan_robust_scale_is_an_error_and_infinity_is_not() {
+        let e = config_error(|c| c.robust_scale_sq = f32::NAN);
+        assert!(e.contains("robust_scale_sq must not be NaN"), "{e}");
+
+        let (cams, _, tracks) = converging_rig(500.0, 0.4);
+        let config = ReconstructionConfig {
+            robust_scale_sq: f32::INFINITY,
+            ..ReconstructionConfig::new(0.0)
+        };
+        let r = reconstruct(&cams, &[], &tracks, &config, None).expect("plain least squares");
+        assert!(r.views.iter().all(|v| v.is_some()));
+    }
+
+    /// Used to leave the view unregistered without saying why.
+    #[test]
+    fn a_non_finite_intrinsic_is_an_error_naming_the_camera() {
+        let (cams, _, tracks) = converging_rig(500.0, 0.4);
+        let fields: [fn(&mut PinholeCamera) -> &mut f64; 8] = [
+            |k| &mut k.fx,
+            |k| &mut k.fy,
+            |k| &mut k.cx,
+            |k| &mut k.cy,
+            |k| &mut k.k1,
+            |k| &mut k.k2,
+            |k| &mut k.p1,
+            |k| &mut k.p2,
+        ];
+        for (i, field) in fields.into_iter().enumerate() {
+            for v in NON_FINITE {
+                let mut bad = cams.clone();
+                *field(&mut bad[2]) = v;
+                let got = reconstruct(&bad, &[], &tracks, &ReconstructionConfig::new(0.0), None);
+                let e = got.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(
+                    e.contains("cameras[2] has a non-finite intrinsic"),
+                    "intrinsic {i} = {v}: {e:?}"
+                );
+            }
+        }
+    }
+
+    /// A depth that is not a usable length must act exactly like a missing one. Infinity, and a
+    /// finite `f64` beyond the range of `f32`, used to fail the whole solve.
+    #[test]
+    fn an_unusable_depth_counts_as_no_reading() {
+        let (cams, gt, tracks) = converging_rig(500.0, 0.4);
+        let depths = gt_depths(&gt, &tracks, &cams);
+        let config = ReconstructionConfig {
+            depth_prior_rel_sigma: 0.15,
+            ..ReconstructionConfig::new(0.0)
+        };
+        let solve = |first: Option<f64>| -> Vec<Vec3F64> {
+            let mut d = depths.clone();
+            d[0][0] = first;
+            let r = reconstruct(&cams, &[], &tracks, &config, Some(&d))
+                .unwrap_or_else(|e| panic!("depth {first:?}: {e}"));
+            r.points.iter().map(|p| p.position).collect()
+        };
+        let missing = solve(None);
+        assert_ne!(missing, solve(depths[0][0]), "the reading must matter");
+        for v in [f64::INFINITY, 1e300, f64::NAN, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert_eq!(solve(Some(v)), missing, "depth {v:e}");
         }
     }
 
