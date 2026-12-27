@@ -1,5 +1,6 @@
 //! Device levels use the same padded layout as the host planes.
 
+use super::{PyrLKParams, PyrLKResult, PyrLkU8Error, TermCriteria, WinShape};
 use crate::cuda::{dispatch::untyped_device_err, make_config, pyramid::REFLECT_101};
 use crate::depth::cuda_host::MAX_LAUNCH_HEIGHT;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -171,6 +172,104 @@ pub(super) fn build(
         *levels = buffers;
     }
     Ok(())
+}
+
+/// Track on the previous frame's stream and wait once for all host results.
+pub(super) fn track(
+    prev: &[Level],
+    next: &[Level],
+    pts: &[[f32; 2]],
+    guesses: Option<&[[f32; 2]]>,
+    params: &PyrLKParams,
+    nvrtc: bool,
+) -> Result<PyrLKResult, PyrLkU8Error> {
+    let (stream, other) = (prev[0].pixels.stream(), next[0].pixels.stream());
+    if stream.context().cu_ctx() != other.context().cu_ctx() {
+        return Err(ImageError::DeviceMismatch.into());
+    }
+    if prev[0].deriv.is_none() {
+        return Err(PyrLkU8Error::MissingDerivatives);
+    }
+    let count = i32::try_from(pts.len()).map_err(cuda_err)?;
+    let initial = guesses.unwrap_or(pts);
+    let mut rows: Vec<_> = pts
+        .iter()
+        .zip(initial)
+        .map(|(p, g)| [p[0], p[1], g[0], g[1], 0.0])
+        .collect();
+    if count > 0 {
+        let name = oxide::entry::LK_TRACK_U8;
+        let fallback;
+        let kernel = if !nvrtc && let Ok(k) = oxide::__private::kernel(stream, name) {
+            k
+        } else {
+            fallback = tracking_fallback(stream.context(), name)?;
+            &fallback
+        };
+        if stream.cu_stream() != other.cu_stream() {
+            stream.join(other).map_err(cuda_err)?;
+        }
+        let mut state = stream.clone_htod(&rows).map_err(cuda_err)?;
+        let top = params.max_level.min(prev.len() - 1);
+        let eps2 = match params.term_criteria {
+            TermCriteria::Count => -1.0,
+            _ => f64::from(params.epsilon) * f64::from(params.epsilon),
+        };
+        let win = params.win_size as i32;
+        let pad = WinShape::new(params.win_size).pad() as i32;
+        for l in (0..=top).rev() {
+            let a = &prev[l];
+            let (dx, dy) = a.deriv.as_ref().ok_or(PyrLkU8Error::MissingDerivatives)?;
+            let scale = 1.0f32 / (1u32 << l) as f32;
+            let factor = if l == top { scale } else { 2.0 };
+            let (w, h) = (a.size.width as i32, a.size.height as i32);
+            let launch = kernel.launch_builder(stream);
+            let images = launch.arg(&a.pixels).arg(&next[l].pixels);
+            let data = images.arg(dx).arg(dy).arg(&mut state);
+            let layout = data.arg(&w).arg(&h).arg(&pad).arg(&win);
+            layout
+                .arg(&scale)
+                .arg(&factor)
+                .arg(&(params.max_iter as u64))
+                .arg(&eps2)
+                .arg(&params.min_eigen_threshold)
+                .launch_cfg(cudarc::driver::LaunchConfig {
+                    grid_dim: (count as u32, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .map_err(cuda_err)?;
+        }
+        stream.memcpy_dtoh(&state, &mut rows).map_err(cuda_err)?;
+        stream.synchronize().map_err(cuda_err)?;
+    }
+    // CUDA canonicalizes NaNs. Set the quiet bit like the CPU while keeping sign and payload.
+    let quiet = |x: f32| f32::from_bits(x.to_bits() | (1 << 22));
+    let coord = |x: f32, value| if x.is_nan() { quiet(x) } else { value };
+    Ok(PyrLKResult {
+        next_pts: rows
+            .iter()
+            .zip(initial)
+            .map(|(p, g)| [coord(g[0], p[2]), coord(g[1], p[3])])
+            .collect(),
+        // The final mean absolute error is nonnegative. -1 marks a lost point.
+        status: rows.iter().map(|p| u8::from(p[4] >= 0.0)).collect(),
+        error: rows.iter().map(|p| p[4].max(0.0)).collect(),
+    })
+}
+
+/// Cache only a successful load for the last context so a failed load is retryable.
+fn tracking_fallback(ctx: &Arc<CudaContext>, name: &str) -> Result<Arc<CudaKernel>, ImageError> {
+    use std::sync::{Mutex, PoisonError};
+    static LAST: Mutex<Option<(usize, Arc<CudaKernel>)>> = Mutex::new(None);
+    let key = ctx.cu_ctx() as usize;
+    let cache = || LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, kernel)) = cache().as_ref().filter(|(id, _)| *id == key) {
+        return Ok(kernel.clone());
+    }
+    let k = Arc::new(CudaKernel::compile(ctx, include_str!("track.cu"), name).map_err(cuda_err)?);
+    *cache() = Some((key, k.clone()));
+    Ok(k)
 }
 
 #[cfg(test)]
