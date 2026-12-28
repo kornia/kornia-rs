@@ -526,6 +526,7 @@ pub struct RigObservation<'a> {
 
 /// The outcome of [`refine_rig_pose_lm_analytic`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct RigRefineResult {
     /// The refined world-to-primary-camera pose.
     pub pose: Pose3d,
@@ -568,14 +569,15 @@ pub struct RigRefineResult {
 /// Returns [`PnPError::InsufficientCorrespondences`] for fewer than 3
 /// observations, [`PnPError::InvalidInput`] if a `point_world`, a `pixel`, an
 /// observing camera's `fx`, `fy`, `cx`, `cy` or the initial pose is not finite,
-/// if a `camera_from_primary` is not finite, has a determinant that is not positive
-/// or a [`Pose3d::rotation_defect`] above `1e-5`, or if the robust kernel or scale fails
+/// if an observing camera's `fx` or `fy` is zero, if a `camera_from_primary` is not
+/// finite, has a determinant that is not positive or a [`Pose3d::rotation_defect`]
+/// above `1e-5`, or if the robust kernel or scale fails
 /// [`refine_pose_lm_analytic_supports`], [`PnPError::CheiralityCheckFailed`] if
 /// a point is not in front of its camera at the initial pose, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
 /// or the computed step is not finite.
 /// The sign of `fx` and `fy` is not checked, as in [`refine_pose_lm_analytic`]:
-/// a camera with `fx <= 0` or `fy <= 0` is not refused.
+/// a camera with a negative `fx` or `fy` is not refused.
 ///
 /// # Example
 ///
@@ -636,7 +638,9 @@ pub fn refine_rig_pose_lm_analytic(
         } else if !finite(&o.pixel) {
             "pixel is not finite"
         } else if !finite(&[c.fx, c.fy, c.cx, c.cy]) {
-            "camera has a non-finite fx, fy, cx or cy"
+            "the intrinsics are not finite"
+        } else if c.fx == 0.0 || c.fy == 0.0 {
+            "a focal length is zero"
         } else if !o.camera_from_primary.is_none_or(Pose3d::is_rigid) {
             "camera_from_primary is not a finite rigid transform"
         } else {
@@ -1894,10 +1898,14 @@ mod tests {
         );
         bad[7].camera_from_primary = Some(&scaled);
         bad[8].camera_from_primary = Some(&mirrored);
+        let zero_fx = PinholeCamera { fx: 0.0, ..camera };
+        let zero_fy = PinholeCamera { fy: 0.0, ..camera };
+        bad[9].camera = &zero_fx;
+        bad[10].camera = &zero_fy;
         // The first invalid observation is reported.
         for (first, message) in [
             (3, "observation 3: point_world is not finite"),
-            (4, "observation 4: camera has a non-finite fx, fy, cx or cy"),
+            (4, "observation 4: the intrinsics are not finite"),
             (5, "observation 5: pixel is not finite"),
             (
                 6,
@@ -1911,6 +1919,8 @@ mod tests {
                 8,
                 "observation 8: camera_from_primary is not a finite rigid transform",
             ),
+            (9, "observation 9: a focal length is zero"),
+            (10, "observation 10: a focal length is zero"),
         ] {
             let mut tail = observations[..first].to_vec();
             tail.extend_from_slice(&bad[first..]);

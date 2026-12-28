@@ -18,6 +18,9 @@ KORNIA_REFINE_OBSERVATIONS=/tmp/refine.txt \
 OMP_NUM_THREADS=1 taskset -c 3 python crates/kornia-3d/benches/bench_poselib_refine.py /tmp/refine.txt
 ```
 
+Without the kornia-slam reference patch from #2058, the first command prints only the
+`refine_pose_lm_analytic` rows.
+
 The `refine_pose_lm_analytic` group refines `scene` from a start 1° and about 1 % of the depth
 off: L2 at 20, 200 and 1000 points, and Huber (4 px) at 200 points with 25 % outliers.
 `two_camera` cases see every second observation through a second camera turned 0.5 rad and 12 cm

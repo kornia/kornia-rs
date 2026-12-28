@@ -48,6 +48,7 @@ for line in open(sys.argv[1]):
     else:
         cases[-1]["obs"].append([float(head)] + [float(x) for x in rest])
 
+assert cases, "no cases in the observation file"
 worst = 0.0
 for case in cases:
     obs = np.array(case["obs"])
@@ -69,6 +70,8 @@ for case in cases:
     # where arccos of the trace would not.
     dr = np.linalg.norm(ref.R @ ours.R.T - np.eye(3)) / np.sqrt(2)
     dt = np.linalg.norm(ref.t - ours.t)
+    # `max` would hide a NaN gap.
+    assert np.isfinite(dr) and np.isfinite(dt), (case["name"], dr, dt)
     worst = max(worst, dr, dt)
     times = repeat(lambda: refine(*args), number=20, repeat=50)
     per_call = [t / 20 * 1e6 for t in (min(times), np.median(times))]
