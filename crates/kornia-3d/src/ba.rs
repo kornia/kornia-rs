@@ -557,11 +557,13 @@ pub(crate) fn reprojection_floor<'a>(
     } else {
         *upper
     };
-    (LEGACY_FLOOR * median.min(1.0)) as f32
+    // sqrt(f32::MIN_POSITIVE) = 2^-63 keeps (1 / z)^2 at most 2^126 in both Jacobians.
+    let floor = LEGACY_FLOOR * median.min(1.0);
+    floor.max(f64::from(f32::MIN_POSITIVE.sqrt())) as f32
 }
 
 #[inline]
-pub(crate) fn clamp_reprojection_z(z: f32, min_z: f32) -> f32 {
+pub(crate) fn clamp_signed_z(z: f32, min_z: f32) -> f32 {
     if z.abs() < min_z {
         if z >= 0.0 {
             min_z
@@ -624,7 +626,7 @@ impl ReprojFactor {
         let se3 = SE3F32::from_params(pose_params);
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
-        let z_clamped = clamp_reprojection_z(pc.z, self.min_z);
+        let z_clamped = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z_clamped;
         Ok((
             self.fx * pc.x * inv_z + self.cx,
@@ -648,7 +650,7 @@ impl ReprojFactor {
         let pc = se3 * pw;
 
         // Clamp z to match the forward projection (keeps Jacobian finite).
-        let z = clamp_reprojection_z(pc.z, self.min_z);
+        let z = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z;
         let inv_z2 = inv_z * inv_z;
 
@@ -747,7 +749,7 @@ impl ReprojFactor {
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
 
-        let z = clamp_reprojection_z(pc.z, self.min_z);
+        let z = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z;
         let inv_z2 = inv_z * inv_z;
 
@@ -942,6 +944,7 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
 /// Reprojection preserves the sign of depth and floors its magnitude at `1e-3`
 /// times the median finite positive initial camera-space depth of scored observations.
 /// The multiplier is capped at one and defaults to one without such observations.
+/// The floor is at least `2^-63` so its squared reciprocal stays finite in `f32`.
 ///
 /// Observations with `fixed_pose = true` hold the referenced pose constant.
 pub fn bundle_adjust(
@@ -1108,7 +1111,23 @@ mod tests {
         assert_eq!(floor(&rows[..5]), 1e-3);
         assert_eq!(floor(&rows[..7]), 5e-4);
         assert_eq!(floor(&rows[7..]), 1e-3);
-        assert_eq!(clamp_reprojection_z(-1e-5, floor(&rows[..7])), -5e-4);
+        assert_eq!(clamp_signed_z(-1e-5, floor(&rows[..7])), -5e-4);
+    }
+
+    #[test]
+    fn reprojection_floor_keeps_the_squared_reciprocal_finite() {
+        // Without a lower bound, the first floor rounds to zero in f32 and the
+        // second is representable but its squared reciprocal overflows.
+        let obs = [BaObservation::default()];
+        let floors = [1e-50, 1e-20].map(|z| {
+            let points = [Vec3F64::new(0.0, 0.0, z)];
+            reprojection_floor(&[Pose3d::IDENTITY], &points, obs.iter())
+        });
+        assert_eq!(floors, [2.0_f32.powi(-63); 2]);
+        for floor in floors {
+            let inv_z = 1.0 / floor;
+            assert!((inv_z * inv_z).is_finite());
+        }
     }
 
     #[test]

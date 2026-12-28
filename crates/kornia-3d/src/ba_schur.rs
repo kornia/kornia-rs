@@ -60,15 +60,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use thiserror::Error;
 
 use crate::ba::{
-    clamp_reprojection_z, reprojection_floor, BaError, BaFrame, BaMotionPrior, BaObservation,
-    BaParams, BaPosePrior, BaResult,
+    clamp_signed_z, reprojection_floor, BaError, BaFrame, BaMotionPrior, BaObservation, BaParams,
+    BaPosePrior, BaResult,
 };
 use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
 use crate::ransac::RobustKernelKind;
 
-// Depth priors deliberately keep an absolute floor for both clamped_z and s * m in
-// depth_residual. Their sigmas are in scene units, independent of the reprojection floor.
+// Depth priors share the signed clamp with reprojection but keep an absolute floor for
+// both predicted z and s * m in depth_residual because their sigmas are in scene units.
 const MIN_Z: f32 = 1e-3;
 
 /// Total adjustments run, and total LM iterations across them. `BaResult` has always carried
@@ -209,16 +209,7 @@ const MAX_ABS_LOG_DEPTH_SCALE: f32 = 1.386_294_4; // ln 4
 #[inline]
 fn clamped_z(pose: &SE3F32, point: &Vec3F64) -> f32 {
     let pw = Vec3AF32::new(point.x as f32, point.y as f32, point.z as f32);
-    let z = (*pose * pw).z;
-    if z.abs() < MIN_Z {
-        if z >= 0.0 {
-            MIN_Z
-        } else {
-            -MIN_Z
-        }
-    } else {
-        z
-    }
+    clamp_signed_z((*pose * pw).z, MIN_Z)
 }
 
 /// Depth residual and its derivative `∂r/∂z`, for both residual forms.
@@ -612,7 +603,7 @@ fn residual_and_jacobians(
 
     let pw = Vec3AF32::new(point_w.x as f32, point_w.y as f32, point_w.z as f32);
     let pc = *pose * pw;
-    let z = clamp_reprojection_z(pc.z, min_z);
+    let z = clamp_signed_z(pc.z, min_z);
     let inv_z = 1.0 / z;
     let inv_z2 = inv_z * inv_z;
 
@@ -2780,6 +2771,7 @@ mod tests {
         assert_eq!(normalised_r2(&pose, &point, 1e-3), None);
         let z = clamped_z(&pose, &point);
         assert_eq!(z, 1e-3);
+        assert_eq!(clamped_z(&pose, &-point), -1e-3);
         assert_eq!(depth_residual(z, 0.0005, 1.0, 1.0, true).0, 0.0);
     }
 
