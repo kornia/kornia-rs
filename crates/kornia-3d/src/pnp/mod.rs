@@ -232,7 +232,8 @@ impl sealed::Sealed<Vec3F64, Vec2F64, PnPResultF64> for Mat3F64 {
         // The reprojection error itself is rounded to a few steps of the largest coordinate.
         let largest = p.x.abs().max(p.y.abs()).max(k.cx.abs()).max(k.cy.abs());
         let eps = (8.0 * f64::EPSILON * largest).max(1e-12);
-        let stop = distortion::TermCriteria { max_iter: 100, eps };
+        let max_iter = 1000;
+        let stop = distortion::TermCriteria { max_iter, eps };
         let ray = distortion::undistort_normalized_point_iter(x, y, p.x, p.y, k, d, stop);
         // The iteration also converges past a fold of the lens model. Up to the first fold the
         // Jacobian, which is symmetric, stays positive definite.

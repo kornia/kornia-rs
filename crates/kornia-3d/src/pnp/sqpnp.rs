@@ -775,7 +775,7 @@ mod tests {
         Ok(())
     }
 
-    /// 1 km from the origin one `f32` step is 1.2e-4 m, more than the smallest target.
+    /// 1 km from the origin one `f32` step is 6.1e-5 m, almost a third of the smallest target.
     #[test]
     fn f64_recovers_exact_poses_with_and_without_distortion() -> Result<(), Box<dyn Error>> {
         let lens = PolynomialDistortion {
@@ -789,8 +789,8 @@ mod tests {
         let intrinsic = CameraIntrinsic { fx, fy, cx, cy };
         let r = SO3F64::exp(Vec3F64::new(0.5, -0.4, 0.2)).matrix();
         let target = FLAT.map(|p| Vec3F64::from(Vec3AF32::from(p)));
-        // The second corner is seen at x = 1.02, y = 0. The lens model folds at x = 1.15.
-        let center = Vec3F64::new(6.12, 0.0, 6.0) - r * target[1];
+        // The second corner is seen at x = 1.06, y = 0: at 99 % of the largest distorted radius.
+        let center = Vec3F64::new(6.36, 0.0, 6.0) - r * target[1];
         for (scale, offset) in [(1., 0.), (1., 1e3), (1e-4, 1e3), (1., 1e6), (5e153, 0.)] {
             // The rounding of the coordinates, relative to the size of the target.
             let rounding = f64::EPSILON * (1e2 + offset / scale);
