@@ -1,0 +1,1 @@
+`SmolVlm` now applies `repeat_penalty` to the whole token history (the prompt and the generated tokens fed back to the model, since the last `clear_context`) at every step, instead of only the newest token after the first step. Output changes only when `do_sample` is `true` and `repeat_penalty` is not `1.0`.
