@@ -191,10 +191,10 @@ fn filter_points(
         // contract, and observations are emitted in this order — `swap_remove` would be cheaper but
         // permutes the track, breaking that for every track that loses a sighting.
         //
-        // A DROPPED point keeps every observation, so `triangulate_new` can rebuild that track from
-        // better poses later; only surviving points shed sightings. Observations of UNREGISTERED
-        // cameras are kept regardless — they are that camera's future PnP correspondences, and
-        // judging them against a pose that does not exist yet is meaningless.
+        // A dropped point keeps its current observations. `triangulate_new` can rebuild it from
+        // those views, excluding sightings already rejected at registration. Track completion
+        // can revisit those sightings once the point exists again. Observations from
+        // unregistered cameras are kept for their future PnP solves.
         let keep: Vec<bool> = norm[ti]
             .iter()
             .map(|(c, uv)| match &poses[*c] {
@@ -214,6 +214,28 @@ fn filter_points(
         });
     }
     before - point3d.len()
+}
+
+/// Remove failed PnP sightings from the active rows until track completion can re-admit them.
+/// With completion disabled they stay excluded. Existing points already had at least two
+/// registered views before this camera joined, so removing its row preserves that support.
+fn prune_registration_outliers(
+    camera: usize,
+    pose: &Pose3d,
+    point3d: &HashMap<usize, Vec3F64>,
+    norm: &mut [Vec<(usize, Vec2F64)>],
+    norm_depth: &mut [Vec<Option<f32>>],
+    max_reproj_norm: f64,
+) {
+    for (&ti, &point) in point3d {
+        // A track has at most one sighting per camera. Preserve order and depth pairing.
+        if let Some(j) = norm[ti].iter().position(|(c, _)| *c == camera)
+            && !norm_residual(pose, point, norm[ti][j].1).is_some_and(|e| e <= max_reproj_norm)
+        {
+            norm[ti].remove(j);
+            norm_depth[ti].remove(j);
+        }
+    }
 }
 
 /// COLMAP's `CompleteTracks`: re-admit observations the filter removed, once the poses that
@@ -724,7 +746,7 @@ fn reconstruct_inner(
         obs_depth.filter(|_| config.depth_prior_rel_sigma > 0.0),
     );
 
-    // Pristine copy of every observation, kept so `filter_points`' deletions are RECOVERABLE.
+    // Keep the original sightings and depths for completion after registration and filtering.
     //
     // The filter judges a sighting against the poses of the moment, and the first filter fires when
     // three cameras are registered — so a sighting rejected against an early, bad pose was gone for
@@ -829,6 +851,15 @@ fn reconstruct_inner(
                 // the chain rather than staying local. Failure here (a window with nothing free in
                 // it) is an ordinary no-op: keep the PnP pose and carry on.
                 if growth_ba {
+                    // Only supporting sightings should vote for neighbours in this window.
+                    prune_registration_outliers(
+                        c,
+                        &pose,
+                        &point3d,
+                        &mut norm,
+                        &mut norm_depth,
+                        config.max_reprojection_error,
+                    );
                     let window =
                         covisible_window(c, a0, &point3d, &norm, &poses, LOCAL_BA_NEIGHBOURS);
                     let _ = refine_in_place(
@@ -842,6 +873,20 @@ fn reconstruct_inner(
                         Some(&window),
                         LOCAL_BA_ITERATIONS,
                     );
+                    // Reconsider missing sightings against the refined window before growing the map.
+                    if config.complete_tracks {
+                        let t_c = std::time::Instant::now();
+                        stats.completed_obs += complete_tracks(
+                            &point3d,
+                            &mut norm,
+                            &mut norm_depth,
+                            &norm0,
+                            &norm_depth0,
+                            &poses,
+                            FILTER_REPROJ_SLACK * config.max_reprojection_error,
+                        );
+                        stats.complete_secs += t_c.elapsed().as_secs_f64();
+                    }
                 }
                 let before = point3d.len();
                 triangulate_new(&mut point3d, &norm, &poses, &idcam, &tcfg);
@@ -3697,6 +3742,119 @@ mod tests {
         for (a, b) in without.points.iter().zip(&with.points) {
             assert_eq!(a.position, b.position, "depth leaked into a disarmed solve");
         }
+    }
+
+    #[test]
+    fn local_ba_excludes_rejected_sightings_of_the_new_camera() -> Result<(), CalibError> {
+        let (cams, gt, mut tracks) = converging_rig(500.0, 1.0);
+        tracks.retain(|t| t.obs.len() == 3);
+        let mut config = ReconstructionConfig::new(0.0);
+        assert!(tracks.len() >= config.min_registration_inliers + 3);
+        for track in &mut tracks[..3] {
+            track.obs[2].1.x += 1000.0;
+        }
+
+        // All pairs tie on support, so the unranked seed is (0, 1) and PnP registers 2.
+        // Leave only the local solve active so later global solves cannot mask its error.
+        config.max_iterations = 0;
+        let map = reconstruct_inner(&cams, &[], &tracks, &config, None, true, false)?;
+        let view = map.views[2].expect("the clean sightings must carry registration");
+        let expected = gt[0].rotation * gt[2].rotation.transpose();
+        let error = rotation_angle_deg(&(expected.transpose() * view.rotation));
+        assert!(error < 0.1, "local BA pulled view 2 off by {error} degrees");
+        Ok(())
+    }
+
+    #[test]
+    fn local_completion_supplies_the_next_periodic_solve() -> Result<(), CalibError> {
+        let (cams, _, mut tracks) = converging_rig(500.0, 1.0);
+        tracks.retain(|t| t.obs.len() == 3);
+        // All six miss registration (5 px). Only the first five fit completion (10 px)
+        // after local BA. The periodic solve needs those five to bring the sixth into range.
+        for track in &mut tracks[..5] {
+            track.obs[2].1.x += 8.0;
+        }
+        tracks[5].obs[2].1.x += 11.0;
+        let mut config = ReconstructionConfig::new(0.0);
+        for enabled in [false, true] {
+            config.complete_tracks = enabled;
+            let map = reconstruct_inner(&cams, &[], &tracks, &config, None, true, false)?;
+            assert!(map.views[2].is_some());
+            let seen = map
+                .observations
+                .iter()
+                .filter(|o| o.view == 2 && map.points[o.point].track_id < 6)
+                .count();
+            let expected = if enabled { 6 } else { 0 };
+            assert_eq!(seen, expected);
+            assert_eq!(map.stats.completed_obs, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registration_prunes_paired_depth_before_scale_fitting() {
+        let cam = PinholeCamera::IDENTITY;
+        let poses = [Some(Pose3d::IDENTITY); 2];
+        // Twelve pairs enable depth scale fitting. Rejecting one leaves too few for view 1.
+        let ids: Vec<_> = (0..12).collect();
+        let point = Vec3F64::new(0.0, 0.0, 2.0);
+        let mut points = ids.iter().map(|&i| (i, point)).collect();
+        let uv = Vec2F64::new(0.0, 0.0);
+        let mut norm = vec![vec![(0, uv), (1, uv)]; ids.len()];
+        let mut depths = vec![vec![Some(2.0), Some(3.0)]; ids.len()];
+        norm[0][1].1.x += 0.1;
+        let gate = 0.01;
+        prune_registration_outliers(1, &Pose3d::IDENTITY, &points, &mut norm, &mut depths, gate);
+        assert_eq!(norm[0], [(0, uv)]);
+        assert_eq!(depths[0], [Some(2.0)]);
+        assert_eq!(
+            fit_depth_scales(&poses, &points, &ids, &norm, &depths, poses.len())[1],
+            1.0
+        );
+
+        // A one-view point cannot survive the filter or be retriangulated from that view alone.
+        assert_eq!(
+            filter_points(&mut points, &mut norm, &mut depths, &poses, gate),
+            1
+        );
+        triangulate_new(
+            &mut points,
+            &norm,
+            &poses,
+            &cam,
+            &TriangulationConfig::default(),
+        );
+        assert!(!points.contains_key(&0));
+    }
+
+    #[test]
+    fn completion_restores_the_paired_depth_when_the_pose_improves() {
+        let points = HashMap::from([(0, Vec3F64::new(0.0, 0.0, 2.0))]);
+        let poses = [Some(Pose3d::IDENTITY); 3];
+        let uv = Vec2F64::new(0.0, 0.0);
+        let norm0 = vec![vec![(0, uv), (1, uv), (2, uv)]];
+        let depths0 = vec![vec![Some(1.0), Some(2.0), Some(3.0)]];
+        let mut norm = norm0.clone();
+        let mut depths = depths0.clone();
+        let bad = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.3, 0.0, 0.0));
+        prune_registration_outliers(1, &bad, &points, &mut norm, &mut depths, 0.01);
+        assert_eq!(norm[0], [(0, uv), (2, uv)]);
+        assert_eq!(depths[0], [Some(1.0), Some(3.0)]);
+        assert_eq!(
+            complete_tracks(
+                &points,
+                &mut norm,
+                &mut depths,
+                &norm0,
+                &depths0,
+                &poses,
+                0.02
+            ),
+            1
+        );
+        assert_eq!(norm, norm0);
+        assert_eq!(depths, depths0);
     }
 
     /// Solve a scene that every default setting solves, with `edit` applied to the config, and

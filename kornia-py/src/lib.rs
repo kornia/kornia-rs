@@ -376,6 +376,8 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
     algebra_mod.add_class::<algebra::PyMat3F32>()?;
     algebra_mod.add_class::<algebra::PyMat3F64>()?;
+    algebra_mod.add_class::<algebra::PyQuatF32>()?;
+    algebra_mod.add_class::<algebra::PyQuatF64>()?;
     algebra_mod.add_class::<algebra::PySE3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
@@ -726,11 +728,13 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let modules =
         unsafe { pyo3::Bound::from_borrowed_ptr(py, pyo3::ffi::PyImport_GetModuleDict()) };
     for (name, submod) in [
+        ("kornia_rs.algebra", &algebra_mod),
         ("kornia_rs.image", &image_mod),
         ("kornia_rs.io", &io_mod),
         ("kornia_rs.imgproc", &imgproc_mod),
         ("kornia_rs.k3d", &k3d_mod),
         ("kornia_rs.apriltag", &apriltag_mod),
+        ("kornia_rs.apriltag.family", &apriltag_family_mod),
         ("kornia_rs.augmentations", &aug_mod),
         ("kornia_rs.pipeline", &pipeline_mod),
         ("kornia_rs.features", &features_mod),

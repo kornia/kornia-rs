@@ -4,17 +4,20 @@
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
 //! The budget group compares Auto with full refinement on a larger scene. The
 //! analytic refine group times the single-camera and rig entry points on the same scenes. The
-//! rig groups time generalized P3P against the lifted AP3P on a three-camera rig.
+//! rig groups time generalized P3P against the lifted AP3P on a three-camera rig, the
+//! rolling-shutter group the pose of a turning camera with and without de-rotation.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::camera::{PinholeCamera, Ray};
 use kornia_3d::pnp::rig::{ap3p_lifted, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
-    refine_pose_lm_analytic, refine_rig_pose_lm_analytic, solve_pnp_ransac, up2p::solve_up2p_multi,
-    EPnPParams, LMRefineParams, PnPMethod, RansacParams, RigObservation, UP2PParams,
+    refine_pose_lm_analytic, refine_rig_pose_lm_analytic, solve_pnp_ransac,
+    solve_pnp_ransac_normalized, up2p::solve_up2p_multi, EPnPParams, LMRefineParams, PnPMethod,
+    RansacParams, RigObservation, UP2PParams,
 };
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
+use kornia_3d::rolling_shutter::{derotate_normalized, Readout};
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32, SO3F64};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
@@ -551,6 +554,58 @@ fn bench_rig(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time a frame of a rolling-shutter camera that turns at 1 rad/s: the default RANSAC on the
+/// points as seen, the de-rotation of the points, and both steps together.
+fn bench_rolling_shutter(c: &mut Criterion) {
+    let (world, image, _) = scene(N_POINTS, 0.9, false, 7);
+    let rotation_at = |t: f64| SO3F64::exp(Vec3F64::new(0.0, t, 0.0));
+    // 960 rows in 30 ms, stamped at the middle row, which is the time of the scene's pose.
+    let readout = Readout::new(0.03 / 960.0).with_stamp_row(480.0);
+    let times: Vec<f64> = image
+        .iter()
+        .map(|p| readout.time_at(0.0, p.y.into()))
+        .collect();
+    let still: Vec<Vec2F32> = image
+        .iter()
+        .map(|p| Vec2F32::new((p.x - 640.0) / 800.0, (p.y - 480.0) / 800.0))
+        .collect();
+    let seen: Vec<Vec2F32> = still
+        .iter()
+        .zip(&times)
+        .map(|(p, &t)| {
+            let b = rotation_at(t).inverse() * Vec3F64::new(p.x.into(), p.y.into(), 1.0);
+            Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32)
+        })
+        .collect();
+    let params = RansacParams {
+        threshold: 4.0 / 800.0,
+        ..RansacParams::DEFAULT_NORMALIZED
+    };
+    let ransac =
+        |points: &[Vec2F32]| solve_pnp_ransac_normalized(&world, points, PnPMethod::P3P, &params);
+    let mut derotated = vec![Vec2F32::ZERO; seen.len()];
+    let derotate = |seen: &[Vec2F32], out: &mut [Vec2F32]| {
+        derotate_normalized(seen, &times, 0.0, rotation_at, out)
+    };
+    assert!(derotate(&seen, &mut derotated).is_ok());
+    assert!(ransac(&derotated).is_ok_and(|fit| fit.inliers.len() >= 180));
+
+    let mut group = c.benchmark_group("pnp_rolling_shutter");
+    group.bench_function("global_shutter_p3p", |b| {
+        b.iter(|| ransac(std::hint::black_box(&seen)))
+    });
+    group.bench_function("derotate_200", |b| {
+        b.iter(|| derotate(std::hint::black_box(&seen), &mut derotated))
+    });
+    group.bench_function("derotate_then_p3p", |b| {
+        b.iter(|| {
+            derotate(std::hint::black_box(&seen), &mut derotated)?;
+            ransac(&derotated).map_err(Box::<dyn std::error::Error>::from)
+        })
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_pnp_ransac,
@@ -560,6 +615,7 @@ criterion_group!(
     bench_refine_analytic,
     bench_three_point,
     bench_two_point,
-    bench_rig
+    bench_rig,
+    bench_rolling_shutter
 );
 criterion_main!(benches);

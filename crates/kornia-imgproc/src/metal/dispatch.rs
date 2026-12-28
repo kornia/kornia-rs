@@ -12,6 +12,21 @@ pub(crate) fn is_device<T, const C: usize>(img: &Image<T, C>) -> bool {
     img.0.storage.domain().is_device_accessible()
 }
 
+pub(crate) fn check_packed<T, const C: usize>(img: &Image<T, C>) -> Result<(), ImageError> {
+    if img.0.shape[2] != C {
+        return Err(ImageError::InvalidChannelShape(img.0.shape[2], C));
+    }
+    if !img.0.is_standard_layout() {
+        return Err(ImageError::ImageDataNotContiguous);
+    }
+    img.0.check_layout()?;
+    Ok(())
+}
+
+pub(crate) fn checked_u32(value: usize, field: &str) -> Result<u32, ImageError> {
+    u32::try_from(value).map_err(|_| ImageError::Metal(format!("{field} exceeds u32")))
+}
+
 pub(crate) fn metal_err(err: MetalError) -> ImageError {
     match err {
         MetalError::Tensor(te) => ImageError::InvalidImageShape(te),

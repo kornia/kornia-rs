@@ -283,3 +283,160 @@ def test_se3_product_and_inverse():
     for wrong in (2.0, kornia_rs.algebra.Vec3F64(1.0, 2.0, 3.0)):
         with pytest.raises(TypeError):
             a @ wrong
+
+
+QUAT_CASES = [
+    (kornia_rs.algebra.QuatF32, kornia_rs.algebra.Mat3F32, kornia_rs.algebra.Vec3F32, np.float32, 1e-5),
+    (kornia_rs.algebra.QuatF64, kornia_rs.algebra.Mat3F64, kornia_rs.algebra.Vec3F64, np.float64, 1e-12),
+]
+
+
+def _distinct_unit_quat_xyzw(dtype):
+    # All four entries differ (and y is negative) to catch any xyzw/wxyz swap.
+    raw = np.array([0.2, -0.3, 0.4, 0.8426149773176359], dtype=dtype)
+    return raw / np.linalg.norm(raw)
+
+
+def _quat_xyzw_to_matrix(xyzw):
+    x, y, z, w = xyzw
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=xyzw.dtype,
+    )
+
+
+@pytest.mark.parametrize(("quat_type", "_mat_type", "_vec_type", "dtype", "_tol"), QUAT_CASES)
+def test_quat_identity(quat_type, _mat_type, _vec_type, dtype, _tol):
+    arr = quat_type.identity().as_numpy()
+    assert arr.shape == (4,) and arr.dtype == dtype and arr.flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(arr, np.array([0.0, 0.0, 0.0, 1.0], dtype=dtype))
+    np.testing.assert_array_equal(quat_type.identity().to_matrix().as_numpy(), np.eye(3, dtype=dtype))
+
+
+@pytest.mark.parametrize(("quat_type", "_mat_type", "_vec_type", "dtype", "_tol"), QUAT_CASES)
+@pytest.mark.parametrize("layout", ["C", "strided", "neg", "broadcast", "readonly"])
+def test_quat_xyzw_wxyz_and_numpy_roundtrip(quat_type, _mat_type, _vec_type, dtype, _tol, layout):
+    xyzw = _distinct_unit_quat_xyzw(dtype)
+    xyzw[3] = dtype(xyzw[3] + dtype(5e-7))  # inside 1e-6: must keep every input bit verbatim
+    x, y, z, w = (float(v) for v in xyzw)
+    assert len({x, y, z, w}) == 4
+    np.testing.assert_array_equal(quat_type.from_xyzw(x, y, z, w).as_numpy(), xyzw)
+    np.testing.assert_array_equal(quat_type.from_wxyz(w, x, y, z).as_numpy(), xyzw)
+
+    if layout == "C":
+        view = np.ascontiguousarray(xyzw)
+    elif layout == "strided":
+        buf = np.zeros(8, dtype=dtype)
+        buf[::2] = xyzw
+        view = buf[::2]
+    elif layout == "neg":
+        # Double reverse preserves logical [x, y, z, w] order with a negative stride.
+        view = xyzw[::-1].copy()[::-1]
+    elif layout == "broadcast":
+        view = np.broadcast_to(np.array([0.5], dtype=dtype), (4,))
+    else:
+        view = xyzw.copy()
+        view.flags.writeable = False
+
+    expected = view.copy()
+    q = quat_type.from_numpy(view)
+    if view.flags.writeable:
+        view[0] = 99.0
+    out = q.as_numpy()
+    out[0] = -99.0
+    out = q.as_numpy()
+    assert out.shape == (4,) and out.dtype == dtype and out.flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize(("quat_type", "mat_type", "vec_type", "dtype", "tol"), QUAT_CASES)
+def test_quat_to_matrix_inverse_and_matmul(quat_type, mat_type, vec_type, dtype, tol):
+    xyzw_a = _distinct_unit_quat_xyzw(dtype)
+    raw_b = np.array([-0.5, 0.25, -0.1, 0.82], dtype=dtype)
+    xyzw_b = raw_b / np.linalg.norm(raw_b)
+    v_np = np.array([1.5, -2.0, 0.75], dtype=dtype)
+    qa, qb, v = quat_type.from_numpy(xyzw_a), quat_type.from_numpy(xyzw_b), vec_type.from_numpy(v_np)
+
+    mat_a = qa.to_matrix()
+    expected_mat_a = _quat_xyzw_to_matrix(xyzw_a)
+    assert isinstance(mat_a, mat_type)
+    np.testing.assert_allclose(mat_a.as_numpy(), expected_mat_a, rtol=tol, atol=tol)
+
+    inv_a = qa.inverse()
+    assert isinstance(inv_a, quat_type)
+    np.testing.assert_allclose(
+        (qa @ inv_a).as_numpy(), np.array([0.0, 0.0, 0.0, 1.0], dtype=dtype), rtol=tol, atol=tol
+    )
+    np.testing.assert_allclose(inv_a.to_matrix().as_numpy(), expected_mat_a.T, rtol=tol, atol=tol)
+
+    prod, rotated = qa @ qb, qa @ v
+    assert isinstance(prod, quat_type) and isinstance(rotated, vec_type)
+    np.testing.assert_allclose(
+        prod.to_matrix().as_numpy(), expected_mat_a @ _quat_xyzw_to_matrix(xyzw_b), rtol=tol, atol=tol
+    )
+    np.testing.assert_allclose(rotated.as_numpy(), expected_mat_a @ v_np, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize(("quat_type", "_mat_type", "_vec_type", "dtype", "_tol"), QUAT_CASES)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [2.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0 + 2e-6],
+        [0.0, 0.0, 0.0, 1.0 - 2e-6],
+        [np.nan, 0.0, 0.0, 1.0],
+        [np.inf, 0.0, 0.0, 0.0],
+        [-np.inf, 0.0, 0.0, 0.0],
+        [1e25, 0.0, 0.0, 0.0],
+    ],
+)
+def test_quat_rejects_non_unit_and_non_finite(quat_type, _mat_type, _vec_type, dtype, _tol, bad):
+    arr = np.array(bad, dtype=dtype)
+    x, y, z, w = (float(v) for v in arr)
+    for call in (
+        lambda: quat_type.from_xyzw(x, y, z, w),
+        lambda: quat_type.from_wxyz(w, x, y, z),
+        lambda: quat_type.from_numpy(arr),
+    ):
+        with pytest.raises(ValueError, match="unit quaternion"):
+            call()
+
+
+@pytest.mark.parametrize(("quat_type", "_mat_type", "_vec_type", "dtype", "_tol"), QUAT_CASES)
+def test_quat_from_numpy_rejects_bad_array(quat_type, _mat_type, _vec_type, dtype, _tol):
+    for shape in [(3,), (5,), (0,)]:
+        with pytest.raises(ValueError, match=r"\(4,\)"):
+            quat_type.from_numpy(np.zeros(shape, dtype=dtype))
+    for shape in [(2, 2), (4, 1)]:
+        with pytest.raises(TypeError):
+            quat_type.from_numpy(np.zeros(shape, dtype=dtype))
+
+    itemsize = np.dtype(dtype).itemsize
+    buf = np.zeros(4 * itemsize + 1, dtype=np.uint8)
+    with pytest.raises(ValueError, match="not aligned"):
+        quat_type.from_numpy(np.frombuffer(buf, dtype=dtype, count=4, offset=1))
+
+    stride = itemsize + 1
+    sbuf = np.zeros(3 * stride + itemsize, dtype=np.uint8)
+    with pytest.raises(ValueError, match="byte strides not aligned"):
+        quat_type.from_numpy(np.ndarray(shape=(4,), dtype=dtype, buffer=sbuf, strides=(stride,)))
+
+
+def test_quat_rejects_mismatched_dtype_and_matmul():
+    q32, q64 = kornia_rs.algebra.QuatF32.identity(), kornia_rs.algebra.QuatF64.identity()
+    v32, v64 = kornia_rs.algebra.Vec3F32(1.0, 2.0, 3.0), kornia_rs.algebra.Vec3F64(1.0, 2.0, 3.0)
+    with pytest.raises(TypeError):
+        kornia_rs.algebra.QuatF32.from_numpy(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64))
+    with pytest.raises(TypeError):
+        kornia_rs.algebra.QuatF64.from_numpy(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+    for lhs, rhs in [(q32, q64), (q64, q32), (q32, v64), (q64, v32), (q64, 2.0)]:
+        with pytest.raises(TypeError):
+            _ = lhs @ rhs
+    with pytest.raises(ValueError):
+        _ = q32 @ np.array([1.0, 2.0, 3.0], dtype=np.float32)

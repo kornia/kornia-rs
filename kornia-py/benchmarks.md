@@ -356,7 +356,7 @@ An earlier revision of this file reported VPI CUDA at 15.45 ms for 1080p ORB. Th
 | Rayon parallel strips | Blur, Resize, Normalize | All heavy passes parallelized |
 | NEON `vld3q_u8` + `vmlal_u8` | Grayscale | Deinterleave RGB + widening MAC |
 | NEON `vld3_u8` + `vfmaq_f32` | Normalize | Fused u8→f32 cast + channel-wise scale+offset |
-| 256-byte LUT | ColorJitter (brightness+contrast) | L1-resident, 1 lookup vs float math |
+| 256-byte LUT | ColorJitter (contrast) | L1-resident, 1 lookup vs float math |
 | Saturating add (`uqadd`/`uqsub`) | Brightness | 16 bytes/instruction, no clamp needed |
 | Rodrigues rotation matrix | ColorJitter (hue) | Branchless 9 muls vs HSV round-trip |
 | Dual-path row copy (NEON+prfm ≥4KB rows, LLVM memcpy otherwise) | Crop | Prefetch helps wide contiguous reads; mis-tunes for sub-2KB rows (pollutes L1) so small crops route to plain memcpy |

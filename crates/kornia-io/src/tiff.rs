@@ -23,7 +23,7 @@ use tiff::{
 ///
 /// The RGB8 typed image.
 pub fn read_image_tiff_rgb8(file_path: impl AsRef<Path>) -> Result<Rgb8, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 3, PixelFormat::U8)?;
 
     let data = match result {
         DecodingResult::U8(data) => data,
@@ -49,7 +49,7 @@ pub fn read_image_tiff_rgb8(file_path: impl AsRef<Path>) -> Result<Rgb8, IoError
 ///
 /// The Gray8 typed image.
 pub fn read_image_tiff_mono8(file_path: impl AsRef<Path>) -> Result<Gray8, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 1, PixelFormat::U8)?;
 
     let data = match result {
         DecodingResult::U8(data) => data,
@@ -75,7 +75,7 @@ pub fn read_image_tiff_mono8(file_path: impl AsRef<Path>) -> Result<Gray8, IoErr
 ///
 /// The RGB16 typed image.
 pub fn read_image_tiff_rgb16(file_path: impl AsRef<Path>) -> Result<Rgb16, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 3, PixelFormat::U16)?;
 
     let data = match result {
         DecodingResult::U16(data) => data,
@@ -101,7 +101,7 @@ pub fn read_image_tiff_rgb16(file_path: impl AsRef<Path>) -> Result<Rgb16, IoErr
 ///
 /// The Gray16 typed image.
 pub fn read_image_tiff_mono16(file_path: impl AsRef<Path>) -> Result<Gray16, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 1, PixelFormat::U16)?;
 
     let data = match result {
         DecodingResult::U16(data) => data,
@@ -127,7 +127,7 @@ pub fn read_image_tiff_mono16(file_path: impl AsRef<Path>) -> Result<Gray16, IoE
 ///
 /// The Grayf32 typed image.
 pub fn read_image_tiff_mono32f(file_path: impl AsRef<Path>) -> Result<Grayf32, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 1, PixelFormat::F32)?;
 
     let data = match result {
         DecodingResult::F32(data) => data,
@@ -153,7 +153,7 @@ pub fn read_image_tiff_mono32f(file_path: impl AsRef<Path>) -> Result<Grayf32, I
 ///
 /// The Rgbf32 typed image.
 pub fn read_image_tiff_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoError> {
-    let (result, size) = read_image_tiff_impl(file_path)?;
+    let (result, size) = read_image_tiff_impl(file_path, 3, PixelFormat::F32)?;
 
     let data = match result {
         DecodingResult::F32(data) => data,
@@ -171,6 +171,8 @@ pub fn read_image_tiff_rgb32f(file_path: impl AsRef<Path>) -> Result<Rgbf32, IoE
 
 fn read_image_tiff_impl(
     file_path: impl AsRef<Path>,
+    expected_channels: u8,
+    expected_format: PixelFormat,
 ) -> Result<(DecodingResult, [usize; 2]), IoError> {
     let file_path = file_path.as_ref().to_owned();
     if !file_path.exists() {
@@ -190,6 +192,7 @@ fn read_image_tiff_impl(
     // Reject decompression bombs before the decoder allocates the pixel buffer.
     let (width, height) = decoder.dimensions()?;
     check_image_dimensions(width as usize, height as usize)?;
+    check_tiff_format(&mut decoder, expected_channels, expected_format)?;
     let result = decoder.read_image()?;
 
     Ok((result, [width as usize, height as usize]))
@@ -206,24 +209,55 @@ fn extract_channels_from_tiff_colortype(colortype: &tiff::ColorType) -> Option<u
     }
 }
 
-fn pixel_format_from_bits(bits: u8) -> Option<PixelFormat> {
-    match bits {
-        8 => Some(PixelFormat::U8),
-        16 => Some(PixelFormat::U16),
-        32 => Some(PixelFormat::F32),
-        _ => None,
-    }
-}
-
-fn pixel_format_from_tiff_colortype(colortype: &tiff::ColorType) -> Option<PixelFormat> {
-    match colortype {
+fn pixel_format_from_tiff_colortype(
+    colortype: &tiff::ColorType,
+    sample_type: Option<DecodingSampleType>,
+) -> Option<PixelFormat> {
+    let bits = match colortype {
         tiff::ColorType::Gray(bits)
         | tiff::ColorType::RGB(bits)
         | tiff::ColorType::Palette(bits)
         | tiff::ColorType::GrayA(bits)
-        | tiff::ColorType::RGBA(bits) => pixel_format_from_bits(*bits),
+        | tiff::ColorType::RGBA(bits) => *bits,
+        _ => return None,
+    };
+    match (bits, sample_type) {
+        (8, Some(DecodingSampleType::U8)) => Some(PixelFormat::U8),
+        (16, Some(DecodingSampleType::U16)) => Some(PixelFormat::U16),
+        (32, Some(DecodingSampleType::F32)) => Some(PixelFormat::F32),
         _ => None,
     }
+}
+
+struct TiffFormat {
+    colortype: tiff::ColorType,
+    sample_type: Option<DecodingSampleType>,
+    channels: Option<u8>,
+    pixel_format: Option<PixelFormat>,
+}
+
+// Reads color type, sample type, channel count and pixel format, rejecting multi-plane TIFFs
+// because kornia-image stores interleaved pixels and the decoder only reads or expects 1 plane.
+fn inspect_tiff_format<R: std::io::Read + std::io::Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+) -> Result<TiffFormat, IoError> {
+    let buffer_layout = decoder.image_buffer_layout()?;
+    if buffer_layout.planes != 1 {
+        return Err(IoError::FormatMismatch(format!(
+            "planar TIFF layout with {} planes is not supported; expected 1 interleaved plane",
+            buffer_layout.planes
+        )));
+    }
+
+    let colortype = decoder.colortype()?;
+    let channels = extract_channels_from_tiff_colortype(&colortype);
+    let pixel_format = pixel_format_from_tiff_colortype(&colortype, buffer_layout.sample_type);
+    Ok(TiffFormat {
+        colortype,
+        sample_type: buffer_layout.sample_type,
+        channels,
+        pixel_format,
+    })
 }
 
 /// Decodes TIFF image metadata from raw bytes without decoding pixel data.
@@ -246,16 +280,14 @@ pub fn decode_image_tiff_layout(src: &[u8]) -> Result<ImageLayout, IoError> {
     };
     check_image_dimensions(size.width, size.height)?;
 
-    let colortype = decoder.colortype()?;
-    let num_channels =
-        extract_channels_from_tiff_colortype(&colortype).ok_or(IoError::TiffDecodingError(
-            tiff::TiffError::UnsupportedError(tiff::TiffUnsupportedError::UnknownInterpretation),
-        ))?;
+    let format = inspect_tiff_format(&mut decoder)?;
+    let num_channels = format.channels.ok_or(IoError::TiffDecodingError(
+        tiff::TiffError::UnsupportedError(tiff::TiffUnsupportedError::UnknownInterpretation),
+    ))?;
 
-    let pixel_format =
-        pixel_format_from_tiff_colortype(&colortype).ok_or(IoError::TiffDecodingError(
-            tiff::TiffError::UnsupportedError(tiff::TiffUnsupportedError::UnknownInterpretation),
-        ))?;
+    let pixel_format = format.pixel_format.ok_or(IoError::TiffDecodingError(
+        tiff::TiffError::UnsupportedError(tiff::TiffUnsupportedError::UnknownInterpretation),
+    ))?;
 
     Ok(ImageLayout::new(size, num_channels, pixel_format))
 }
@@ -320,19 +352,19 @@ pub fn decode_image_tiff_rgb32f(src: &[u8], dst: &mut Rgbf32) -> Result<(), IoEr
     decode_tiff_impl(src, &mut dst.0)
 }
 
-// Verifies that the TIFF's channel count and sample type match what the caller requested, so
-// that e.g. a grayscale or integer TIFF is not silently reinterpreted as RGB or float data.
+// Verifies that the TIFF's plane layout, channel count, bit depth, and sample type match
+// what the caller requested, so e.g. a planar, sub-byte, or integer TIFF is never silently
+// reinterpreted or scrambled.
 fn check_tiff_format<R: std::io::Read + std::io::Seek>(
     decoder: &mut tiff::decoder::Decoder<R>,
     expected_channels: u8,
-    expected_type: DecodingSampleType,
+    expected_format: PixelFormat,
 ) -> Result<(), IoError> {
-    let colortype = decoder.colortype()?;
-    let channels = extract_channels_from_tiff_colortype(&colortype);
-    let sample_type = decoder.image_buffer_layout()?.sample_type;
-    if channels != Some(expected_channels) || sample_type != Some(expected_type) {
+    let format = inspect_tiff_format(decoder)?;
+    if format.channels != Some(expected_channels) || format.pixel_format != Some(expected_format) {
         return Err(IoError::FormatMismatch(format!(
-            "TIFF is {colortype:?} ({sample_type:?}), expected {expected_channels} channel(s) of {expected_type:?}"
+            "TIFF is {:?} ({:?}), expected {expected_channels} channel(s) of {expected_format:?}",
+            format.colortype, format.sample_type
         )));
     }
     Ok(())
@@ -340,14 +372,14 @@ fn check_tiff_format<R: std::io::Read + std::io::Seek>(
 
 // A TIFF sample type that can be decoded directly into a typed pixel buffer.
 trait TiffSample: Sized {
-    const SAMPLE_TYPE: DecodingSampleType;
+    const PIXEL_FORMAT: PixelFormat;
     fn as_buffer(buf: &mut [Self]) -> DecodingBuffer<'_>;
 }
 
 macro_rules! impl_tiff_sample {
-    ($ty:ty, $variant:ident) => {
+    ($ty:ty, $variant:ident, $pixel_format:ident) => {
         impl TiffSample for $ty {
-            const SAMPLE_TYPE: DecodingSampleType = DecodingSampleType::$variant;
+            const PIXEL_FORMAT: PixelFormat = PixelFormat::$pixel_format;
             fn as_buffer(buf: &mut [Self]) -> DecodingBuffer<'_> {
                 DecodingBuffer::$variant(buf)
             }
@@ -355,13 +387,13 @@ macro_rules! impl_tiff_sample {
     };
 }
 
-impl_tiff_sample!(u8, U8);
-impl_tiff_sample!(u16, U16);
-impl_tiff_sample!(f32, F32);
+impl_tiff_sample!(u8, U8, U8);
+impl_tiff_sample!(u16, U16, U16);
+impl_tiff_sample!(f32, F32, F32);
 
-// Decodes a TIFF into `dst`, checking its size, channel count and sample type first.
-// The typed samples are exposed to tiff as native-endian bytes (exactly what its own
-// `read_image` does), so no temporary byte buffer or per-sample conversion is needed.
+// Decodes a TIFF into `dst`, checking its size, plane layout, channel count, bit depth and
+// sample type first. The typed samples are exposed to tiff as native-endian bytes (exactly what
+// its own `read_image` does), so no temporary byte buffer or per-sample conversion is needed.
 fn decode_tiff_impl<T: TiffSample, const C: usize>(
     src: &[u8],
     dst: &mut Image<T, C>,
@@ -378,7 +410,7 @@ fn decode_tiff_impl<T: TiffSample, const C: usize>(
         ));
     }
 
-    check_tiff_format(&mut decoder, C as u8, T::SAMPLE_TYPE)?;
+    check_tiff_format(&mut decoder, C as u8, T::PIXEL_FORMAT)?;
 
     let expected_len = dst.size().checked_len(C)?;
     let dst = dst.as_slice_mut();
@@ -1043,6 +1075,261 @@ mod tests {
         appender.write_all(&[9])?;
         assert_eq!(buffer[..PREFIX.len()], PREFIX);
         assert_eq!(buffer[PREFIX.len()..], [1, 9, 3]);
+        Ok(())
+    }
+
+    fn make_planar_rgb8_tiff(w: u32, h: u32, r: &[u8], g: &[u8], b: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+        let num_entries: u16 = 10;
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        let data_base = 8usize + 2 + (num_entries as usize) * 12 + 4;
+        let bps_off = data_base as u32;
+        let so_off = (data_base + 6) as u32;
+        let sbc_off = (data_base + 18) as u32;
+        let px_off = (data_base + 30) as u32;
+        let n = w * h;
+        let mut push_tag = |tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_tag(256, 4, 1, w);
+        push_tag(257, 4, 1, h);
+        push_tag(258, 3, 3, bps_off);
+        push_tag(259, 3, 1, 1);
+        push_tag(262, 3, 1, 2);
+        push_tag(273, 4, 3, so_off);
+        push_tag(277, 3, 1, 3);
+        push_tag(278, 4, 1, h);
+        push_tag(279, 4, 3, sbc_off);
+        push_tag(284, 3, 1, 2); // PlanarConfiguration = 2
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&8u16.to_le_bytes());
+        }
+        buf.extend_from_slice(&px_off.to_le_bytes());
+        buf.extend_from_slice(&(px_off + n).to_le_bytes());
+        buf.extend_from_slice(&(px_off + 2 * n).to_le_bytes());
+        for _ in 0..3 {
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        buf.extend_from_slice(r);
+        buf.extend_from_slice(g);
+        buf.extend_from_slice(b);
+        buf
+    }
+
+    fn make_gray_tiff(
+        w: u32,
+        h: u32,
+        bps: u16,
+        data: &[u8],
+        sample_format: Option<u16>,
+        planar_config: Option<u16>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+        let num_entries: u16 =
+            9 + u16::from(sample_format.is_some()) + u16::from(planar_config.is_some());
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        let px_off = (8usize + 2 + (num_entries as usize) * 12 + 4) as u32;
+        let mut push_tag = |tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_tag(256, 4, 1, w);
+        push_tag(257, 4, 1, h);
+        push_tag(258, 3, 1, bps as u32);
+        push_tag(259, 3, 1, 1);
+        push_tag(262, 3, 1, 1);
+        push_tag(273, 4, 1, px_off);
+        push_tag(277, 3, 1, 1);
+        push_tag(278, 4, 1, h);
+        push_tag(279, 4, 1, data.len() as u32);
+        if let Some(pc) = planar_config {
+            push_tag(284, 3, 1, pc as u32);
+        }
+        if let Some(sf) = sample_format {
+            push_tag(339, 3, 1, sf as u32);
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    #[test]
+    fn rejects_planar_rgb_tiff_across_all_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = make_planar_rgb8_tiff(2, 1, &[10, 20], &[30, 40], &[50, 60]);
+
+        let layout_err = match decode_image_tiff_layout(&bytes) {
+            Err(err) => err,
+            Ok(layout) => panic!("expected planar FormatMismatch from layout, got {layout:?}"),
+        };
+        assert!(
+            matches!(&layout_err, IoError::FormatMismatch(msg) if msg.contains("planar")),
+            "expected planar FormatMismatch from layout, got {layout_err:?}"
+        );
+
+        let mut dst = Rgb8::from_size_val(
+            ImageSize {
+                width: 2,
+                height: 1,
+            },
+            0x5A,
+        )?;
+        let expected_dst = dst.as_slice().to_vec();
+        let decode_err = match decode_image_tiff_rgb8(&bytes, &mut dst) {
+            Err(err) => err,
+            Ok(()) => panic!("expected planar FormatMismatch from decode"),
+        };
+        assert!(
+            matches!(&decode_err, IoError::FormatMismatch(msg) if msg.contains("planar")),
+            "expected planar FormatMismatch from decode, got {decode_err:?}"
+        );
+        assert_eq!(dst.as_slice(), expected_dst.as_slice());
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("planar_rgb.tiff");
+        std::fs::write(&path, &bytes)?;
+        let read_err = match read_image_tiff_rgb8(&path) {
+            Err(err) => err,
+            Ok(_) => panic!("expected planar FormatMismatch from read"),
+        };
+        assert!(
+            matches!(&read_err, IoError::FormatMismatch(msg) if msg.contains("planar")),
+            "expected planar FormatMismatch from read, got {read_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_subbyte_tiff_across_all_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for (bps, w, data) in [
+            (1u16, 8u32, [0b1010_0101u8].as_slice()),
+            (2u16, 4u32, [0b1110_0100u8].as_slice()),
+            (4u16, 2u32, [0b1010_0101u8].as_slice()),
+        ] {
+            let bytes = make_gray_tiff(w, 1, bps, data, None, None);
+            assert!(
+                matches!(
+                    decode_image_tiff_layout(&bytes),
+                    Err(IoError::TiffDecodingError(
+                        tiff::TiffError::UnsupportedError(_)
+                    ))
+                ),
+                "expected unsupported error from layout for {bps}-bit TIFF"
+            );
+
+            let mut dst = Gray8::from_size_val(
+                ImageSize {
+                    width: w as usize,
+                    height: 1,
+                },
+                0x5A,
+            )?;
+            let expected_dst = dst.as_slice().to_vec();
+            let decode_err = match decode_image_tiff_mono8(&bytes, &mut dst) {
+                Err(err) => err,
+                Ok(()) => panic!("expected FormatMismatch from decode for {bps}-bit TIFF"),
+            };
+            assert!(
+                matches!(decode_err, IoError::FormatMismatch(_)),
+                "expected FormatMismatch from decode for {bps}-bit TIFF, got {decode_err:?}"
+            );
+            assert_eq!(dst.as_slice(), expected_dst.as_slice());
+
+            let path = dir.path().join(format!("gray_{bps}bit.tiff"));
+            std::fs::write(&path, &bytes)?;
+            let read_err = match read_image_tiff_mono8(&path) {
+                Err(err) => err,
+                Ok(_) => panic!("expected FormatMismatch from read for {bps}-bit TIFF"),
+            };
+            assert!(
+                matches!(read_err, IoError::FormatMismatch(_)),
+                "expected FormatMismatch from read for {bps}-bit TIFF, got {read_err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_u32_and_i32_tiff_across_all_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let data: Vec<u8> = [100u32, 200].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (label, sf) in [("u32", 1u16), ("i32", 2u16)] {
+            let bytes = make_gray_tiff(2, 1, 32, &data, Some(sf), None);
+            assert!(
+                matches!(
+                    decode_image_tiff_layout(&bytes),
+                    Err(IoError::TiffDecodingError(
+                        tiff::TiffError::UnsupportedError(_)
+                    ))
+                ),
+                "expected unsupported error from layout for {label} TIFF"
+            );
+
+            let mut dst = Grayf32::from_size_val(
+                ImageSize {
+                    width: 2,
+                    height: 1,
+                },
+                -1.0,
+            )?;
+            let expected_dst = dst.as_slice().to_vec();
+            let decode_err = match decode_image_tiff_mono32f(&bytes, &mut dst) {
+                Err(err) => err,
+                Ok(()) => panic!("expected FormatMismatch from decode for {label} TIFF"),
+            };
+            assert!(
+                matches!(decode_err, IoError::FormatMismatch(_)),
+                "expected FormatMismatch from decode for {label} TIFF, got {decode_err:?}"
+            );
+            assert_eq!(dst.as_slice(), expected_dst.as_slice());
+
+            let path = dir.path().join(format!("gray_{label}.tiff"));
+            std::fs::write(&path, &bytes)?;
+            let read_err = match read_image_tiff_mono32f(&path) {
+                Err(err) => err,
+                Ok(_) => panic!("expected FormatMismatch from read for {label} TIFF"),
+            };
+            assert!(
+                matches!(read_err, IoError::FormatMismatch(_)),
+                "expected FormatMismatch from read for {label} TIFF, got {read_err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mono8_with_planar_config_two_keeps_working() -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = make_gray_tiff(2, 2, 8, &[11, 22, 33, 44], None, Some(2));
+        let layout = decode_image_tiff_layout(&bytes)?;
+        assert_eq!(
+            layout,
+            ImageLayout::new(
+                ImageSize {
+                    width: 2,
+                    height: 2
+                },
+                1,
+                PixelFormat::U8
+            )
+        );
+
+        let mut dst = Gray8::from_size_val(layout.image_size, 0)?;
+        decode_image_tiff_mono8(&bytes, &mut dst)?;
+        assert_eq!(dst.as_slice(), &[11, 22, 33, 44]);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mono8_pc2.tiff");
+        std::fs::write(&path, &bytes)?;
+        let read_img = read_image_tiff_mono8(&path)?;
+        assert_eq!(read_img.as_slice(), &[11, 22, 33, 44]);
         Ok(())
     }
 }

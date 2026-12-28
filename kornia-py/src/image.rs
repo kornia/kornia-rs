@@ -614,7 +614,18 @@ fn rot90_generic(src: &[u8], h: usize, w: usize, c: usize, k: i32) -> (Vec<u8>, 
     }
 }
 
-/// Adjust contrast via LUT: lut[v] = clamp(mean + (v - mean) * factor).
+/// Adjust contrast via LUT: lut[v] = clamp(mean + (v - mean) * factor), where `mean` is
+/// the mean of the input. The input is `src`, or `dst` when `src` is `None`.
+pub(crate) fn apply_contrast(src: Option<&[u8]>, dst: &mut [u8], factor: f64) {
+    let input = src.unwrap_or(dst);
+    let mean = input.iter().map(|&v| v as u64).sum::<u64>() as f64 / input.len() as f64;
+    let mut lut = [0u8; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        *slot = (mean + (v as f64 - mean) * factor).clamp(0.0, 255.0) as u8;
+    }
+    map_colors(src, dst, |&v| lut[v as usize]);
+}
+
 fn adjust_contrast_into_pyarray(
     py: Python<'_>,
     src: &[u8],
@@ -623,17 +634,10 @@ fn adjust_contrast_into_pyarray(
     w: usize,
     c: usize,
 ) -> Py<PyArray3<u8>> {
-    let mean = src.iter().map(|&v| v as u64).sum::<u64>() as f64 / src.len() as f64;
-    let mut lut = [0u8; 256];
-    for (v, slot) in lut.iter_mut().enumerate() {
-        *slot = (mean + (v as f64 - mean) * factor).clamp(0.0, 255.0) as u8;
-    }
     unsafe {
         let arr = PyArray::<u8, _>::new(py, [h, w, c], false);
         let dst = std::slice::from_raw_parts_mut(arr.data(), src.len());
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = lut[s as usize];
-        }
+        apply_contrast(Some(src), dst, factor);
         arr.unbind()
     }
 }

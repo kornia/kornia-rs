@@ -25,10 +25,14 @@ kornia-tensor = { workspace = true, features = ["rayon", "std"] }
 log = { workspace = true }
 minijinja = { workspace = true }
 num2words = { workspace = true }
+safetensors = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = [
+  "float_roundtrip",
+  "preserve_order"
+] }
 thiserror = { workspace = true }
-tokenizers = { workspace = true }
+tokenizers = { workspace = true, features = ["regex"] }
 
 [dev-dependencies]
 rand = { workspace = true }

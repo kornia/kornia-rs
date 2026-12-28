@@ -380,6 +380,10 @@ pub fn resize_fast_u8_aa<const C: usize>(
     interpolation: InterpolationMode,
     antialias: bool,
 ) -> Result<(), ImageError> {
+    crate::try_metal!(src, dst, |ctx| {
+        crate::metal::resize::resize_fast_u8::resize_fast_u8(src, dst, interpolation, ctx)
+    });
+
     // Device pairs route to the CUDA u8 kernels (bit-identical output — the
     // coordinate/weight tables come from the same host builders the CPU
     // uses). Mixed host/device pairs are a typed error; there is no implicit

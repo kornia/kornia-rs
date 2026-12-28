@@ -17,7 +17,7 @@ use kornia_imgproc::calibration::{
 };
 use std::sync::Arc;
 
-use super::ops::vec3_is_finite;
+use super::ops::{vec2_is_finite, vec3_is_finite};
 use super::refine_analytic::{pinhole_point_jacobian, pose_jacobian_rows};
 use super::{PnPError, PnPResult};
 use crate::camera::polynomial_distortion_jacobian;
@@ -397,6 +397,29 @@ fn median(values: &mut [f32]) -> f32 {
     *values.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
+pub(super) fn validate_image_points(points_image: &[Vec2F32]) -> Result<(), PnPError> {
+    if let Some(i) = points_image.iter().position(|&p| !vec2_is_finite(p)) {
+        return Err(PnPError::InvalidInput(format!(
+            "image point {i} is not finite"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn checked_intrinsics(k: &Mat3AF32) -> Result<(f32, f32, f32, f32), PnPError> {
+    let (fx, fy, cx, cy) = (k.x_axis().x, k.y_axis().y, k.z_axis().x, k.z_axis().y);
+    // Otherwise a NaN cost passes a zero-iteration solve as `Ok`.
+    if !(fx.is_finite() && fy.is_finite() && cx.is_finite() && cy.is_finite()) {
+        return Err(PnPError::InvalidInput(
+            "the intrinsics are not finite".to_string(),
+        ));
+    }
+    if fx == 0.0 || fy == 0.0 {
+        return Err(PnPError::InvalidInput("a focal length is zero".to_string()));
+    }
+    Ok((fx, fy, cx, cy))
+}
+
 /// Refine a PnP pose estimate using Levenberg-Marquardt optimization.
 ///
 /// This function takes an initial pose estimate (typically from EPnP or similar)
@@ -426,10 +449,15 @@ fn median(values: &mut [f32]) -> f32 {
 ///
 /// Returns [`PnPError::MismatchedArrayLengths`] if the slices differ in length,
 /// or [`PnPError::InsufficientCorrespondences`] for fewer than 3 points.
-/// Returns [`PnPError::InvalidInput`] if a world point or the initial pose is not finite
-/// or most points sit on the initial camera. With a finite `robust_scale_sq`, this error
-/// also covers Tukey and non-positive scales for Huber or Cauchy.
-/// Returns [`PnPError::SvdFailed`] if the optimization fails.
+/// Returns [`PnPError::InvalidInput`] if a world point, an image point, the initial pose
+/// or `fx`, `fy`, `cx`, `cy` is not finite, most points sit on the initial camera,
+/// or a focal length is zero.
+/// With a finite `robust_scale_sq`, this error also covers Tukey and non-positive
+/// scales for Huber or Cauchy.
+/// Returns [`PnPError::RefinementFailed`] if setting up the problem, optimizing it
+/// or retrieving the refined pose fails.
+/// Returns [`PnPError::CheiralityCheckFailed`] if no point lies in front of the
+/// refined camera when computing the reprojection RMSE.
 pub fn refine_pose_lm(
     points_world: &[Vec3AF32],
     points_image: &[Vec2F32],
@@ -456,6 +484,9 @@ pub fn refine_pose_lm(
         });
     }
 
+    validate_image_points(points_image)?;
+    checked_intrinsics(k)?;
+
     // Convert initial pose to SE3 and then to parameter array, in the work frame. The quaternion
     // is normalised so the frame uses the same rotation as the factors (they normalise it too).
     let initial_so3 = SO3F32::from_quaternion(SO3F32::from_matrix(initial_rotation).q.normalize());
@@ -479,7 +510,7 @@ pub fn refine_pose_lm(
     };
     problem
         .add_variable(pose_var, initial_params)
-        .map_err(|e| PnPError::SvdFailed(format!("Failed to add variable: {}", e)))?;
+        .map_err(|e| PnPError::RefinementFailed(format!("Failed to add variable: {e}")))?;
 
     // Add reprojection factors for each correspondence
     let loss = build_robust_loss(params)?;
@@ -488,7 +519,7 @@ pub fn refine_pose_lm(
             Box::new(ReprojectionFactor::new(*pw, *pi, k, distortion).with_loss(loss.clone()));
         problem
             .add_factor(factor, vec!["pose".to_string()])
-            .map_err(|e| PnPError::SvdFailed(format!("Failed to add factor: {}", e)))?;
+            .map_err(|e| PnPError::RefinementFailed(format!("Failed to add factor: {e}")))?;
     }
 
     // Configure and run LM optimizer
@@ -504,13 +535,13 @@ pub fn refine_pose_lm(
 
     let result = optimizer
         .optimize(&mut problem)
-        .map_err(|e| PnPError::SvdFailed(format!("Optimization failed: {}", e)))?;
+        .map_err(|e| PnPError::RefinementFailed(format!("Optimization failed: {e}")))?;
 
     // Extract refined pose
     let pose_values = problem
         .get_variables()
         .get("pose")
-        .ok_or_else(|| PnPError::SvdFailed("Pose variable not found in result".to_string()))?
+        .ok_or_else(|| PnPError::RefinementFailed("Pose variable not found in result".to_string()))?
         .values
         .clone();
 
@@ -609,9 +640,7 @@ pub(super) fn compute_rmse(
     }
 
     if valid_count == 0 {
-        return Err(PnPError::SvdFailed(
-            "No valid points for RMSE computation".to_string(),
-        ));
+        return Err(PnPError::CheiralityCheckFailed);
     }
 
     Ok((sum_sq / valid_count as f64).sqrt() as f32)
@@ -841,6 +870,22 @@ mod tests {
             result,
             Err(PnPError::InsufficientCorrespondences { .. })
         ));
+    }
+
+    #[test]
+    fn rmse_requires_a_point_in_front_of_the_camera() {
+        let result = compute_rmse(
+            &[Vec3AF32::new(0.0, 0.0, -1.0); 3],
+            &[Vec2F32::ZERO; 3],
+            &Mat3AF32::IDENTITY,
+            &Vec3AF32::ZERO,
+            &k_default(),
+            None,
+        );
+        assert!(
+            matches!(result, Err(PnPError::CheiralityCheckFailed)),
+            "{result:?}"
+        );
     }
 
     #[test]

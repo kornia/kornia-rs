@@ -1,4 +1,10 @@
-/// Lucas–Kanade optical flow with pyramids.
+//! Lucas–Kanade optical flow with pyramids.
+//! With `cuda`, [`LkPyramidU8`] builds device-resident levels from CUDA images.
+//!
+//! The f32 tracker defaults to [`BorderMode::Clamp`]. Select [`BorderMode::Reflect101`]
+//! for reflected image samples and zero padding outside the derivative planes.
+//! The same prepared pyramids can be used with either mode.
+
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
 use crate::parallel::prelude::*;
@@ -24,9 +30,8 @@ pub enum TermCriteria {
     Both,
 }
 
-/// Border handling policy
+/// Border sampling for f32 Lucas–Kanade tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Clamp coordinates to the image border.
 pub enum BorderMode {
     /// Clamp coordinates to the image border.
     ///
@@ -44,6 +49,13 @@ pub enum BorderMode {
     /// a point that leaves a coarser pyramid level skips the rest of that
     /// level and is lost only at level 0.
     Reject,
+    /// Reflect image samples without repeating the edge pixel, as in [`Self::Mirror`].
+    ///
+    /// Unlike [`Self::Mirror`], each derivative tap outside the image is zero
+    /// before bilinear interpolation. Scharr stencils centered on the outermost
+    /// row or column use reflected image neighbors. The window overlap limit
+    /// is the same as for [`Self::Clamp`].
+    Reflect101,
 }
 
 /// Parameters for LK optical flow
@@ -234,13 +246,17 @@ fn mirror_coord(x: f32, max: f32) -> f32 {
     t
 }
 
+/// Bilinearly samples a nonempty image after applying the border mode.
+/// For `Reject`, the caller must supply in-bounds coordinates.
 #[inline]
 fn sample_at(img: &Image<f32, 1>, x: f32, y: f32, mode: BorderMode) -> f32 {
     let max_x = img.cols() as f32 - 1.0;
     let max_y = img.rows() as f32 - 1.0;
     let (xf, yf) = match mode {
         BorderMode::Clamp => (x.clamp(0.0, max_x), y.clamp(0.0, max_y)),
-        BorderMode::Mirror => (mirror_coord(x, max_x), mirror_coord(y, max_y)),
+        BorderMode::Mirror | BorderMode::Reflect101 => {
+            (mirror_coord(x, max_x), mirror_coord(y, max_y))
+        }
         BorderMode::Reject => (x, y),
     };
     interpolate_pixel_fast(img, xf, yf, 0, InterpolationMode::Bilinear)
@@ -265,7 +281,17 @@ fn sample_at(img: &Image<f32, 1>, x: f32, y: f32, mode: BorderMode) -> f32 {
 /// returns `false`.
 #[inline(always)]
 fn is_interior_for_lk(cx: f32, cy: f32, cols: usize, rows: usize) -> bool {
-    cx >= 10.0 && cy >= 10.0 && cx < (cols as f32 - 11.0) && cy < (rows as f32 - 11.0)
+    window_inside(cx, cy, cols, rows, LK_HALF_WIN)
+}
+
+/// Checks that the window of radius `margin` fits with the extra row and
+/// column needed for bilinear interpolation.
+#[inline]
+fn window_inside(cx: f32, cy: f32, cols: usize, rows: usize, margin: f32) -> bool {
+    cx >= margin
+        && cy >= margin
+        && cx < cols as f32 - (margin + 1.0)
+        && cy < rows as f32 - (margin + 1.0)
 }
 
 /// Side of the 21x21 LK window, in pixels.
@@ -675,24 +701,28 @@ struct BilinearWeights {
     w11: f32,
 }
 
+/// Splits a nonnegative window center into its integer base and the
+/// bilinear weights shared by all pixels in the window.
 #[inline(always)]
 fn weights_for(cx: f32, cy: f32) -> (i32, i32, BilinearWeights) {
     let iu_base = cx.trunc() as i32;
     let iv_base = cy.trunc() as i32;
     let fu = cx - iu_base as f32;
     let fv = cy - iv_base as f32;
+    (iu_base, iv_base, bilinear_weights(fu, fv))
+}
+
+/// Computes the four corner weights from horizontal and vertical fractions.
+#[inline]
+fn bilinear_weights(fu: f32, fv: f32) -> BilinearWeights {
     let fuu = 1.0 - fu;
     let fvv = 1.0 - fv;
-    (
-        iu_base,
-        iv_base,
-        BilinearWeights {
-            w00: fuu * fvv,
-            w01: fu * fvv,
-            w10: fuu * fv,
-            w11: fu * fv,
-        },
-    )
+    BilinearWeights {
+        w00: fuu * fvv,
+        w01: fu * fvv,
+        w10: fuu * fv,
+        w11: fu * fv,
+    }
 }
 
 #[inline(always)]
@@ -1250,6 +1280,89 @@ fn tabulated_clamp(mode: BorderMode) -> bool {
     mode == BorderMode::Clamp
 }
 
+// A fractional 21×21 window reads 22×22 integer taps. Apply the border
+// policy to these taps before blending, including at negative coordinates.
+const LK_TAPS: usize = LK_WIN_SIZE + 1;
+
+/// Interpolates a 21×21 patch from 22×22 taps with the border policy
+/// already applied, using the fractional offset of the window center.
+fn blend_window(taps: &[[f32; LK_TAPS]; LK_TAPS], cx: f32, cy: f32, out: &mut [f32; 441]) {
+    // Just below zero the fraction can round to 1.0. Keep that weight
+    // on the second tap instead of truncating the fraction again.
+    let w = bilinear_weights(cx - cx.floor(), cy - cy.floor());
+    for (rows, dst) in taps.windows(2).zip(out.chunks_exact_mut(LK_WIN_SIZE)) {
+        for (x, pixel) in dst.iter_mut().enumerate() {
+            *pixel = rows[0][x] * w.w00
+                + rows[0][x + 1] * w.w01
+                + rows[1][x] * w.w10
+                + rows[1][x + 1] * w.w11;
+        }
+    }
+}
+
+/// Reflects image taps without repeating edge pixels, then interpolates the patch.
+fn reflected_window(img: &Image<f32, 1>, cx: f32, cy: f32, out: &mut [f32; 441]) {
+    let axis = |center: f32, len: usize| -> [usize; LK_TAPS] {
+        let start = center.floor() as i32 - LK_HALF_WIN as i32;
+        std::array::from_fn(|i| crate::pyramid::reflect_101(start + i as i32, len as i32) as usize)
+    };
+    let xs = axis(cx, img.cols());
+    let taps = axis(cy, img.rows()).map(|y| xs.map(|x| img.as_slice()[y * img.cols() + x]));
+    blend_window(&taps, cx, cy, out);
+}
+
+// Keep the two tap arrays out of the stack frame of every Clamp track.
+/// Builds `Reflect101` gradient patches from cached interior derivatives.
+/// Recomputes boundary Scharr stencils with reflected image neighbors and
+/// zeroes off-image derivative taps before interpolation.
+#[inline(never)]
+fn gradient_window(
+    prev: &Image<f32, 1>,
+    ix: &Image<f32, 1>,
+    iy: &Image<f32, 1>,
+    cx: f32,
+    cy: f32,
+    dx: &mut [f32; 441],
+    dy: &mut [f32; 441],
+) {
+    use crate::pyramid::reflect_101;
+    let (width, height) = (prev.cols() as i32, prev.rows() as i32);
+    let (kx, ky) = crate::filter::kernels::normalized_scharr_kernel3();
+    let mut gx = [[0.0; LK_TAPS]; LK_TAPS];
+    let mut gy = [[0.0; LK_TAPS]; LK_TAPS];
+    for j in 0..LK_TAPS {
+        let y = cy.floor() as i32 - LK_HALF_WIN as i32 + j as i32;
+        if !(0..height).contains(&y) {
+            continue;
+        }
+        for i in 0..LK_TAPS {
+            let x = cx.floor() as i32 - LK_HALF_WIN as i32 + i as i32;
+            if !(0..width).contains(&x) {
+                continue;
+            }
+            if x > 0 && y > 0 && x < width - 1 && y < height - 1 {
+                let offset = y as usize * prev.cols() + x as usize;
+                gx[j][i] = ix.as_slice()[offset];
+                gy[j][i] = iy.as_slice()[offset];
+                continue;
+            }
+            for r in 0..3 {
+                let row = reflect_101(y + r as i32 - 1, height) as usize;
+                for c in 0..3 {
+                    let col = reflect_101(x + c as i32 - 1, width) as usize;
+                    let pixel = prev.as_slice()[row * prev.cols() + col];
+                    gx[j][i] += pixel * kx[r][c];
+                    gy[j][i] += pixel * ky[r][c];
+                }
+            }
+        }
+    }
+    blend_window(&gx, cx, cy, dx);
+    blend_window(&gy, cx, cy, dy);
+}
+
+/// Tracks one point from coarse to fine, returning its full-resolution
+/// endpoint and mean absolute patch error, or `None` if tracking fails.
 fn track_feature(
     pt: [f32; 2],
     initial_flow: Option<[f32; 2]>,
@@ -1260,6 +1373,15 @@ fn track_feature(
     const WIN_SIZE: usize = 21;
     const HALF_WIN: i32 = 10;
     const WIN_PIXELS: usize = WIN_SIZE * WIN_SIZE;
+
+    let reflect = params.border_mode == BorderMode::Reflect101;
+    let sample_image = |img: &Image<f32, 1>, x, y, patch: &mut [f32; 441]| {
+        if reflect {
+            reflected_window(img, x, y, patch);
+        } else {
+            sample_window_clamp(img, x, y, patch);
+        }
+    };
 
     let initial_scale = 1.0 / 2.0_f32.powi(max_level as i32);
     let mut dx = initial_flow.map_or(0.0, |d| d[0] * initial_scale);
@@ -1312,11 +1434,14 @@ fn track_feature(
         let mut iy_patch = [0.0f32; WIN_PIXELS];
         let (a, b, c);
 
-        // Fast-path interior kernel: hoist the four bilinear weights once
-        // per patch (constant across all 441 pixels) and use direct slice
-        // indexing. Skips per-pixel BorderMode dispatch + `iu+1<cols`
-        // branches. Slow path retained for patches that straddle a border.
-        if is_interior_for_lk(xc, yc, prev.cols(), prev.rows()) {
+        // Even when all bilinear taps fit, a Scharr stencil on the outer
+        // ring needs reflected neighbors instead of the cached gradients.
+        let margin = if reflect {
+            LK_HALF_WIN + 1.0
+        } else {
+            LK_HALF_WIN
+        };
+        if window_inside(xc, yc, prev.cols(), prev.rows(), margin) {
             (a, b, c) = build_three_patches_interior(
                 prev,
                 ix,
@@ -1327,10 +1452,14 @@ fn track_feature(
                 &mut ix_patch,
                 &mut iy_patch,
             );
-        } else if tabulated_clamp(params.border_mode) {
-            sample_window_clamp(prev, xc, yc, &mut prev_patch);
-            sample_window_clamp(ix, xc, yc, &mut ix_patch);
-            sample_window_clamp(iy, xc, yc, &mut iy_patch);
+        } else if reflect || tabulated_clamp(params.border_mode) {
+            sample_image(prev, xc, yc, &mut prev_patch);
+            if reflect {
+                gradient_window(prev, ix, iy, xc, yc, &mut ix_patch, &mut iy_patch);
+            } else {
+                sample_window_clamp(ix, xc, yc, &mut ix_patch);
+                sample_window_clamp(iy, xc, yc, &mut iy_patch);
+            }
             let mut aa = 0.0f32;
             let mut bb = 0.0f32;
             let mut cc = 0.0f32;
@@ -1403,9 +1532,9 @@ fn track_feature(
 
             let (d, e) = if is_interior_for_lk(xnc, ync, next.cols(), next.rows()) {
                 iter_step_interior(next, xnc, ync, &prev_patch, &ix_patch, &iy_patch)
-            } else if tabulated_clamp(params.border_mode) {
+            } else if reflect || tabulated_clamp(params.border_mode) {
                 let mut next_patch = [0.0f32; WIN_PIXELS];
-                sample_window_clamp(next, xnc, ync, &mut next_patch);
+                sample_image(next, xnc, ync, &mut next_patch);
                 let mut dd = 0.0f32;
                 let mut ee = 0.0f32;
                 for idx in 0..WIN_PIXELS {
@@ -1460,9 +1589,9 @@ fn track_feature(
             }
             let err_sum = if is_interior_for_lk(ex, ey, next.cols(), next.rows()) {
                 error_pass_interior(next, ex, ey, &prev_patch)
-            } else if tabulated_clamp(params.border_mode) {
+            } else if reflect || tabulated_clamp(params.border_mode) {
                 let mut next_patch = [0.0f32; WIN_PIXELS];
-                sample_window_clamp(next, ex, ey, &mut next_patch);
+                sample_image(next, ex, ey, &mut next_patch);
                 let mut err = 0.0f32;
                 for (i1, p0) in next_patch.iter().zip(prev_patch.iter()) {
                     err += (i1 - p0).abs();
@@ -2152,6 +2281,77 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reflect101_integer_border_tracks_match_reference() -> Result<(), PyrLKError> {
+        // This integer translation peaks at 0.0041 px against the rounded
+        // reference. Allow a small margin for differences in float arithmetic.
+        const TOLERANCE_PX: f32 = 0.005;
+        let prev = opencv_parity_image(0, 0)?;
+        let next = opencv_parity_image(2, -1)?;
+        let points: Vec<_> = OPENCV_LK_TRACKS.iter().map(|(p, _)| *p).collect();
+        let params = PyrLKParams {
+            border_mode: BorderMode::Reflect101,
+            ..Default::default()
+        };
+        let result = calc_optical_flow_pyr_lk(&prev, &next, &points, None, &params)?;
+        assert_eq!(result.status, [1; OPENCV_LK_TRACKS.len()]);
+        assert_eq!(result.next_pts.len(), points.len());
+        for ((p, want), got) in OPENCV_LK_TRACKS.iter().zip(&result.next_pts) {
+            let gap = (got[0] - want[0]).hypot(got[1] - want[1]);
+            assert!(gap <= TOLERANCE_PX, "{p:?}: {got:?} vs {want:?} ({gap})");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reflect101_recomputes_edge_stencils_for_an_in_bounds_window() -> Result<(), PyrLKError> {
+        let image = opencv_parity_image(0, 0)?;
+        let mut cached = build_lk_precomputed(&image, &image, 0)?;
+        // All bilinear taps fit, but the leftmost Scharr stencil crosses x = 0.
+        // A read from the replicated gradient at that tap would poison the fit.
+        cached.grad_x_pyr[0].set_pixel(0, 30, 0, f32::NAN)?;
+        let points = [[10.25, 30.5]];
+        let params = PyrLKParams {
+            border_mode: BorderMode::Reflect101,
+            max_level: 0,
+            ..Default::default()
+        };
+        let result = calc_optical_flow_pyr_lk_with_precomputed(&cached, &points, None, &params)?;
+        assert_eq!(result.status, [1]);
+        assert_eq!(result.next_pts, points);
+        Ok(())
+    }
+
+    #[test]
+    fn reflect101_pads_derivatives_before_blending() -> Result<(), PyrLKError> {
+        const CENTER: usize = LK_WIN_SIZE * LK_WIN_SIZE / 2;
+        // On a single row [0,1,2], the reflected Scharr x derivative
+        // is [0,1,0]. Sampling at (1,-0.25) mixes 75% of the middle tap
+        // with zero outside the image. Transpose for a single column.
+        for (size, x, y, expected) in [
+            ([3, 1], 1.0, -0.25, [0.75, 0.0]),
+            ([3, 1], 1.0, -1e-8, [1.0, 0.0]),
+            ([1, 3], 0.25, 1.0, [0.0, 0.75]),
+            ([3, 1], -0.25, 0.0, [0.0, 0.0]),
+        ] {
+            let image = Image::<f32, 1>::new(size.into(), vec![0., 1., 2.])?;
+            let mut dx = [0.; 441];
+            let mut dy = [0.; 441];
+            gradient_window(&image, &image, &image, x, y, &mut dx, &mut dy);
+            assert_eq!([dx[CENTER], dy[CENTER]], expected);
+        }
+        let row = Image::<f32, 1>::new([3, 1].into(), vec![0., 1., 2.])?;
+        let mut patch = [0.; 441];
+        reflected_window(&row, -0.25, 0.0, &mut patch);
+        assert_eq!(patch[CENTER], 0.25);
+        reflected_window(&row, -1e-8, 0.0, &mut patch);
+        assert!(patch[CENTER].abs() <= f32::EPSILON);
+        let single = Image::<f32, 1>::new([1, 1].into(), vec![7.])?;
+        reflected_window(&single, -0.25, 0.5, &mut patch);
+        assert_eq!(patch, [7.; 441]);
+        Ok(())
+    }
+
     /// Parameters for the out-of-image tests: one level, so a guess is used
     /// as given instead of being scaled down to the coarsest level.
     fn single_level_params(use_initial_flow: bool) -> PyrLKParams {
@@ -2343,7 +2543,12 @@ mod tests {
         let next = opencv_parity_image(2, -1)?;
         let interior = [47.5, 36.5];
         let nan = [f32::NAN, f32::NAN];
-        for border_mode in [BorderMode::Clamp, BorderMode::Mirror, BorderMode::Reject] {
+        for border_mode in [
+            BorderMode::Clamp,
+            BorderMode::Mirror,
+            BorderMode::Reject,
+            BorderMode::Reflect101,
+        ] {
             for use_initial_flow in [false, true] {
                 let params = PyrLKParams {
                     use_initial_flow,
@@ -2724,35 +2929,79 @@ mod tests {
         );
     }
 
-    #[test]
-    fn four_level_lk_refines_interior_subpixel_tracks() -> Result<(), PyrLKError> {
+    // Quantize each translated sample before normalizing, as in the reference frames.
+    fn subpixel_frame(dx: f32, dy: f32) -> Result<Image<f32, 1>, ImageError> {
         const SIZE: ImageSize = ImageSize {
             width: 320,
             height: 256,
         };
+        let mut pixels = Vec::with_capacity(SIZE.width * SIZE.height);
+        for row in 0..SIZE.height {
+            let y = row as f64 - f64::from(dy);
+            for col in 0..SIZE.width {
+                let x = col as f64 - f64::from(dx);
+                let value = 127.0
+                    + 29.0 * (0.54 * x + 0.32 * y).sin()
+                    + 21.0 * (0.31 * x - 0.74 * y + 0.2).cos()
+                    + 22.0 * (0.091 * x + 0.13 * y + 1.2).sin()
+                    + 25.0 * (0.145 * x - 0.041 * y).cos()
+                    + 18.0 * (0.73 * x - 0.09 * y + 0.003 * y * y).sin();
+                pixels.push(f32::from(value.round() as u8) / 255.0);
+            }
+        }
+        Image::<f32, 1>::new(SIZE, pixels)
+    }
+
+    #[test]
+    fn reflect101_subpixel_border_tracks_match_reference() -> Result<(), PyrLKError> {
+        // Across levels 0–3, the largest measured gap on these edges and
+        // corners was 0.000301 px (level 2). Allow for f32 rounding across CPUs.
+        const TOLERANCE_PX: f32 = 0.001;
+        let prev = subpixel_frame(0.0, 0.0)?;
+        let next = subpixel_frame(0.375, -0.625)?;
+        let points = [
+            [0.25, 0.5],
+            [318.75, 0.5],
+            [0.25, 254.5],
+            [318.75, 254.5],
+            [0.25, 104.5625],
+            [318.75, 136.5625],
+            [152.3125, 0.5],
+            [224.3125, 254.5],
+        ];
+        let expected = [
+            [0.62547207, -0.14956093],
+            [319.15512, -0.15901184],
+            [0.63298225, 253.85558],
+            [319.08606, 253.88063],
+            [0.6185827, 103.944336],
+            [319.134, 135.945],
+            [152.6762, -0.14608192],
+            [224.63243, 253.87517],
+        ];
+        let params = PyrLKParams {
+            max_level: 2,
+            border_mode: BorderMode::Reflect101,
+            min_eigen_threshold: 1e-4 * (32.0_f32 / 255.0).powi(2),
+            ..Default::default()
+        };
+        let result = calc_optical_flow_pyr_lk(&prev, &next, &points, None, &params)?;
+        assert_eq!(result.status, [1; 8]);
+        assert_eq!(result.next_pts.len(), expected.len());
+        for (i, [u, v]) in expected.into_iter().enumerate() {
+            let [x, y] = result.next_pts[i];
+            let gap = (x - u).hypot(y - v);
+            assert!(gap <= TOLERANCE_PX, "track {i} endpoint error {gap} px");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn four_level_lk_refines_interior_subpixel_tracks() -> Result<(), PyrLKError> {
         const DX: f32 = 0.375;
         const DY: f32 = -0.625;
         const ENDPOINT_TOL_PX: f32 = 0.001;
         const MOTION_TOL_PX: f32 = 0.02;
-
-        // Quantize each translated sample before normalizing, as in the reference frames.
-        let frame = |dx: f32, dy: f32| {
-            let mut pixels = Vec::with_capacity(SIZE.width * SIZE.height);
-            for row in 0..SIZE.height {
-                let y = row as f64 - f64::from(dy);
-                for col in 0..SIZE.width {
-                    let x = col as f64 - f64::from(dx);
-                    let value = 127.0
-                        + 29.0 * (0.54 * x + 0.32 * y).sin()
-                        + 21.0 * (0.31 * x - 0.74 * y + 0.2).cos()
-                        + 22.0 * (0.091 * x + 0.13 * y + 1.2).sin()
-                        + 25.0 * (0.145 * x - 0.041 * y).cos()
-                        + 18.0 * (0.73 * x - 0.09 * y + 0.003 * y * y).sin();
-                    pixels.push(f32::from(value.round() as u8) / 255.0);
-                }
-            }
-            Image::<f32, 1>::new(SIZE, pixels)
-        };
 
         // The 21x21 windows fit even at 40x32. Reference endpoints are in row order.
         let points: Vec<_> = [104.5625, 120.5625, 136.5625, 152.5625]
@@ -2784,8 +3033,8 @@ mod tests {
             // Tensor scale changes from 2^-20 to (32 * 255)^-2 with normalized Scharr.
             min_eigen_threshold: 1e-4 * (32.0_f32 / 255.0).powi(2),
         };
-        let prev = frame(0.0, 0.0)?;
-        let next = frame(DX, DY)?;
+        let prev = subpixel_frame(0.0, 0.0)?;
+        let next = subpixel_frame(DX, DY)?;
         let result = calc_optical_flow_pyr_lk(&prev, &next, &points, None, &params)?;
         assert_eq!(result.status, [1; EXPECTED.len()]);
         assert_eq!(result.next_pts.len(), EXPECTED.len());

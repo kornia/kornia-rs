@@ -115,6 +115,10 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
    `#include <metal_stdlib>`, `using namespace metal;` and
    `#pragma METAL fp contract(off)`. Keep that pragma on line 1 of every
    kernel file, as in [`gray.metal`](../crates/kornia-imgproc/src/metal/color/gray.metal).
+   For `f32` kernels, results match CPU bits as long as no input, intermediate
+   product, or result is subnormal, because subnormal `f32` values can flush to
+   zero of either sign on Apple Silicon even with `#pragma METAL fp contract(off)`,
+   safe math mode, and precise floating-point functions.
 4. **Bind and dispatch.** Build `args` with `MetalArg::read`, `MetalArg::write` and
    `MetalArg::bytes` in shader order. Immediately above
    `unsafe { kernel.dispatch_1d(&args, npixels) }`, add a `// SAFETY:` comment

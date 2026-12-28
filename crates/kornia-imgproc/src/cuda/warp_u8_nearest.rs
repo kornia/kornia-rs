@@ -7,9 +7,10 @@
 //!
 //! The CPU evaluates every pixel on its own in f32: the source coordinate, the
 //! bounds test, then the rounded index. The kernels repeat those expressions
-//! in the same order. They compile with `--fmad=false`, and CUDA's f32
+//! in the same order. They compile without fused multiply-adds, and CUDA's f32
 //! multiply, add and divide round like the CPU's, so each pixel reads the same
-//! index. The CPU twins of the device code, to be changed together:
+//! index. The CPU twins of the device code, to be changed together (the names
+//! are the same in the cuda-oxide source below):
 //!
 //! | kernel source | CPU |
 //! |---|---|
@@ -20,12 +21,19 @@
 //!
 //! The launcher takes the inverted matrix: the adapters invert with the
 //! function the CPU path calls, so the inversion is shared, not mirrored.
+//!
+//! The affine warp of 1, 3 and 4 channels is written in Rust
+//! (`kornia-oxide-kernels/device/src/warp.rs`), with the NVRTC kernel below as
+//! its fallback: on a GPU older than sm_75, in a build without real PTX, if that
+//! module fails to load, or in a second context of a device. Everything else
+//! runs on NVRTC.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use kornia_image::ImageError;
+use kornia_oxide_kernels as oxide;
 use kornia_tensor::CudaKernel;
 
 use super::{check_geometry, make_config, try_compile_with_l1};
@@ -162,8 +170,40 @@ fn kernel(
     Ok(cache.entry(key).or_insert(built).clone())
 }
 
+/// The cuda-oxide kernel for `map`, or `None` if there is none or it does not load.
+fn oxide_kernel(
+    stream: &Arc<CudaStream>,
+    map: InverseMap,
+    channels: u32,
+) -> Option<&'static CudaKernel> {
+    let entry = match (map, channels) {
+        (InverseMap::Affine(_), 1) => oxide::entry::WARP_AFFINE_U8_NEAREST_C1,
+        (InverseMap::Affine(_), 3) => oxide::entry::WARP_AFFINE_U8_NEAREST_C3,
+        (InverseMap::Affine(_), 4) => oxide::entry::WARP_AFFINE_U8_NEAREST_C4,
+        _ => return None,
+    };
+    // The loader caches a permanent failure, so after one this is a lookup.
+    oxide::__private::kernel(stream, entry).ok()
+}
+
 /// Launch the u8 nearest warp of `map`. Sizes are `(width, height)`.
 pub(crate) fn launch_warp_u8_nearest_cuda(
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    map: InverseMap,
+    src_size: (u32, u32),
+    dst_size: (u32, u32),
+    channels: u32,
+) -> Result<(), ImageError> {
+    let oxide = oxide_kernel(stream, map, channels);
+    launch(stream, src, dst, map, src_size, dst_size, channels, oxide)
+}
+
+/// [`launch_warp_u8_nearest_cuda`] with the `oxide` kernel, or NVRTC's for `None`.
+/// Both take the same arguments.
+#[allow(clippy::too_many_arguments)]
+fn launch(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
     dst: &mut CudaSlice<u8>,
@@ -171,6 +211,7 @@ pub(crate) fn launch_warp_u8_nearest_cuda(
     (src_w, src_h): (u32, u32),
     (dst_w, dst_h): (u32, u32),
     channels: u32,
+    oxide: Option<&CudaKernel>,
 ) -> Result<(), ImageError> {
     check_geometry(src_w, src_h, dst_w, dst_h, None).map_err(ImageError::Cuda)?;
     for (what, got, w, h) in [
@@ -185,7 +226,14 @@ pub(crate) fn launch_warp_u8_nearest_cuda(
         }
     }
 
-    let kernel = kernel(stream, map, channels)?;
+    let nvrtc;
+    let kernel = match oxide {
+        Some(kernel) => kernel,
+        None => {
+            nvrtc = kernel(stream, map, channels)?;
+            &*nvrtc
+        }
+    };
     let mut builder = kernel.launch_builder(stream).arg(src).arg(dst);
     for v in map.matrix() {
         builder = builder.arg(v);
@@ -198,3 +246,6 @@ pub(crate) fn launch_warp_u8_nearest_cuda(
         .launch_2d(dst_w, dst_h, make_config(dst_w, dst_h, None))
         .map_err(|e| ImageError::Cuda(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests;

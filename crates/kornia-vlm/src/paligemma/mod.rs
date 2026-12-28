@@ -1,4 +1,6 @@
 mod model;
+#[cfg(test)]
+mod tests;
 mod token_output_stream;
 mod utils;
 
@@ -9,6 +11,7 @@ use candle_transformers::models::paligemma::{Config, Model};
 use kornia_image::Image;
 use kornia_imgproc::{interpolation::InterpolationMode, resize::resize_fast_rgb};
 use model::{TextGeneration, TextGenerationConfig};
+use std::path::PathBuf;
 use tokenizers::Tokenizer;
 use utils::hub_load_safetensors;
 
@@ -18,6 +21,10 @@ use utils::hub_load_safetensors;
 pub enum PaligemmaError {
     #[error("Failed to load model from Hugging Face Hub")]
     FailedToLoadModel(#[from] HubError),
+
+    /// A downloaded shard resolved outside the Hub snapshot commit of the index file.
+    #[error("shard {} is not from the same commit as {}", .0.display(), .1.display())]
+    SnapshotMismatch(PathBuf, PathBuf),
 
     #[error(transparent)]
     CandleError(#[from] candle_core::Error),
