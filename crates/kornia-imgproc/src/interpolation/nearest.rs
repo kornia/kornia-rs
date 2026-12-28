@@ -1,3 +1,4 @@
+use crate::warp::round_to_index;
 use kornia_image::Image;
 
 /// Kernel for nearest neighbor interpolation
@@ -30,8 +31,8 @@ pub(crate) fn nearest_neighbor_interpolation<const C: usize>(
         return 0.0;
     }
 
-    let iu = (u.round() as usize).min(cols - 1);
-    let iv = (v.round() as usize).min(rows - 1);
+    let iu = round_to_index(u, cols);
+    let iv = round_to_index(v, rows);
 
     image.as_slice()[(iv * cols + iu) * C + c]
 }
