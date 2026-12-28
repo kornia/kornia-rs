@@ -31,7 +31,7 @@
 //!
 //!   * Pose tangent layout `[ρ; ω]` (upsilon then omega), 6-dim.
 //!   * Point parameters are the 3-dim world coordinates.
-//!   * z is clamped to `MIN_Z` to handle mid-iteration cheirality flips.
+//!   * Reprojection uses a signed, scene-relative depth floor to handle mid-iteration cheirality flips.
 //!
 //! Supports fixed-pose anchors, fixed-point gauge (motion-only BA), optional
 //! per-observation depth residuals, optional per-pose translation and
@@ -59,11 +59,16 @@ use kornia_algebra::{Vec3AF32, Vec3F64, SE3F32};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use thiserror::Error;
 
-use crate::ba::{BaError, BaFrame, BaMotionPrior, BaObservation, BaParams, BaPosePrior, BaResult};
+use crate::ba::{
+    clamp_reprojection_z, reprojection_floor, BaError, BaFrame, BaMotionPrior, BaObservation,
+    BaParams, BaPosePrior, BaResult,
+};
 use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
 use crate::ransac::RobustKernelKind;
 
+// Depth priors deliberately keep an absolute floor for both clamped_z and s * m in
+// depth_residual. Their sigmas are in scene units, independent of the reprojection floor.
 const MIN_Z: f32 = 1e-3;
 
 /// Total adjustments run, and total LM iterations across them. `BaResult` has always carried
@@ -599,6 +604,7 @@ fn residual_and_jacobians(
     point_w: &Vec3F64,
     pixel: [f32; 2],
     intr: &BaIntrinsics,
+    min_z: f32,
 ) -> ([f32; 2], [f32; 12], [f32; 6], [f32; 10]) {
     let BaIntrinsics {
         fx, fy, cx, cy, k1, ..
@@ -606,15 +612,7 @@ fn residual_and_jacobians(
 
     let pw = Vec3AF32::new(point_w.x as f32, point_w.y as f32, point_w.z as f32);
     let pc = *pose * pw;
-    let z = if pc.z.abs() < MIN_Z {
-        if pc.z >= 0.0 {
-            MIN_Z
-        } else {
-            -MIN_Z
-        }
-    } else {
-        pc.z
-    };
+    let z = clamp_reprojection_z(pc.z, min_z);
     let inv_z = 1.0 / z;
     let inv_z2 = inv_z * inv_z;
 
@@ -937,13 +935,13 @@ fn solve_border(s: &[f64; Q_MAX * Q_MAX], rhs: &[f64; Q_MAX], q: usize) -> Optio
 /// same trade `clamped_z` already makes; it is intrinsic-independent, so no trial/linearisation
 /// discrepancy is possible.
 #[inline]
-fn normalised_r2(pose: &SE3F32, point_w: &Vec3F64) -> Option<f32> {
+fn normalised_r2(pose: &SE3F32, point_w: &Vec3F64, min_z: f32) -> Option<f32> {
     let pw = Vec3AF32::new(point_w.x as f32, point_w.y as f32, point_w.z as f32);
     let pc = *pose * pw;
-    // `None` when the point is at or behind the image plane. Callers use this to set the `k1` fold
-    // bound, and a cheirality-clamped z would report an r² of `(x/MIN_Z)²` — an artefact of the
+    // `None` for clamped projections. Callers use this to set the `k1` fold
+    // bound, and a cheirality-clamped z would report an r² of `(x/min_z)²` — an artefact of the
     // clamp, not a measurement of the lens, and large enough to collapse the bound on its own.
-    if pc.z.abs() < MIN_Z {
+    if pc.z.abs() < min_z {
         return None;
     }
     let inv_z = 1.0 / pc.z;
@@ -1276,6 +1274,8 @@ fn sparse_llt_solve(
 ///
 /// Poses and landmarks are recentered on a scene reference point in `f64`
 /// before the `f32` solve. Camera-frame depths keep their original units.
+/// Reprojection uses the same depth floor as [`crate::ba::bundle_adjust`],
+/// including fully fixed pairs in the median here. Depth priors retain their absolute floor.
 ///
 /// A pose or point is held fixed when every observation of it sets `fixed_pose` or `fixed_point`.
 /// If one observation leaves it free, it is optimised against all of its observations.
@@ -1519,7 +1519,8 @@ fn bundle_adjust_schur_impl(
         return Err(SchurBaError::NoFreeVariables);
     }
 
-    // Mutable state.
+    // Schur scores even fully fixed pairs, which can constrain shared intrinsics.
+    let min_z = reprojection_floor(poses, points, observations.iter());
     let frame = BaFrame::new(poses, points, observations);
     let mut se3s: Vec<_> = poses.iter().map(|p| frame.pose_to_se3(p)).collect();
     let mut xyz: Vec<_> = points.iter().map(|&p| frame.point_in(p)).collect();
@@ -1674,7 +1675,7 @@ fn bundle_adjust_schur_impl(
             let point = &xyz[obs.point_idx];
             // `j_intr` feeds the shared border, and only the selected columns of it.
             let (mut r, mut j_pose, mut j_point, j_intr) =
-                residual_and_jacobians(pose, point, obs.pixel, &intr);
+                residual_and_jacobians(pose, point, obs.pixel, &intr, min_z);
             let r_sq = r[0] * r[0] + r[1] * r[1];
             // 2×q border columns, zero-width and skipped when no intrinsic is free.
             let mut j_i = if q > 0 {
@@ -1754,15 +1755,15 @@ fn bundle_adjust_schur_impl(
                 if ib.refine_k1 {
                     // Only observations the solve actually BELIEVES set the fold bound. A raw max
                     // over everything lets ONE outlier collapse it: measured, a single point 5 cm
-                    // in front of a camera (r² = 164, cheirality-clamped at MIN_Z) drove the bound
+                    // in front of a camera (r² = 164, cheirality-clamped at min_z) drove the bound
                     // to 0.0055, forced k1 to the band edge every iteration, and every one of 13
                     // steps was rejected — bundle adjustment became a no-op that returned `Ok`.
                     // Flying points are endemic in real maps, so this cannot be a raw maximum.
                     // `w` is the IRLS weight already applied to this observation's Jacobian, and a
-                    // cheirality-clamped z is excluded outright: its r² is an artefact of MIN_Z,
+                    // cheirality-clamped z is excluded outright: its r² is an artefact of min_z,
                     // not a measurement of the lens.
                     if w > K1_BOUND_MIN_WEIGHT
-                        && let Some(r2) = normalised_r2(pose, point)
+                        && let Some(r2) = normalised_r2(pose, point, min_z)
                     {
                         r2_max = r2_max.max(r2);
                     }
@@ -2621,7 +2622,7 @@ fn bundle_adjust_schur_impl(
             // intrinsics compares the OLD model against a NEW step, and `new_cost < cost` accepts
             // garbage — a solver that looks convergent and is not. The type system is what makes
             // this safe: there is no `&PinholeCamera` in scope to reach for by accident.
-            let (r, _, _, _) = residual_and_jacobians(pose, point, obs.pixel, &intr_trial);
+            let (r, _, _, _) = residual_and_jacobians(pose, point, obs.pixel, &intr_trial, min_z);
             let r_sq = r[0] * r[0] + r[1] * r[1];
             new_cost += robust_cost(r_sq);
 
@@ -2770,6 +2771,17 @@ fn bundle_adjust_schur_impl(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reprojection_floor_applies_to_the_fold_bound_but_not_depth_priors() {
+        let pose = SE3F32::IDENTITY;
+        let point = Vec3F64::new(0.0005, 0.0, 0.0005);
+        assert_eq!(normalised_r2(&pose, &point, 5e-7), Some(1.0));
+        assert_eq!(normalised_r2(&pose, &point, 1e-3), None);
+        let z = clamped_z(&pose, &point);
+        assert_eq!(z, 1e-3);
+        assert_eq!(depth_residual(z, 0.0005, 1.0, 1.0, true).0, 0.0);
+    }
 
     /// The radial term must be INERT at `k1 = 0` — bit for bit, not to within a tolerance.
     ///
@@ -2962,7 +2974,8 @@ mod tests {
         {
             // `refine_k1: false` — the seed this test characterises, i.e. `BA_K1`.
             let intr = BaIntrinsics::seed(camera, false);
-            let (r, j_pose, j_point, j_intr) = residual_and_jacobians(pose, point, *pixel, &intr);
+            let (r, j_pose, j_point, j_intr) =
+                residual_and_jacobians(pose, point, *pixel, &intr, MIN_Z);
             let (r_ref, j_pose_ref, j_point_ref) = pinhole_reference(pose, point, *pixel, camera);
 
             let strict = i < generic.len();
@@ -3254,7 +3267,8 @@ mod tests {
             k1: K1,
             ..BaIntrinsics::seed(&camera, false)
         };
-        let (_, j_pose, j_point, j_intr) = residual_and_jacobians(&pose, &point, pixel, &intr);
+        let (_, j_pose, j_point, j_intr) =
+            residual_and_jacobians(&pose, &point, pixel, &intr, MIN_Z);
 
         // POINT: perturb the world point.
         for axis in 0..3 {
@@ -3275,8 +3289,8 @@ mod tests {
                     hi.z += h;
                 }
             }
-            let (rl, ..) = residual_and_jacobians(&pose, &lo, pixel, &intr);
-            let (rh, ..) = residual_and_jacobians(&pose, &hi, pixel, &intr);
+            let (rl, ..) = residual_and_jacobians(&pose, &lo, pixel, &intr, MIN_Z);
+            let (rh, ..) = residual_and_jacobians(&pose, &hi, pixel, &intr, MIN_Z);
             for row in 0..2 {
                 let fd = (rh[row] - rl[row]) as f64 / (2.0 * h);
                 let an = j_point[row * 3 + axis] as f64;
@@ -3300,7 +3314,7 @@ mod tests {
                     3 => c.cy += s,
                     _ => c.k1 += s,
                 }
-                residual_and_jacobians(&pose, &point, pixel, &c).0
+                residual_and_jacobians(&pose, &point, pixel, &c, MIN_Z).0
             };
             let rl = bump(-h);
             let rh = bump(h);
@@ -3712,6 +3726,7 @@ mod tests {
                     &res.points[obs.point_idx],
                     obs.pixel,
                     &intr,
+                    MIN_Z,
                 );
                 let r_sq = r[0] * r[0] + r[1] * r[1];
                 if r_sq > scale * scale {
@@ -6392,7 +6407,13 @@ mod tests {
         let (poses, points, obs) = intrinsics_only_scene(&gt, -0.15, 10, 2);
         let r2_max = obs
             .iter()
-            .filter_map(|o| normalised_r2(&pose_to_se3(&poses[o.pose_idx]), &points[o.point_idx]))
+            .filter_map(|o| {
+                normalised_r2(
+                    &pose_to_se3(&poses[o.pose_idx]),
+                    &points[o.point_idx],
+                    MIN_Z,
+                )
+            })
             .fold(0.0_f32, f32::max);
         assert!(r2_max > 0.0);
 
