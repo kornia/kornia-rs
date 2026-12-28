@@ -92,10 +92,10 @@ kornia-cpp/         ← C++ bindings
 | `kornia-io` | `kornia::io` | Image/video I/O (turbojpeg, gstreamer, v4l) |
 | `kornia-3d` | `kornia::k3d` | 3D vision (ICP, point clouds) |
 | `kornia-algebra` | `kornia::linalg` | Linear algebra |
-| `kornia-vlm` | (direct) | Visual language model integration (candle) |
-| `kornia-apriltag` | (standalone) | AprilTag detection |
-| `kornia-calib` | (standalone) | Multi-camera extrinsic calibration (AprilTag BA) |
-| `kornia-bow` | (standalone) | Bag of words |
+| `kornia-vlm` | (standalone, not on crates.io) | Visual language model integration (candle) |
+| `kornia-apriltag` | `kornia::apriltag` | AprilTag detection |
+| `kornia-calib` | `kornia::calib` | Multi-camera extrinsic calibration (AprilTag BA) |
+| `kornia-bow` | `kornia::bow` | Bag of words |
 | `kornia-oxide-kernels` | (not re-exported; dependency of `kornia-3d` (shared TSDF core) and `kornia-imgproc` `cuda`) | CUDA kernels written in Rust (cuda-oxide), shipped as PTX, with its loader behind `cuda`; the shared no_std TSDF core |
 
 ### Feature Flags

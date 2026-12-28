@@ -581,15 +581,14 @@ CARGO_REGISTRY_TOKEN=cio_xxx ./scripts/release_rust.sh --execute
 
 #### Crates currently published
 
-`kornia-algebra`, `kornia-bow`, `kornia-oxide-kernels`, `kornia-tensor`, `kornia-tensor-ops`, `kornia-image`, `kornia-io`, `kornia-imgproc`, `kornia-3d` — in that order.
+The crates in `PUBLISH_ORDER` in `scripts/release_rust.sh`, in that order.
 
 #### Crates intentionally skipped
 
-- `kornia` — the umbrella crate; needs decisions on optional/feature gating before re-enabling.
+- `kornia` — the umbrella crate. Its dependencies are all published; `scripts/check_skills.py` and `scripts/semver_checks.py` need support for it first. It goes last in the order.
 - `kornia-vlm` — pulls in `candle`, `tokio`, `hf-hub`; heavy publish surface.
-- `kornia-apriltag` — has a large git submodule of test images that `cargo publish` verification trips on.
 
-To add them back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.sh`.
+To add one back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.sh` (and remove `publish = false` from `kornia-vlm`). A published crate must not depend on a skipped one.
 
 ### Publishing the Python wheel
 
