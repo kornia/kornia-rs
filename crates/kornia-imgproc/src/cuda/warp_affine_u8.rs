@@ -29,11 +29,17 @@
 //! The launcher takes the ALREADY-INVERTED matrix: the adapter inverts with
 //! the same `invert_affine_transform` the CPU path calls, so the f32
 //! inversion arithmetic is shared, not mirrored.
+//!
+//! The kernels for 1, 3 and 4 channels are written in Rust
+//! (`kornia-oxide-kernels/device/src/warp.rs`), with the NVRTC kernel below as
+//! their fallback: on a GPU older than sm_75, in a build without real PTX, or if
+//! that module fails to load. Other channel counts run on NVRTC.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use kornia_oxide_kernels as oxide;
 use kornia_tensor::CudaKernel;
 
 use super::resize::CudaResizeError as CudaWarpU8Error;
@@ -168,6 +174,42 @@ extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
 type PerCKernelCache = Mutex<HashMap<u32, Arc<CudaKernel>>>;
 static AFFINE_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 
+/// The NVRTC kernel for `channels`, compiled on first use.
+fn nvrtc_kernel(ctx: &Arc<CudaContext>, channels: u32) -> Result<Arc<CudaKernel>, CudaWarpU8Error> {
+    // Per-C specialized kernel (scoped-guard cache lookup).
+    let cache = AFFINE_U8_KERNELS.get_or_init(Default::default);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&channels)
+        .cloned();
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+    let src_code = affine_u8_src(channels as usize);
+    let name = format!("warp_affine_u8_bilinear_c{channels}");
+    let built =
+        Arc::new(try_compile_with_l1(ctx, &src_code, &name).map_err(CudaWarpU8Error::Cuda)?);
+    Ok(cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(channels)
+        .or_insert(built)
+        .clone())
+}
+
+/// The cuda-oxide kernel for `channels`, or `None` if there is none or it does not load.
+fn oxide_kernel(stream: &Arc<CudaStream>, channels: u32) -> Option<&'static CudaKernel> {
+    let entry = match channels {
+        1 => oxide::entry::WARP_AFFINE_U8_BILINEAR_C1,
+        3 => oxide::entry::WARP_AFFINE_U8_BILINEAR_C3,
+        4 => oxide::entry::WARP_AFFINE_U8_BILINEAR_C4,
+        _ => return None,
+    };
+    // The loader caches a permanent failure, so after one this is a lookup.
+    oxide::__private::kernel(stream, entry).ok()
+}
+
 /// Launch the u8 bilinear warp-affine kernel.
 ///
 /// `m_inv` is the INVERSE (dst→src) 2×3 matrix — invert the forward matrix
@@ -188,6 +230,28 @@ pub fn launch_warp_affine_u8_bilinear_cuda(
     channels: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaWarpU8Error> {
+    let oxide = oxide_kernel(stream, channels);
+    let (src_size, dst_size) = ((src_width, src_height), (dst_width, dst_height));
+    launch(
+        ctx, stream, src, dst, m_inv, src_size, dst_size, channels, block_dim, oxide,
+    )
+}
+
+/// [`launch_warp_affine_u8_bilinear_cuda`] with the `oxide` kernel, or NVRTC's
+/// for `None`. Both take the same arguments.
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    m_inv: &[f32; 6],
+    (src_width, src_height): (u32, u32),
+    (dst_width, dst_height): (u32, u32),
+    channels: u32,
+    block_dim: Option<(u32, u32)>,
+    oxide: Option<&CudaKernel>,
+) -> Result<(), CudaWarpU8Error> {
     super::check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
         .map_err(CudaWarpU8Error::Cuda)?;
     if block_dim.is_some_and(|(_, bh)| bh > 8) {
@@ -195,6 +259,12 @@ pub fn launch_warp_affine_u8_bilinear_cuda(
             "warp_affine_u8: block_dim.1 must be <= 8 (row-prologue smem)".into(),
         ));
     }
+    // The kernels take these as i32.
+    let (Ok(src_w_i), Ok(src_h_i)) = (i32::try_from(src_width), i32::try_from(src_height)) else {
+        return Err(CudaWarpU8Error::Cuda(
+            "warp_affine_u8: source sides must be <= i32::MAX".into(),
+        ));
+    };
     let need = (dst_width as usize) * (dst_height as usize) * (channels as usize);
     if dst.len() < need {
         return Err(CudaWarpU8Error::SliceTooSmall {
@@ -212,32 +282,18 @@ pub fn launch_warp_affine_u8_bilinear_cuda(
         });
     }
 
-    // Per-C specialized kernel (scoped-guard cache lookup).
-    let cache = AFFINE_U8_KERNELS.get_or_init(Default::default);
-    let cached = cache
-        .lock()
-        .expect("warp kernel cache poisoned")
-        .get(&channels)
-        .cloned();
-    let kernel = if let Some(hit) = cached {
-        hit
-    } else {
-        let src_code = affine_u8_src(channels as usize);
-        let name = format!("warp_affine_u8_bilinear_c{channels}");
-        let built =
-            Arc::new(try_compile_with_l1(ctx, &src_code, &name).map_err(CudaWarpU8Error::Cuda)?);
-        cache
-            .lock()
-            .expect("warp kernel cache poisoned")
-            .entry(channels)
-            .or_insert(built)
-            .clone()
+    let nvrtc;
+    let kernel = match oxide {
+        Some(kernel) => kernel,
+        None => {
+            nvrtc = nvrtc_kernel(ctx, channels)?;
+            &*nvrtc
+        }
     };
 
     // Same Q16 quantization (f32 -> i32 truncating cast) the CPU applies.
     let dsx_q = (m_inv[0] * 65536.0) as i32;
     let dsy_q = (m_inv[3] * 65536.0) as i32;
-    let (src_w_i, src_h_i) = (src_width as i32, src_height as i32);
 
     kernel
         .launch_builder(stream)
@@ -262,3 +318,6 @@ pub fn launch_warp_affine_u8_bilinear_cuda(
         )
         .map_err(|e| CudaWarpU8Error::Cuda(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests;
