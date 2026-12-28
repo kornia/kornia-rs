@@ -221,7 +221,7 @@ pub fn hconcat<const C: usize>(
     dst: &mut Image<u8, C>,
 ) -> Result<(), ImageError> {
     // check that all images have the same height
-    let mut count_cols = 0;
+    let mut count_cols = 0usize;
     for img in src.iter() {
         if img.rows() != dst.rows() {
             return Err(ImageError::InvalidImageSize(
@@ -231,7 +231,9 @@ pub fn hconcat<const C: usize>(
                 dst.rows(),
             ));
         }
-        count_cols += img.cols();
+        count_cols = count_cols
+            .checked_add(img.cols())
+            .ok_or(ImageError::CastError)?;
     }
 
     if count_cols > dst.cols() {
@@ -243,7 +245,7 @@ pub fn hconcat<const C: usize>(
         ));
     }
 
-    let dst_cols = dst.cols() * C;
+    let dst_cols = kornia_tensor::tensor::checked_numel(&[dst.cols(), C])?;
 
     #[cfg(feature = "cuda")]
     {
@@ -260,10 +262,23 @@ pub fn hconcat<const C: usize>(
             return Err(ImageError::MixedResidency);
         }
         if !src.is_empty() && matches!(single_residency(dst)?, Residency::Device(_)) {
+            use cudarc::driver::{sys, DevicePtr, DevicePtrMut};
+
+            // Public tensor shapes can differ from the underlying allocation.
+            let check_len = |img: &Image<u8, C>, name: &str| {
+                let required = img.size().checked_len(C)?;
+                let slice = img.as_cudaslice().ok_or_else(|| untyped_device_err(name))?;
+                if slice.len() < required {
+                    return Err(ImageError::InvalidChannelShape(slice.len(), required));
+                }
+                Ok(())
+            };
+            check_len(dst, "destination")?;
             let target = dst
                 .cuda_stream()
                 .ok_or_else(|| untyped_device_err("destination"))?;
             for &img in &src {
+                check_len(img, "source")?;
                 let source = img
                     .cuda_stream()
                     .ok_or_else(|| untyped_device_err("source"))?;
@@ -291,17 +306,37 @@ pub fn hconcat<const C: usize>(
                 let exec = device_exec_for(stream, &dst.0)?;
                 let (input, output) = device_slices!(img, dst);
                 exec.run(|stream| {
-                    for row in 0..img.rows() {
-                        let from = row * width;
-                        let to = row * dst_cols + offset;
-                        stream
-                            .memcpy_dtod(
-                                &input.slice(from..from + width),
-                                &mut output.slice_mut(to..to + width),
-                            )
-                            .map_err(|e| ImageError::Cuda(e.to_string()))?;
-                    }
-                    Ok(())
+                    stream
+                        .context()
+                        .bind_to_thread()
+                        .map_err(|e| ImageError::Cuda(e.to_string()))?;
+                    let (src_ptr, _read) = input.device_ptr(stream);
+                    let (dst_ptr, _write) = output.device_ptr_mut(stream);
+                    let copy = sys::CUDA_MEMCPY2D {
+                        srcXInBytes: 0,
+                        srcY: 0,
+                        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        srcHost: std::ptr::null(),
+                        srcDevice: src_ptr,
+                        srcArray: std::ptr::null_mut(),
+                        srcPitch: width,
+                        dstXInBytes: offset,
+                        dstY: 0,
+                        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        dstHost: std::ptr::null_mut(),
+                        dstDevice: dst_ptr,
+                        dstArray: std::ptr::null_mut(),
+                        dstPitch: dst_cols,
+                        WidthInBytes: width,
+                        Height: img.rows(),
+                    };
+                    // SAFETY: Both disjoint u8 buffers cover rows * pitch, checked
+                    // above. The checked width sum bounds offset + width by dstPitch.
+                    // The shared context is current and both stream guards live
+                    // through enqueue, ordering accesses to the two allocations.
+                    unsafe { sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) }
+                        .result()
+                        .map_err(|e| ImageError::Cuda(e.to_string()))
                 })?;
                 offset += width;
             }
@@ -589,6 +624,12 @@ mod cuda_tests {
         let src = host.to_cuda(&stream)?;
         let mut cpu = Image::from_size_val([4, 2].into(), 99)?;
         let mut dst = cpu.to_cuda(&stream)?;
+        let mut short = Image::zeros_cuda([1, 2].into(), &stream)?;
+        short.0.shape[1] = 2;
+        assert!(matches!(
+            hconcat(vec![&src, &short], &mut dst),
+            Err(ImageError::InvalidChannelShape(2, 4))
+        ));
         let wrong = Image::zeros_cuda([1, 4].into(), &stream)?;
         assert!(matches!(
             hconcat(vec![&src, &wrong], &mut dst),

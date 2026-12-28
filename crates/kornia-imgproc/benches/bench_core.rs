@@ -14,9 +14,18 @@ fn bench_hconcat(c: &mut Criterion) {
         });
         #[cfg(feature = "cuda")]
         {
-            use cudarc::driver::{sys::CUevent_flags, CudaContext};
+            use cudarc::driver::{sys, sys::CUevent_flags, CudaContext, DriverError};
             use std::time::Duration;
 
+            // SAFETY: Probe the system CUDA driver before cudarc loads its symbols.
+            if !unsafe { sys::is_culib_present() } {
+                continue;
+            }
+            match CudaContext::device_count() {
+                Ok(0) | Err(DriverError(sys::CUresult::CUDA_ERROR_NO_DEVICE)) => continue,
+                Ok(_) => {}
+                Err(e) => panic!("CUDA device query failed: {e}"),
+            }
             let ctx = CudaContext::new(0).unwrap();
             let stream = ctx.new_stream().unwrap();
             let a = left.to_cuda(&stream).unwrap();
