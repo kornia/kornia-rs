@@ -14,6 +14,11 @@
 //! # Ok::<(), Qwen35Error>(())
 //! ```
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by Qwen35Model in PR 2 (#1950)")
+)]
+mod attention;
 mod config;
 #[cfg(test)]
 mod decoder_tests;
