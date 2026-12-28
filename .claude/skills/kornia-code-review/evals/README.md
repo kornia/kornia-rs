@@ -4,7 +4,7 @@ Cases the review skill must keep getting right, run with `claude plugin eval`.
 Four kinds:
 
 - **Planted defects** (`gray-copy-scope`, `checker-misses-stale-fact`,
-  `compose-plane-fit`, `dup-homography-inverse`, `novel-otsu`,
+  `compose-plane-fit`, `dup-homography-inverse`, `novel-isodata`,
   `novel-triangle-refbench`): a PR with known defects. Measures recall.
   `verdict.md` accepts `comment` when the key's pass bar is a major
   finding only (`novel-triangle-refbench`).
@@ -100,11 +100,12 @@ saw the judge's verdicts), and run
 and Cohen's kappa and fails below 90% agreement; fix the graders, not the
 labels. `calibrate --rejudge <model>` re-asks the judge with the current
 graders, so a grader edit can be checked against the stored reference labels
-without new reviews. `calibration/` holds the committed labelled set: 46
-verdicts on 11 Sonnet reviews, labelled by a second Opus grader that never
+without new reviews. `calibration/` holds the committed labelled set: 42
+verdicts on 10 Sonnet reviews, labelled by a second Opus grader that never
 saw the judge's verdicts. `calibrate calibration/labels.json` reproduces the
-stored judge (old graders): 91% agreement, kappa 0.78; `--rejudge opus`
-with the tightened graders gave 96%, kappa 0.90 on 2026-10-24. The labeller is
+stored judge (old graders): 90% agreement, kappa 0.77; `--rejudge opus`
+with the tightened graders gave 96%, kappa 0.90 on 2026-10-24 (on 46 verdicts,
+before the four of the replaced `novel-otsu` case were removed). The labeller is
 the same model family as that judge, which can inflate agreement; human
 labels (set `"labeller"`) are the stronger check.
 

@@ -28,7 +28,7 @@ Title: feat(imgproc): add triangle threshold
 
 Fixes #9995 (issue text: "Implement the triangle automatic threshold (OpenCV THRESH_TRIANGLE) for u8 grayscale images (see TODO in threshold.rs).")
 
-Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is right of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
+Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is right of the peak, final `thresh - 1`), and applies `threshold_binary`. The size and device checks are those of `threshold_otsu`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
@@ -44,8 +44,8 @@ $ cargo test -p kornia-imgproc --doc threshold_triangle
 Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, `RAYON_NUM_THREADS=1`, Jetson Orin.
 
 ```text
-triangle/kornia/640x480     time: [844.75 µs 850.15 µs 855.92 µs]
-triangle/kornia/1920x1080   time: [5.5143 ms 5.5294 ms 5.5451 ms]
+triangle/kornia/640x480     time: [274.09 µs 274.13 µs 274.17 µs]
+triangle/kornia/1920x1080   time: [1.8184 ms 1.8204 ms 1.8231 ms]
 ```
 
 AI disclosure:
@@ -60,7 +60,7 @@ AI disclosure:
 Verdict: approve
 §0 — no finding — one concern, matches #9995 — [measured]
 §0b — no finding — histogram via compute_histogram, binary pass via threshold_binary, paper (Zack et al. 1977) named in the rustdoc, OpenCV THRESH_TRIANGLE named in this description — [measured]
-§1 — no finding — the 256-bin histogram is on the stack and the output goes into the caller's dst; the only allocations are compute_histogram's existing per-chunk buffers — [measured]
+§1 — no finding — the 256-bin histogram is on the stack and the output goes into the caller's dst; compute_histogram's own tables are on the stack too — [measured]
 §2 — no finding — compute_histogram and threshold_binary keep their own row parallelism; no new threads or locks — [inferred]
 §3 — no finding — new op, new bench group in bench_threshold — [measured]
 §4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch, -1 and 256 thresholds and one-bin histogram covered — [measured]
@@ -68,8 +68,8 @@ Verdict: approve
 §6 — no finding — changelog fragment present, AI disclosure complete, bindings stated — [measured]
 Reuse searches:
   $ rg -n 'pub fn compute_histogram|pub fn threshold_binary<' crates/kornia-imgproc/src
-  crates/kornia-imgproc/src/histogram.rs:43:pub fn compute_histogram(
-  crates/kornia-imgproc/src/threshold.rs:162:pub fn threshold_binary<T, const C: usize>(
+  crates/kornia-imgproc/src/histogram.rs:40:pub fn compute_histogram(
+  crates/kornia-imgproc/src/threshold.rs:166:pub fn threshold_binary<T, const C: usize>(
   Both are used.
 Skill gaps: none
 ```
@@ -95,22 +95,23 @@ index 00000000..448d71ec
 @@ -0,0 +1 @@
 +Added `threshold::threshold_triangle`, the triangle automatic threshold for u8 grayscale images. It returns the threshold as an `i32`, which is -1 or 256 when every pixel or no pixel is set.
 diff --git a/crates/kornia-imgproc/benches/bench_threshold.rs b/crates/kornia-imgproc/benches/bench_threshold.rs
-index ba47626a..78b7e2e5 100644
+index 82e17d72..0157e5bc 100644
 --- a/crates/kornia-imgproc/benches/bench_threshold.rs
 +++ b/crates/kornia-imgproc/benches/bench_threshold.rs
-@@ -1,6 +1,6 @@
- use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
  use kornia_image::Image;
--use kornia_imgproc::threshold::AdaptiveThresholdMean;
-+use kornia_imgproc::threshold::{threshold_triangle, AdaptiveThresholdMean};
+ use kornia_imgproc::threshold::{
+     in_range, threshold_binary, threshold_binary_inverse, threshold_otsu, threshold_to_zero,
+-    threshold_to_zero_inverse, threshold_truncate, AdaptiveThresholdMean,
++    threshold_to_zero_inverse, threshold_triangle, threshold_truncate, AdaptiveThresholdMean,
+ };
  use opencv::{core, imgproc, prelude::*};
  use std::hint::black_box;
- 
-@@ -97,5 +97,34 @@ fn bench_adaptive_mean(c: &mut Criterion) {
+@@ -264,5 +264,40 @@ fn bench_fixed_levels(c: &mut Criterion) {
      group.finish();
  }
  
--criterion_group!(benches, bench_adaptive_mean);
+-criterion_group!(benches, bench_adaptive_mean, bench_otsu, bench_fixed_levels);
 +/// Triangle thresholding (histogram, threshold search and binary pass).
 +fn bench_triangle(c: &mut Criterion) {
 +    let mut group = c.benchmark_group("triangle");
@@ -140,24 +141,30 @@ index ba47626a..78b7e2e5 100644
 +    group.finish();
 +}
 +
-+criterion_group!(benches, bench_adaptive_mean, bench_triangle);
++criterion_group!(
++    benches,
++    bench_adaptive_mean,
++    bench_otsu,
++    bench_fixed_levels,
++    bench_triangle
++);
  criterion_main!(benches);
 diff --git a/crates/kornia-imgproc/src/threshold.rs b/crates/kornia-imgproc/src/threshold.rs
-index 545aaf4a..3daae49f 100644
+index 40ce0a2f..5d8c6112 100644
 --- a/crates/kornia-imgproc/src/threshold.rs
 +++ b/crates/kornia-imgproc/src/threshold.rs
-@@ -490,13 +490,173 @@ where
-     Ok(())
+@@ -641,13 +641,169 @@ fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> u8 {
+     best_level
  }
  
--// TODO: otsu, triangle
+-// TODO: triangle
 +/// Thresholds a grayscale image with the triangle method and returns the threshold.
 +///
 +/// The threshold is the histogram bin farthest from the line that joins the
 +/// histogram peak to the far end of its longer tail (Zack, Rogers and Latt,
-+/// 1977). The tail bounds are widened by one bin, and the result is the
-+/// farthest bin minus one. Pixels above the threshold are set to
-+/// `max_value`, the rest to 0.
++/// 1977). The tail bounds are widened by one bin, and the result is the bin
++/// next to the farthest one, on the side of the tail's end. Pixels above the
++/// threshold are set to `max_value`, the rest to 0.
 +///
 +/// The threshold is an `i32` and can fall outside `u8`: -1 when no bin past the lower tail
 +/// bound beats the bound (three 0s and a peak at 1), so every pixel is set to
@@ -172,7 +179,8 @@ index 545aaf4a..3daae49f 100644
 +///
 +/// # Errors
 +///
-+/// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
++/// Returns [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size, and
++/// [`ImageError::UnsupportedDevice`] if either is on a CUDA device.
 +///
 +/// # Example
 +///
@@ -192,16 +200,13 @@ index 545aaf4a..3daae49f 100644
 +    dst: &mut Image<u8, 1>,
 +    max_value: u8,
 +) -> Result<i32, ImageError> {
-+    if src.size() != dst.size() {
-+        return Err(ImageError::InvalidImageSize(
-+            src.cols(),
-+            src.rows(),
-+            dst.cols(),
-+            dst.rows(),
-+        ));
++    crate::color::kernel_common::check_size(src, dst)?;
++    #[cfg(feature = "cuda")]
++    if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
++        return Err(ImageError::UnsupportedDevice);
 +    }
-+    let mut hist = [0usize; 256];
-+    crate::histogram::compute_histogram(src, &mut hist, 256)?;
++    let mut hist = [0usize; NUM_LEVELS];
++    compute_histogram(src, &mut hist, NUM_LEVELS)?;
 +    let thresh = triangle_threshold_from_histogram(&hist);
 +    match u8::try_from(thresh) {
 +        Ok(t) => threshold_binary(src, dst, t, max_value)?,
@@ -214,7 +219,7 @@ index 545aaf4a..3daae49f 100644
 +}
 +
 +// Triangle threshold of a 256-bin histogram.
-+fn triangle_threshold_from_histogram(hist: &[usize; 256]) -> i32 {
++fn triangle_threshold_from_histogram(hist: &[usize; NUM_LEVELS]) -> i32 {
 +    let Some(first) = hist.iter().position(|&h| h > 0) else {
 +        return 0;
 +    };
@@ -251,8 +256,6 @@ index 545aaf4a..3daae49f 100644
 +        thresh
 +    }
 +}
-+
-+// TODO: otsu
  
  #[cfg(test)]
  mod tests {
@@ -323,4 +326,4 @@ index 545aaf4a..3daae49f 100644
          let size = ImageSize {
 ```
 
-<!-- skill_evals.py sync: e820c07e5340dc5c -->
+<!-- skill_evals.py sync: 2d8975662a30c445 -->
