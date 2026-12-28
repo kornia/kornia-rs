@@ -166,15 +166,15 @@ pub fn bitwise_and<const C: usize>(
     Ok(())
 }
 
-/// Concatenate images horizontally from a vector of images into a destination image
+/// Concatenates images from left to right into `dst`.
 ///
-/// # Arguments
+/// Source widths may differ. Images with zero columns are skipped, and columns
+/// to the right of the last image keep their original values.
 ///
-/// * `src` - The vector of images to concatenate.
-/// * `dst` - The destination image.
+/// # Errors
 ///
-/// Precondition: all images must have the same height
-/// Precondition: the output image must have enough space to store the concatenated images
+/// Returns [`ImageError::InvalidImageSize`] if any source height differs from
+/// the destination height or the combined width exceeds the destination width.
 ///
 /// # Example
 ///
@@ -241,8 +241,12 @@ pub fn hconcat<const C: usize>(
     // rayon spawns O(cores) tasks, not O(rows) — concat is pure memcpy so
     // per-row spawn overhead would otherwise dominate.
     const ROWS_PER_TASK: usize = 16;
-    for (i, img) in src.iter().enumerate() {
+    let mut offset = 0;
+    for img in src {
         let img_cols = img.cols() * C;
+        if img_cols == 0 {
+            continue;
+        }
         dst.as_slice_mut()
             .par_chunks_mut(ROWS_PER_TASK * dst_cols)
             .zip_eq(img.as_slice().par_chunks(ROWS_PER_TASK * img_cols))
@@ -251,9 +255,10 @@ pub fn hconcat<const C: usize>(
                     .chunks_exact_mut(dst_cols)
                     .zip(src_big.chunks_exact(img_cols))
                     .for_each(|(dst_row, src_row)| {
-                        dst_row[i * img_cols..(i + 1) * img_cols].copy_from_slice(src_row);
+                        dst_row[offset..offset + img_cols].copy_from_slice(src_row);
                     });
             });
+        offset += img_cols;
     }
 
     Ok(())
@@ -368,6 +373,65 @@ mod tests {
         assert_eq!(output.num_channels(), 3);
 
         assert_eq!(output.as_slice(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_uses_preceding_widths_and_preserves_spare_columns() -> Result<(), ImageError> {
+        let left = Image::<u8, 1>::new([2, 1].into(), vec![11, 12])?;
+        let middle = Image::new([1, 1].into(), vec![21])?;
+        let right = Image::new([2, 1].into(), vec![31, 32])?;
+        let mut dst = Image::from_size_val([6, 1].into(), 99)?;
+
+        super::hconcat(vec![&left, &middle, &right], &mut dst)?;
+
+        assert_eq!(dst.as_slice(), &[11, 12, 21, 31, 32, 99]);
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_places_rgb_rows_at_pixel_boundaries() -> Result<(), ImageError> {
+        let left = Image::<u8, 3>::new([1, 2].into(), vec![1, 2, 3, 4, 5, 6])?;
+        let right = Image::new([2, 2].into(), (11..=22).collect())?;
+        let mut dst = Image::from_size_val([4, 2].into(), 99)?;
+
+        super::hconcat(vec![&left, &right], &mut dst)?;
+
+        assert_eq!(
+            dst.as_slice(),
+            &[
+                1, 2, 3, 11, 12, 13, 14, 15, 16, 99, 99, 99, 4, 5, 6, 17, 18, 19, 20, 21, 22, 99,
+                99, 99,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_skips_zero_width_inputs() -> Result<(), ImageError> {
+        let empty = Image::<u8, 1>::new([0, 1].into(), vec![])?;
+        let pixel = Image::new([1, 1].into(), vec![7])?;
+        let mut dst = Image::from_size_val([2, 1].into(), 99)?;
+
+        super::hconcat(vec![&empty, &pixel, &empty, &pixel], &mut dst)?;
+        assert_eq!(dst.as_slice(), &[7, 7]);
+
+        let mut zero_width = Image::new([0, 1].into(), vec![])?;
+        super::hconcat(vec![&empty], &mut zero_width)?;
+        assert!(zero_width.as_slice().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_rejects_different_heights_before_writing() -> Result<(), ImageError> {
+        let src = Image::<u8, 1>::new([1, 2].into(), vec![11, 12])?;
+        let mut dst = Image::from_size_val([2, 1].into(), 99)?;
+
+        assert!(matches!(
+            super::hconcat(vec![&src], &mut dst),
+            Err(ImageError::InvalidImageSize(..))
+        ));
+        assert_eq!(dst.as_slice(), &[99, 99]);
         Ok(())
     }
 }
