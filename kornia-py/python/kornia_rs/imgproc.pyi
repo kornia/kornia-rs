@@ -178,6 +178,9 @@ def canny(
     high_threshold: float = 150.0,
     l2_gradient: bool = False,
 ) -> np.ndarray | Image: ...
+def distance_transform(image: NDArray[np.float32]) -> NDArray[np.float32]:
+    """CPU Euclidean distances to positive pixels in a two-dimensional image."""
+    ...
 def find_contours(
     mask: NDArray[np.uint8] | Image,
     mode: Literal["external", "list", "ccomp", "tree"] = "tree",

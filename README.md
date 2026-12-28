@@ -317,6 +317,13 @@ resized_img = K.imgproc.resize(img, (128, 128), interpolation="bilinear")
 assert resized_img.shape == (128, 128, 3)
 ```
 
+### Euclidean distance transform
+
+`K.imgproc.distance_transform(image)` returns a new two-dimensional float32
+array of distances in pixels to the nearest positive value. It runs on the
+CPU and accepts strided float32 views. NaN counts as background. With no
+foreground pixels the result is filled with `1e10`.
+
 ### GPU / CUDA
 
 The published wheels are GPU-capable but load CUDA lazily: the same wheel runs on
