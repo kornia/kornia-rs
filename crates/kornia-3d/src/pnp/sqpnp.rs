@@ -45,18 +45,18 @@
 //! The cost weights each match by its depth, so it is not the reprojection error. Pass the pose to
 //! [`refine_pose_lm`](crate::pnp::refine_pose_lm) to minimize that.
 
-use super::ops::{centroid_and_covariance, vec2_is_finite, vec3_is_finite};
-use super::ransac::undistort_point_polynomial;
-use super::refine::compute_rmse;
-use super::{PnPError, PnPResult, PnPSolver};
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F32};
+use super::ops::{centroid_and_covariance, compute_rmse_f64};
+use super::{PnPError, PnPIntrinsics, PnPResult, PnPSolver};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
 use kornia_imgproc::calibration::{distortion::PolynomialDistortion, CameraIntrinsic};
 use nalgebra::{Matrix3, SMatrix, SVector, Vector2, Vector3};
 
 /// Fewest matches with a single pose in general.
 const MIN_POINTS: usize = 4;
-/// Points closer than this many `f32` steps of their largest coordinate are not told apart.
+/// Points closer than this many rounding steps of their largest coordinate are not told apart.
 const ROUNDING_STEPS: f64 = 4.0;
+/// Rounding error of the eigenvalues of a covariance, in `f64` steps of the largest.
+const EIGENVALUE_ROUNDING_STEPS: f64 = 16.0;
 /// Cap on the steps of one search. The paper's experiments use 15.
 const MAX_STEPS: usize = 50;
 /// A search has converged once a step changes the rotation matrix by less than this.
@@ -89,6 +89,9 @@ impl PnPSolver for SQPnP {
 
 /// Solve for the camera pose that fits all matches best (see the [module docs](self) for when).
 ///
+/// The type of `k` selects the precision: [`Mat3AF32`] with `f32` points or [`Mat3F64`] with `f64`
+/// points. Use `f64` far from the origin: 1 km away, `f32` coordinates are 0.06 mm apart.
+///
 /// # Arguments
 ///
 /// * `points_world` - At least four points in the world frame, in any unit.
@@ -108,10 +111,10 @@ impl PnPSolver for SQPnP {
 /// * [`PnPError::MismatchedArrayLengths`] - The slices differ in length.
 /// * [`PnPError::InsufficientCorrespondences`] - There are fewer than four matches.
 /// * [`PnPError::InvalidInput`] - A value is not finite, a focal length is zero, or a pixel cannot
-///   be undistorted. Also when the matches do not determine the pose: up to `f32` rounding there
+///   be undistorted. Also when the matches do not determine the pose: up to rounding there
 ///   are fewer than four different world points, they lie on a line, or all pixels coincide; or
 ///   the residuals are too large to fix the rotation, as for noisy points close to a line; or
-///   the pose overflows `f32`.
+///   the points or the pose overflow.
 /// * [`PnPError::CheiralityCheckFailed`] - No pose found has all points in front of the camera.
 ///
 /// # Example
@@ -130,12 +133,12 @@ impl PnPSolver for SQPnP {
 /// assert!(pose.rvec.length() < 1e-3);
 /// # Ok::<(), kornia_3d::pnp::PnPError>(())
 /// ```
-pub fn solve_sqpnp(
-    points_world: &[Vec3AF32],
-    points_image: &[Vec2F32],
-    k: &Mat3AF32,
+pub fn solve_sqpnp<K: PnPIntrinsics>(
+    points_world: &[K::Vec3],
+    points_image: &[K::Vec2],
+    k: &K,
     distortion: Option<&PolynomialDistortion>,
-) -> Result<PnPResult, PnPError> {
+) -> Result<K::Result, PnPError> {
     let n = points_world.len();
     if n != points_image.len() {
         return Err(PnPError::MismatchedArrayLengths {
@@ -151,20 +154,23 @@ pub fn solve_sqpnp(
             actual: n,
         });
     }
+    let k: Mat3F64 = (*k).into();
     let camera = CameraIntrinsic {
-        fx: f64::from(k.x_axis().x),
-        fy: f64::from(k.y_axis().y),
-        cx: f64::from(k.z_axis().x),
-        cy: f64::from(k.z_axis().y),
+        fx: k.x_axis().x,
+        fy: k.y_axis().y,
+        cx: k.z_axis().x,
+        cy: k.z_axis().y,
     };
     if !k.is_finite() || camera.fx == 0.0 || camera.fy == 0.0 {
         return Err(invalid(
             "the intrinsics are not finite or have no focal length",
         ));
     }
-    if !(points_world.iter().all(|&p| vec3_is_finite(p))
-        && points_image.iter().all(|&p| vec2_is_finite(p)))
-    {
+    let world = points_world.iter().map(|&p| p.into());
+    let image = points_image.iter().map(|&p| p.into());
+    let pixels = image.clone().flat_map(|p| p.to_array());
+    let coordinates = world.clone().flat_map(|p| p.to_array());
+    if !coordinates.chain(pixels.clone()).all(f64::is_finite) {
         return Err(invalid("the correspondences are not finite"));
     }
 
@@ -172,60 +178,41 @@ pub fn solve_sqpnp(
         centroid,
         scale,
         normal,
-    } = world_frame(points_world)?;
-    let points = points_world.iter().zip(points_image).map(|(&p, &uv)| {
+    } = world_frame::<K>(points_world)?;
+    let points = world.clone().zip(points_image).map(|(p, &uv)| {
         let uv = match distortion {
-            Some(d) => undistort_point_polynomial(uv, &camera, d)
+            Some(d) => K::undistort(uv, &camera, d)
                 .ok_or_else(|| invalid("a pixel cannot be undistorted"))?,
-            None => uv,
+            None => uv.into(),
         };
         let ray = Vector2::new(
-            (f64::from(uv.x) - camera.cx) / camera.fx,
-            (f64::from(uv.y) - camera.cy) / camera.fy,
+            (uv.x - camera.cx) / camera.fx,
+            (uv.y - camera.cy) / camera.fy,
         );
-        Ok((((Vec3F64::from(p) - centroid) / scale).into(), ray))
+        Ok((((p - centroid) / scale).into(), ray))
     });
     let points = points.collect::<Result<Vec<_>, PnPError>>()?;
-    let pixel_floor = rounding_floor(points_image.iter().flat_map(|p| [p.x, p.y]));
+    let pixel_floor = rounding_floor(pixels, K::EPSILON);
     let ray_floor = pixel_floor / camera.fx.abs().min(camera.fy.abs());
     let objective = Objective::new(&points, ray_floor)?;
     let best = objective.minimize(&points, normal)?;
 
-    // `t` follows from the rounded rotation, so that far from the origin the two roundings do not
-    // add up.
-    let rotation = Mat3F64::from(best.rotation).as_mat3af32();
     let center = Vec3F64::from(objective.translation * vec(&best.rotation)) * scale;
-    let translation = (center - Mat3F64::from(rotation) * centroid).as_vec3af32();
-    let rmse = compute_rmse(
-        points_world,
-        points_image,
-        &rotation,
-        &translation,
-        k,
-        distortion,
-    )?;
-    // An infinite depth alone leaves the error finite: every point projects to the principal point.
-    if !(rmse.is_finite() && vec3_is_finite(translation)) {
-        return Err(invalid("the pose or its error does not fit in f32"));
-    }
-    Ok(PnPResult {
-        rotation,
-        translation,
-        rvec: SO3F32::from_matrix(&rotation).log(),
-        reproj_rmse: Some(rmse),
-        num_iterations: Some(best.steps),
-        converged: Some(best.converged),
-    })
+    let (rotation, translation) = K::round_pose(best.rotation.into(), center, centroid);
+    let points = world.map(|p| rotation * p + translation);
+    let rmse = compute_rmse_f64(points.zip(image), &camera, distortion)?;
+    let pose = K::finish_sqpnp(rotation, translation, rmse, best.steps, best.converged);
+    pose.ok_or_else(|| invalid(K::OVERFLOW))
 }
 
 fn invalid(reason: &str) -> PnPError {
     PnPError::InvalidInput(format!("SQPnP: {reason}"))
 }
 
-/// Distance below which points with these `f32` coordinates may be the same point.
-fn rounding_floor(coordinates: impl Iterator<Item = f32>) -> f64 {
-    let largest = coordinates.fold(0.0, |largest: f32, c| largest.max(c.abs()));
-    ROUNDING_STEPS * f64::from(f32::EPSILON) * f64::from(largest)
+/// Distance below which points with these coordinates may be the same point.
+fn rounding_floor(coordinates: impl Iterator<Item = f64>, epsilon: f64) -> f64 {
+    let largest = coordinates.fold(0.0, |largest: f64, c| largest.max(c.abs()));
+    ROUNDING_STEPS * epsilon * largest
 }
 
 /// Position, size and shape of the world points.
@@ -238,10 +225,11 @@ struct WorldFrame {
 }
 
 /// Measure the world points, or return an error when they cannot fix a rotation.
-fn world_frame(points: &[Vec3AF32]) -> Result<WorldFrame, PnPError> {
-    let floor = rounding_floor(points.iter().flat_map(|p| [p.x, p.y, p.z]));
+fn world_frame<K: PnPIntrinsics>(points: &[K::Vec3]) -> Result<WorldFrame, PnPError> {
+    let coordinates = points.iter().flat_map(|&p| p.into().to_array());
+    let floor = rounding_floor(coordinates, K::EPSILON);
     let mut distinct = Vec::with_capacity(MIN_POINTS);
-    for p in points.iter().map(|&p| Vec3F64::from(p)) {
+    for p in points.iter().map(|&p| p.into()) {
         if distinct.iter().all(|&q| (p - q).length() > floor) {
             distinct.push(p);
             if distinct.len() == MIN_POINTS {
@@ -253,12 +241,17 @@ fn world_frame(points: &[Vec3AF32]) -> Result<WorldFrame, PnPError> {
         return Err(invalid("fewer than four different world points"));
     }
 
-    let (centroid, covariance) = centroid_and_covariance(points);
+    let (centroid, covariance) = centroid_and_covariance::<K>(points);
+    if !covariance.trace().is_finite() {
+        return Err(invalid("the world points overflow their covariance"));
+    }
     let eigen = covariance.symmetric_eigen();
     let (thinnest, thickness) = eigen.eigenvalues.argmin();
     // The middle eigenvalue is about the squared RMS distance from the best line.
     let middle = eigen.eigenvalues.sum() - eigen.eigenvalues.max() - thickness;
-    if middle <= floor * floor {
+    let rounding = EIGENVALUE_ROUNDING_STEPS * f64::EPSILON * eigen.eigenvalues.max();
+    let is_wide = middle > rounding.max(floor * floor);
+    if !is_wide {
         return Err(invalid("the world points lie on a line"));
     }
     let variance = covariance.trace();
@@ -307,7 +300,9 @@ impl Objective {
             .iter()
             .map(|(_, ray)| (ray - ray_mean).norm_squared());
         let spread = spread.sum::<f64>() / n;
-        if spread <= ray_floor * ray_floor {
+        // Summing equal rays can move their mean by up to `n` rounding steps.
+        let mean_rounding = n * f64::EPSILON * ray_mean.norm();
+        if spread <= ray_floor.max(mean_rounding).powi(2) {
             return Err(invalid("the image points coincide"));
         }
         let rows = points.iter().map(|(p, ray)| {
@@ -439,7 +434,7 @@ impl Objective {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kornia_algebra::SO3F64;
+    use kornia_algebra::{Vec2F64, SO3F64};
     use kornia_imgproc::calibration::distortion::distort_point_polynomial;
     use rand::{rngs::StdRng, RngExt, SeedableRng};
     use std::error::Error;
@@ -778,5 +773,81 @@ mod tests {
         let far = SQPnP::solve(&world, &image, &camera(), Some(&distortion), &());
         assert!(matches!(far, Err(PnPError::InvalidInput(_))), "{far:?}");
         Ok(())
+    }
+
+    /// 1 km from the origin one `f32` step is 1.2e-4 m, more than the smallest target.
+    #[test]
+    fn f64_recovers_exact_poses_with_and_without_distortion() -> Result<(), Box<dyn Error>> {
+        let lens = PolynomialDistortion {
+            k1: -0.25,
+            p1: 1e-3,
+            ..Default::default()
+        };
+        // No `f32` holds these values.
+        let [fx, fy, cx, cy] = [800.123456789, 820.987654321, 640.1234567, 480.9876543];
+        let k = Mat3F64::from_cols_array(&[fx, 0.0, 0.0, 0.0, fy, 0.0, cx, cy, 1.0]);
+        let intrinsic = CameraIntrinsic { fx, fy, cx, cy };
+        let r = SO3F64::exp(Vec3F64::new(0.5, -0.4, 0.2)).matrix();
+        let target = FLAT.map(|p| Vec3F64::from(Vec3AF32::from(p)));
+        // The second corner is seen at x = 1.02, y = 0. The lens model folds at x = 1.15.
+        let center = Vec3F64::new(6.12, 0.0, 6.0) - r * target[1];
+        for (scale, offset) in [(1., 0.), (1., 1e3), (1e-4, 1e3), (1., 1e6), (5e153, 0.)] {
+            // The rounding of the coordinates, relative to the size of the target.
+            let rounding = f64::EPSILON * (1e2 + offset / scale);
+            let origin = Vec3F64::new(offset, -offset, 0.5 * offset);
+            let t = center * scale - r * origin;
+            let world = target.map(|p| p * scale + origin);
+            for distortion in [None, Some(&lens)] {
+                let image = world.map(|p| {
+                    let q = r * p + t;
+                    let (u, v) = (fx * q.x / q.z + cx, fy * q.y / q.z + cy);
+                    let distort = |d| distort_point_polynomial(u, v, &intrinsic, d);
+                    <[f64; 2]>::from(distortion.map_or((u, v), distort)).into()
+                });
+                let pose = solve_sqpnp(&world, &image, &k, distortion)?;
+                let moved = ((pose.rotation - r) * origin + pose.translation - t).length();
+                let rmse = pose.reproj_rmse.ok_or("no error")?;
+                let context = format!("scale {scale}, offset {offset}: {moved:e}, {rmse:e} px");
+                assert!(moved < 1e2 * rounding * scale, "{context}");
+                assert!(rmse < 1e4 * rounding, "{context}");
+                assert!(degrees_between(&pose.rotation, &r) < 1e4 * rounding);
+                assert_eq!(pose.rvec, SO3F64::from_matrix(&pose.rotation).log());
+                assert_eq!(pose.converged, Some(true), "{context}");
+            }
+        }
+        // Past the fold the iteration converges to a ray on the other side.
+        for u in [1722.0, 2790.0] {
+            let far = solve_sqpnp(&target, &[Vec2F64::new(u, 480.0); 8], &k, Some(&lens));
+            assert!(matches!(far, Err(PnPError::InvalidInput(m)) if m.contains("undistorted")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f64_rejects_input_without_a_pose() {
+        let world = SOLID.map(|p| Vec3F64::from(Vec3AF32::from(p)));
+        let image = world.map(|p| Vec2F64::new(p.x, p.y));
+        let k = |f: f64| Mat3F64::from_cols_array(&[f, 0., 0., 0., f, 0., 640., 480., 1.]);
+        let is_invalid = |world: &[Vec3F64], image: &[Vec2F64], f: f64, reason: &str| {
+            let result = solve_sqpnp(world, image, &k(f), None);
+            let found = matches!(&result, Err(PnPError::InvalidInput(m)) if m.contains(reason));
+            assert!(found, "expected {reason:?}, got {result:?}");
+        };
+        is_invalid(&world, &image, 0.0, "no focal length");
+        is_invalid(&world, &image, f64::NAN, "intrinsics are not finite");
+        is_invalid(&world.map(|p| p * f64::NAN), &image, 800.0, "not finite");
+        is_invalid(&world, &image.map(|p| p / 0.0), 800.0, "not finite");
+        is_invalid(&world.map(|p| p * 1e200), &image, 800.0, "overflow");
+        // The depth is the size of the target times the focal length.
+        is_invalid(&world.map(|p| p * 5e153), &image, 1e156, "not fit in f64");
+        for origin in [Vec3F64::ZERO, Vec3F64::new(1e6, -3e5, 700.0)] {
+            is_invalid(&[origin; 6], &image, 800.0, "four different");
+            let line = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+            let line = line.map(|i| origin + Vec3F64::new(0.1, 0.2, 0.7) * i);
+            is_invalid(&line, &image, 800.0, "on a line");
+        }
+        // Summing many equal pixels rounds their mean away from them.
+        let equal = [Vec2F64::new(0.1, 0.7); 6000];
+        is_invalid(&world.repeat(1000), &equal, 800.0, "coincide");
     }
 }
