@@ -95,7 +95,7 @@ fn duplicating_matches_does_not_dilute_the_prior() -> Result<(), PnPError> {
     let (world, image, times, pose) = scene(v, false);
     let once = fit(&world, &image, &times, pose)?;
     let many = fit(&world.repeat(8), &image.repeat(8), &times.repeat(8), pose)?;
-    // SciPy least_squares on the 60 two-component errors with squared norms
+    // Independent least-squares fit of the 60 two-component errors with squared norms
     // log1p(||e||² / NOISE²), plus 60 ||0.04 * 0.015 * v / (depth * NOISE)||².
     let reference = Vec3F64::new(0.6977476, -0.39856818, 0.59519072);
     assert!((once.velocity - reference).length() < 1e-4, "{once:?}");
@@ -188,6 +188,13 @@ fn rejects_bad_inputs_and_skips_unusable_matches() -> Result<(), PnPError> {
     assert_eq!(filtered.velocity, clean.velocity);
     assert!(matches!(
         fit(&world[..6], &image[..6], &times[..6], pose),
+        Err(PnPError::InsufficientCorrespondences { actual: 2, .. })
+    ));
+    // The wrong match is in front of the camera, but much too close.
+    let mut points = [Vec3AF32::new(0.0, 0.0, 3.0); 3];
+    points[0] = Vec3AF32::new(1e-5, 0.0, 1e-3);
+    assert!(matches!(
+        run(&points, &[Vec2F32::ZERO; 3], &[T; 3], T, NOISE),
         Err(PnPError::InsufficientCorrespondences { actual: 2, .. })
     ));
     Ok(())
