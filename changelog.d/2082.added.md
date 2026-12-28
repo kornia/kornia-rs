@@ -1,0 +1,1 @@
+Expose `SO3F64` in `kornia_rs.algebra` for constructing, composing, and applying three-dimensional rotations from Python. The binding supports rotation matrices, unit quaternions, axis-angle vectors, inverse and logarithmic maps, and rejects invalid or overflowing inputs.
