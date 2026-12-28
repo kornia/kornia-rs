@@ -315,7 +315,7 @@ impl VolumeBackend {
 ///     kernel: CPU kernel, "simd" or "scalar" (identical results); unused on CUDA.
 ///     stream: A `kornia_rs.cuda.Stream` to run on the GPU; `None` runs on the CPU.
 ///         A foreign stream only picks the device; work runs on kornia's stream there.
-#[pyclass(name = "TsdfVolume")]
+#[pyclass(name = "TsdfVolume", module = "kornia_rs.k3d")]
 pub struct PyTsdfVolume {
     inner: VolumeBackend,
     /// Raycast output, reused while the view size stays the same.
@@ -511,7 +511,7 @@ impl PyTsdfVolume {
 ///     body_from_sensor: `(4, 4)` float64 sensor pose on the body (default identity).
 ///     depth_min: Nearest kept depth (metres).
 ///     depth_max: Farthest kept depth (metres).
-#[pyclass(name = "TsdfSensor", frozen)]
+#[pyclass(name = "TsdfSensor", module = "kornia_rs.k3d", frozen)]
 pub struct PyTsdfSensor(RigSensor);
 
 #[pymethods]
@@ -650,7 +650,7 @@ fn submap_id((agent, seq): (u32, u32)) -> SubmapId {
 ///     kernel: CPU kernel, "simd" or "scalar" (identical results); unused on CUDA.
 ///     stream: A `kornia_rs.cuda.Stream` to run on the GPU; `None` runs on the CPU.
 ///         A foreign stream only picks the device; work runs on kornia's stream there.
-#[pyclass(name = "SubmapTsdf")]
+#[pyclass(name = "SubmapTsdf", module = "kornia_rs.k3d")]
 pub struct PySubmapTsdf {
     inner: SubmapBackend,
 }

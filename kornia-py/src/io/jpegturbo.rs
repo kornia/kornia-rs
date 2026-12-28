@@ -6,7 +6,7 @@ use kornia_io::jpegturbo::{write_image_jpegturbo_rgb8, JpegTurboDecoder, JpegTur
 use pyo3::prelude::*;
 
 /// Hardware-accelerated JPEG decoder using libjpeg-turbo.
-#[pyclass(name = "ImageDecoder", frozen)]
+#[pyclass(name = "ImageDecoder", module = "kornia_rs.io", frozen)]
 pub struct PyImageDecoder(JpegTurboDecoder);
 
 #[pymethods]
@@ -86,7 +86,7 @@ impl PyImageDecoder {
 }
 
 /// Hardware-accelerated JPEG encoder using libjpeg-turbo.
-#[pyclass(name = "ImageEncoder", frozen)]
+#[pyclass(name = "ImageEncoder", module = "kornia_rs.io", frozen)]
 pub struct PyImageEncoder(JpegTurboEncoder);
 
 #[pymethods]

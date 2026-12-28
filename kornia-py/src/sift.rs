@@ -160,7 +160,7 @@ pub(crate) fn keypoints_to_list(kps: &[CoreKeypoint]) -> Vec<PyKeypoint> {
 ///
 /// `unsendable`: the CUDA plan holds stream and buffer handles that are not
 /// `Sync`, so an instance stays on the thread that built it.
-#[pyclass(unsendable)]
+#[pyclass(module = "kornia_rs.imgproc", unsendable)]
 pub struct Sift {
     n_features: usize,
     n_octave_layers: usize,
