@@ -818,10 +818,12 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
     /// - `domain` must match the memory domain where `data` resides.
     /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
-    /// - `data` must carry write provenance (must not be derived from a shared reference), the
-    ///   memory must be writable, and no other alias (mutable or immutable) may read or write it
-    ///   while the tensor or any of its views is alive (except as synchronized for
-    ///   [`MemoryDomain::Device`] or [`MemoryDomain::Unified`]).
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed(
         shape: [usize; N],
         data: *const T,
@@ -839,8 +841,8 @@ impl<T, const N: usize> Tensor<T, N> {
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
         // SAFETY: `len_bytes` matches `len * size_of::<T>()` without `usize` overflow (checked
-        // above); non-null, alignment, single initialized allocation within `isize::MAX`, write
-        // provenance, lifetime, domain, and exclusivity come from `# Safety`.
+        // above); non-null, alignment, single initialized allocation within `isize::MAX`,
+        // lifetime, domain, aliasing, and write-provenance rules come from `# Safety`.
         let storage = unsafe {
             TensorStorage::from_borrowed(data, len_bytes, host_alloc(), domain, keepalive)
         };
@@ -880,9 +882,12 @@ impl<T, const N: usize> Tensor<T, N> {
     /// - `data` must reside in [`MemoryDomain::Host`] memory (use [`Self::from_borrowed`] for
     ///   [`MemoryDomain::Unified`] or [`MemoryDomain::Device`] memory).
     /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
-    /// - `data` must carry write provenance (must not be derived from a shared reference), the
-    ///   memory must be writable, and no other alias (mutable or immutable) may read or write it
-    ///   while the tensor or any of its views is alive.
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed_host(
         shape: [usize; N],
         data: *const T,
@@ -920,8 +925,8 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
     /// - `domain` must match the memory domain where `data` resides.
     /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
-    /// - The memory must not be mutated through any other alias (except inside
-    ///   `core::cell::UnsafeCell`) while the tensor or any of its views is alive.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_readonly(
         shape: [usize; N],
         data: *const T,
@@ -982,8 +987,8 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   [`Self::from_borrowed_readonly`] for [`MemoryDomain::Unified`] or
     ///   [`MemoryDomain::Device`] memory).
     /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
-    /// - The memory must not be mutated through any other alias (except inside
-    ///   `core::cell::UnsafeCell`) while the tensor or any of its views is alive.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_host_readonly(
         shape: [usize; N],
         data: *const T,
