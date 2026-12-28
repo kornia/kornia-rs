@@ -21,6 +21,13 @@ mod decoder_tests;
     not(test),
     expect(dead_code, reason = "consumed by Qwen35Model in PR 2 (#1950)")
 )]
+mod deltanet;
+#[cfg(test)]
+mod deltanet_tests;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by Qwen35Model in PR 2 (#1950)")
+)]
 mod ops;
 #[cfg(test)]
 mod tests;
