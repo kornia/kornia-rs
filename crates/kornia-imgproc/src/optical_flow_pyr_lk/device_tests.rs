@@ -86,7 +86,19 @@ fn device_pyramid_separate_contexts() -> Result<(), Box<dyn std::error::Error>> 
 /// Managed images and manually supplied managed derivatives remain CPU-readable.
 #[test]
 fn unified_memory_keeps_host_tracking() -> Result<(), Box<dyn std::error::Error>> {
+    use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS;
+
     let stream = default_stream();
+    // On devices such as Jetson Orin, a kernel in another test can make CPU
+    // access to managed memory unsafe even after this stream is synchronized.
+    if stream
+        .context()
+        .attribute(CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS)?
+        == 0
+    {
+        return Ok(());
+    }
+
     let img = texture(48, 40, 0.0, 0.0)?;
     let pts = [[22.0, 22.0]];
     let shared = img.to_cuda_unified(&stream)?;
