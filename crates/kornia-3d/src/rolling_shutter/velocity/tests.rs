@@ -133,11 +133,11 @@ fn pose_at_composes_the_turn_in_the_reference_frame() {
 #[test]
 fn normal_equations_follow_the_robust_cost() {
     let problem = Problem {
-        matches: vec![Match {
+        matches: std::iter::once_with(|| Match {
             world: Vec3F64::new(0.3, -0.8, 2.5),
             image: [0.18, -0.25],
             tau: -0.7,
-        }],
+        }),
         weight: 35.0,
         still: 4.0,
     };

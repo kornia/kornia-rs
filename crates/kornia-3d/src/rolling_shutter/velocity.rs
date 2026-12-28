@@ -137,32 +137,36 @@ pub fn refine_pose_velocity(
         ));
     }
 
-    let depth_of = |m: &Match| (start * m.world).z;
-    let mut matches: Vec<Match> = (points_world.iter().zip(derotated).zip(times))
-        .map(|((&world, image), t)| Match {
-            world: world.into(),
-            image: [image.x.into(), image.y.into()],
-            tau: t - t_ref,
-        })
-        .filter(|m| {
-            depth_of(m) > 0.0 && (depth_of(m) + m.image[0] + m.image[1] + m.tau).is_finite()
-        })
-        .collect();
-    // The geometric mean: a few wrong matches change it little, however close or far.
-    let log_depth: f64 = matches.iter().map(|m| depth_of(m).ln()).sum();
-    let depth = (log_depth / matches.len() as f64).exp();
-    matches.retain(|m| depth_of(m) > NEAREST * depth);
-    enough(matches.len())?;
-
-    // The unknown is the way the camera makes in the longest `tau`, so that a step of it
-    // moves the points about as much as the same step of the pose.
-    let longest = matches.iter().fold(0.0, |t, m| f64::max(t, m.tau.abs()));
+    let rows = points_world.iter().zip(derotated).zip(times);
+    let matches = rows.map(|((&world, image), t)| Match {
+        world: world.into(),
+        image: [image.x.into(), image.y.into()],
+        tau: t - t_ref,
+    });
+    let depth_of = |m: &Match| {
+        let z = (start * m.world).z;
+        (z > 0.0 && (z + m.image[0] + m.image[1] + m.tau).is_finite()).then_some(z)
+    };
+    let depths = matches.clone().filter_map(|m| depth_of(&m));
+    let n = depths.clone().count();
+    let depth = (depths.map(f64::ln).sum::<f64>() / n.max(1) as f64).exp();
+    let keep = |m: &Match| depth_of(m).is_some_and(|z| z > NEAREST * depth);
+    let (count, longest) = matches
+        .clone()
+        .filter(keep)
+        .fold((0, 0.0), |(n, t), m| (n + 1, f64::max(t, m.tau.abs())));
+    enough(count)?;
+    // Solve for displacement over the longest offset to keep steps on the pose scale.
     let longest = if longest > 0.0 { longest } else { 1.0 };
-    matches.iter_mut().for_each(|m| m.tau /= longest);
+    // Replay the borrowed slices on each pass. Skip rechecking depth if all points passed.
+    let matches = matches.filter(|m| count == left_len || keep(m));
     let problem = Problem {
-        still: matches.len() as f64 * (STILL / (noise * depth)).powi(2),
+        still: count as f64 * (STILL / (noise * depth)).powi(2),
         weight: 1.0 / noise,
-        matches,
+        matches: matches.map(|m| Match {
+            tau: m.tau / longest,
+            ..m
+        }),
     };
     let params = LMRefineParams::new().with_cost_tolerance(1e-5);
     let (state, iterations, converged) = minimize(
@@ -206,15 +210,14 @@ fn enough(actual: usize) -> Result<(), PnPError> {
 struct Match {
     world: Vec3F64,
     image: [f64; 2],
-    /// Time from `t_ref`, over the longest one.
+    /// Time from `t_ref`, normalized by the longest offset before fitting.
     tau: f64,
 }
 
-/// Pose at `t_ref` and the way the camera makes in the longest `tau`.
+/// Reference pose and displacement over the longest row offset.
 type State = (SE3F64, Vec3F64);
 
-/// Residual of a match in units of the noise, its cost and its weight, and its point in
-/// the camera frame at `t_ref` and at its own time.
+/// Noise-scaled residual with the point at the reference and capture times.
 struct Residual {
     error: [f64; 2],
     cost: f64,
@@ -224,18 +227,17 @@ struct Residual {
     tau: f64,
 }
 
-struct Problem {
-    matches: Vec<Match>,
-    /// `1 / noise`.
+struct Problem<I> {
+    matches: I,
     weight: f64,
-    /// Weight of a camera that stands still, for all matches together ([`STILL`]).
+    /// Total quadratic weight of the zero-motion prior.
     still: f64,
 }
 
-impl Problem {
+impl<I: Iterator<Item = Match> + Clone> Problem<I> {
     fn residuals<'a>(&'a self, (pose, way): &'a State) -> impl Iterator<Item = Residual> + 'a {
         let lost = (LOST * self.weight).powi(2);
-        self.matches.iter().map(move |m| {
+        self.matches.clone().map(move |m| {
             let at_ref = *pose * m.world;
             let seen = at_ref - *way * m.tau;
             let error = [
