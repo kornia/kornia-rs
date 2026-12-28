@@ -15,8 +15,10 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599 | not recorded | 0.70 median (clocks locked) |
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
-| `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.022 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
+| `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
+| `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 0.300 (4 px/thread, before #2083), 0.517, 0.687 | not recorded | new op, no kernel on main |
 | `vertical_flip_u8` (1, 3, 4 channels) | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.288, 0.384 | 1.55, 2.80, 3.52 (16 threads) | new op, no kernel on main |
+| `vertical_flip_u8` (1, 3, 4 channels) | sm_87 (Orin), PTX sm_75 | yes | 0.179, 0.520, 0.692 | not recorded | new op, no kernel on main |
 | `adjust_brightness_f32` | sm_87 (Orin), PTX sm_75 | yes | 0.891-0.894 | 1.57-1.61 (6 threads) | new op, no kernel on main |
 | `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.101, 0.445, 0.532 | not recorded | 0.97, 1.00, 1.00 median (unlocked) |
 
@@ -344,24 +346,24 @@ thread goes byte by byte over 4 pixels one block stride apart.
 
 ## `horizontal_flip_u8_c1`, `_c3` and `_c4`
 
-Mirror each row of a u8 image, 4 px/thread in blocks of 32x4. When both buffers are 4-byte
-aligned (and, for 1 and 3 channels, the width is a multiple of 4), a thread copies one word,
-three words or one word per pixel, else bytes. Its pixels are adjacent in the 1- and 3-channel
-word paths and one block stride apart elsewhere. New op: the NVRTC fallback, 1 px/thread, is
-new too.
+Mirror each row of a u8 image in blocks of 32x4 threads, 8 px/thread with 1 channel and 4 with 3
+or 4. When both buffers are 4-byte aligned (and, for 1 and 3 channels, the width is a multiple of
+4), a thread copies two words, three words or one word per pixel, else bytes. The words of the
+3-channel path are adjacent; elsewhere, what a thread copies is one block stride apart. New op: the
+NVRTC fallback is new too. It copies the same units with 1 channel, and 1 px/thread with 3 or 4.
 
-- **Codegen:** `ptxas -v -arch=sm_87`: 26, 36 and 40 registers, 0 bytes stack, 0 spills.
+- **Codegen:** `ptxas -v -arch=sm_87`: 36, 36 and 40 registers, 0 bytes stack, 0 spills.
 - **Against NPP 12.4.1** (`nppiMirror_8u_C{1,3,4}R_Ctx`; RTX 4050 Laptop, driver 581.57, WSL2,
   clocks unlocked): one process launches `kernels.ptx` with the launcher's grid and NPP in turn
   on the same buffers, and compares their outputs. 100 launches between CUDA events, best of 5
   rounds, median of 9 cycles, ms, kornia / NPP; the script is in #2018. With 1 pair of buffers,
   images that fit stay in the L2 cache; with 8 pairs in turn, the data comes from memory (12 to
-  24 pairs take as long):
+  24 pairs take as long). The 1-channel rows are medians of four runs of 2026-12-28:
 
   | Channels | Pairs | 1920x1080 | 1918x1080 | 3840x2160 |
   |---:|---:|---:|---:|---:|
-  | 1 | 1 | 0.0101 / 0.0221 | 0.0099 / 0.0210 | 0.0224 / 0.0756 |
-  | 1 | 8 | 0.0223 / 0.0359 | 0.0218 / 0.0364 | 0.0955 / 0.1386 |
+  | 1 | 1 | 0.0081 / 0.0205 | 0.0103 / 0.0210 | 0.0166 / 0.0755 |
+  | 1 | 8 | 0.0222 / 0.0360 | 0.0224 / 0.0365 | 0.0959 / 0.1388 |
   | 3 | 1 | 0.0122 / 0.0265 | 0.0232 / 0.0297 | 0.2869 / 0.2784 |
   | 3 | 8 | 0.0714 / 0.0727 | 0.0694 / 0.0716 | 0.2873 / 0.2781 |
   | 4 | 1 | 0.0165 / 0.0218 | 0.0180 / 0.0240 | 0.3849 / 0.3745 |
@@ -370,6 +372,17 @@ new too.
   From memory, these kernels move 172-190 GB/s of a 192 GB/s peak at every size. Copies with
   1 px/thread were up to 6% faster there with 3 and 4 channels, but took 1.2 to 3.5 times as
   long from the cache.
+- **8 instead of 4 px/thread with 1 channel** (#2083), same method and GPU, 1080p and 4K: 0.71 to
+  0.89 times as long from the cache if the width is a multiple of 4, else 0.94 to 1.01 times. From
+  memory, which 4 px/thread already used fully, 0.99 to 1.03 times.
+- **Jetson Orin** (`sm_87`, MAXN_SUPER, clocks not locked, main at `9efdb1c0`): 4K GPU time, median
+  of three runs of `bench_cuda_oxide`. With 1 channel, `horizontal_flip` still moved 4 px/thread:
+
+  | Channels | `horizontal_flip`, ms | GB/s | `vertical_flip`, ms | GB/s |
+  |---:|---:|---:|---:|---:|
+  | 1 | 0.300 | 55 | 0.179 | 93 |
+  | 3 | 0.517 | 96 | 0.520 | 96 |
+  | 4 | 0.687 | 97 | 0.692 | 96 |
 - `bench_cuda_oxide` agrees where memory is the limit: fastest cycle 0.288 and 0.385 ms at 4K
   with 3 and 4 channels. Its other GPU times are not quoted: this GPU clocks down while the CPU
   arm runs and takes 0.2-0.4 s to recover, longer than a GPU arm.
