@@ -500,6 +500,20 @@ def test_so3_matrix_quaternion_composition_and_vector():
     )
 
 
+def test_so3_from_quaternion_normalizes_accepted_drift():
+    QuatF64 = kornia_rs.algebra.QuatF64
+    SO3F64 = kornia_rs.algebra.SO3F64
+    Vec3F64 = kornia_rs.algebra.Vec3F64
+
+    q = QuatF64.from_xyzw(0.0, 0.0, 0.0, 1.0 + 5e-7)
+    vector = Vec3F64(1.0, -2.0, 3.0)
+    for candidate in (q, q @ q):
+        rotated = SO3F64.from_quaternion(candidate) @ vector
+        np.testing.assert_allclose(
+            rotated.as_numpy(), vector.as_numpy(), rtol=0, atol=1e-12
+        )
+
+
 @pytest.mark.parametrize(
     "matrix",
     [

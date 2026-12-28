@@ -376,13 +376,23 @@ impl PySO3F64 {
     }
 
     /// Args:
-    ///     quaternion: A finite unit `QuatF64` rotation.
+    ///     quaternion: A `QuatF64` that may have norm drift from composition.
     ///
     /// Returns:
-    ///     The same rotation as the quaternion.
+    ///     The rotation represented by the quaternion, normalized to unit length.
+    ///
+    /// Raises:
+    ///     ValueError: The quaternion is zero or not finite.
     #[staticmethod]
-    fn from_quaternion(quaternion: &PyQuatF64) -> Self {
-        Self(SO3F64::from_quaternion(quaternion.0))
+    fn from_quaternion(quaternion: &PyQuatF64) -> PyResult<Self> {
+        let q = quaternion.0;
+        let length = q.length();
+        if !q.is_finite() || !length.is_finite() || length == 0.0 {
+            return Err(PyValueError::new_err(
+                "expected a finite nonzero quaternion",
+            ));
+        }
+        Ok(Self(SO3F64::from_quaternion(q.normalize())))
     }
 
     /// Build a rotation from an axis-angle vector in radians.
