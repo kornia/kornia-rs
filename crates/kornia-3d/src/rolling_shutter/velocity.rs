@@ -1,9 +1,6 @@
-//! Pose together with the velocity of the camera during the readout.
-//!
-//! With the pose `(R, t)` at `t_ref` (world to camera) and the velocity `v` of the
-//! camera centre in the camera frame, constant over the readout, the camera at
-//! `t_ref + tau` sees the world point `X` along `R X + t - v tau`, up to the
-//! rotation that de-rotation took out.
+//! After de-rotation, a point `X` at `t_ref + tau` projects along `R X + t - v tau`.
+//! The world-to-camera pose `(R, t)` and constant centre velocity `v` use the
+//! reference camera frame.
 
 use crate::pnp::{
     minimize, pinhole_point_jacobian, pose_jacobian_rows, LMRefineParams, PnPError, PnPResult,
@@ -16,20 +13,15 @@ use kornia_algebra::{
 #[cfg(test)]
 mod tests;
 
-/// Multiplier on the zero-motion residual per match. The quadratic penalty uses its square.
-///
-/// The errors of a map and of a calibration are shared by many matches. With little
-/// depth in view they look like a velocity, and the more matches agree on it, the
-/// surer it seems. A term per match keeps up with that; one term per frame does not.
+/// Scale the zero-motion residual per match so that adding matches with a shared
+/// map or calibration error does not dilute the quadratic penalty.
 const STILL: f64 = 0.04;
 
-/// A match counts nothing while its projection is further than this from its image
-/// point, on the `z = 1` plane, or its point is behind the camera. Otherwise one wrong
-/// match just ahead of the camera, whose residual has no bound, could block the solver.
+/// Cap the residual on the `z = 1` plane so a point crossing the camera plane
+/// cannot block a step. Capped and behind-camera points have zero weight.
 const LOST: f64 = 1.0;
 
-/// Matches closer than this fraction of the typical depth are left out: a step of the
-/// camera moves them so far in the image that a few wrong ones outweigh all others.
+/// Reject points below this fraction of typical depth to limit their leverage.
 const NEAREST: f64 = 0.05;
 
 /// Pose and velocity of a camera, from [`refine_pose_velocity`].
@@ -45,14 +37,9 @@ pub struct PoseVelocity {
 }
 
 impl PoseVelocity {
-    /// Camera-to-world pose at a time near `t_ref`. The centre moves at the fitted
-    /// velocity in the reference camera frame. The callback supplies the relative turn.
-    ///
-    /// # Arguments
-    ///
-    /// * `t` - Time in seconds, in the clock of `t_ref`.
-    /// * `rotation_at` - The orientation over time that
-    ///   [`derotate_normalized`](super::derotate_normalized) took.
+    /// Camera-to-world pose at time `t` in seconds near `t_ref`, assuming constant
+    /// centre velocity in the reference camera frame. Pass the same orientation
+    /// function used for [`derotate_normalized`](super::derotate_normalized).
     pub fn pose_at(&self, t: f64, rotation_at: impl Fn(f64) -> SO3F64) -> SE3F64 {
         let rotation = SO3F64::from_matrix(&self.pose.rotation.into());
         let camera_from_world = SE3F64::new(rotation, self.pose.translation.into());
@@ -61,19 +48,15 @@ impl PoseVelocity {
     }
 }
 
-/// Refines the pose of a frame whose points were moved to `t_ref` by
-/// [`derotate_normalized`](super::derotate_normalized), together with the velocity of
-/// the camera during the readout.
+/// Fits pose and linear velocity after [`derotate_normalized`](super::derotate_normalized).
 ///
-/// De-rotation leaves in the points what the translation of the camera did between
-/// `t_ref` and their rows. Near points move more than far ones. With little variation in
-/// depth the matches constrain velocity weakly. A prior per match penalizes image motion
-/// from translation, pulling the velocity toward zero and the pose toward the de-rotated
-/// estimate. If every match was captured at `t_ref`, the velocity is zero.
+/// Translation moves near points more than distant ones. When depth varies little,
+/// velocity is weakly constrained. A per-match prior on image motion pulls velocity
+/// toward zero and the pose toward the de-rotated estimate. If all capture times
+/// equal `t_ref`, velocity is zero.
 ///
-/// Give it all matches, not only the inliers of the RANSAC that found the start pose:
-/// the RANSAC held the camera still, so it also drops correct matches that moved. A
-/// Cauchy kernel takes care of the wrong ones.
+/// Pass all matches. RANSAC can discard correct matches displaced by translation.
+/// A Cauchy kernel limits the influence of outliers.
 ///
 /// # Arguments
 ///
