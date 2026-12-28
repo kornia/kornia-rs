@@ -40,9 +40,8 @@ static FLIP_BYTES_SRC: &str = r#"
 template <typename T>
 __device__ __forceinline__ T reverse_bytes(T unit)
 {
-    T reversed = 0;
-    for (int i = 0; i < sizeof(T); ++i) reversed = reversed << 8 | (unit >> 8 * i & 0xFF);
-    return reversed;
+    // The reversed bytes of a narrower T end up at the top of the word.
+    return (T)(__byte_perm(unit, 0u, 0x0123u) >> (32 - 8 * sizeof(T)));
 }
 
 template <typename T, int N, bool MIRROR>

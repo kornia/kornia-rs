@@ -356,14 +356,15 @@ NVRTC fallback is new too. It copies the same units with 1 channel, and 1 px/thr
 - **Against NPP 12.4.1** (`nppiMirror_8u_C{1,3,4}R_Ctx`; RTX 4050 Laptop, driver 581.57, WSL2,
   clocks unlocked): one process launches `kernels.ptx` with the launcher's grid and NPP in turn
   on the same buffers, and compares their outputs. 100 launches between CUDA events, best of 5
-  rounds, median of 9 cycles, ms, kornia / NPP; the script is in #2018. With 1 pair of buffers,
-  images that fit stay in the L2 cache; with 8 pairs in turn, the data comes from memory (12 to
-  24 pairs take as long). The 1-channel rows are medians of four runs of 2026-12-28:
+  rounds, median of 9 cycles, ms, kornia / NPP; the script is in #2018, for the 1-channel rows in
+  the pull request for #2083. With 1 pair of buffers, images that fit stay in the L2 cache; with 8
+  pairs in turn, the data comes from memory (12 to 24 pairs take as long). The 1-channel rows are
+  medians of four runs of 2026-12-28:
 
   | Channels | Pairs | 1920x1080 | 1918x1080 | 3840x2160 |
   |---:|---:|---:|---:|---:|
-  | 1 | 1 | 0.0081 / 0.0205 | 0.0103 / 0.0210 | 0.0166 / 0.0755 |
-  | 1 | 8 | 0.0222 / 0.0360 | 0.0224 / 0.0365 | 0.0959 / 0.1388 |
+  | 1 | 1 | 0.0084 / 0.0214 | 0.0106 / 0.0210 | 0.0168 / 0.0756 |
+  | 1 | 8 | 0.0219 / 0.0360 | 0.0225 / 0.0365 | 0.0959 / 0.1385 |
   | 3 | 1 | 0.0122 / 0.0265 | 0.0232 / 0.0297 | 0.2869 / 0.2784 |
   | 3 | 8 | 0.0714 / 0.0727 | 0.0694 / 0.0716 | 0.2873 / 0.2781 |
   | 4 | 1 | 0.0165 / 0.0218 | 0.0180 / 0.0240 | 0.3849 / 0.3745 |
@@ -372,9 +373,10 @@ NVRTC fallback is new too. It copies the same units with 1 channel, and 1 px/thr
   From memory, these kernels move 172-190 GB/s of a 192 GB/s peak at every size. Copies with
   1 px/thread were up to 6% faster there with 3 and 4 channels, but took 1.2 to 3.5 times as
   long from the cache.
-- **8 instead of 4 px/thread with 1 channel** (#2083), same method and GPU, 1080p and 4K: 0.71 to
-  0.89 times as long from the cache if the width is a multiple of 4, else 0.94 to 1.01 times. From
-  memory, which 4 px/thread already used fully, 0.99 to 1.03 times.
+- **8 instead of 4 px/thread with 1 channel** (#2083), same method and GPU, 1080p and 4K: 0.75 to
+  0.87 times as long from the cache if the width is a multiple of 4, else 0.96 to 1.00 times. From
+  memory, which 4 px/thread already used fully, as long if the rows start on a 128-byte line, else
+  up to 1.04 times.
 - **Jetson Orin** (`sm_87`, MAXN_SUPER, clocks not locked, main at `9efdb1c0`): 4K GPU time, median
   of three runs of `bench_cuda_oxide`. With 1 channel, `horizontal_flip` still moved 4 px/thread:
 
