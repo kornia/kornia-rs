@@ -10,9 +10,8 @@
 //!   out-of-bounds coordinates per pixel with the same index functions
 //!   (`PaddingMode::map_index` — replicate / reflect / reflect101 / wrap)
 //!   or substitutes the per-channel constant;
-//! - empty-kernel corner: the CPU dilate starts its max at `T::default()`
-//!   and erode's `unwrap_or_default()` yields 0 when no tap is active — the
-//!   kernel writes 0 for zero taps, and dilate folds 0 into its max.
+//! - empty element: refused before anything is written, as by the CPU ops (a
+//!   min/max over no taps has no value).
 //!
 //! # Per-structuring-element kernel specialization
 //!
@@ -91,6 +90,17 @@ const MORPH_MAX_OFFSET: i32 = 1 << 15;
 /// a loop. Fully unrolled, a 1×1024 box took ~10 s in NVRTC alone (`sm_75`).
 const SEP_MAX_UNROLLED: usize = 65;
 
+/// Refuses a tap list that is not one or more `(dy, dx)` pairs: over no taps
+/// there is no minimum or maximum to write.
+fn check_taps(taps: &[i32]) -> Result<(), CudaMorphologyError> {
+    if taps.is_empty() || !taps.len().is_multiple_of(2) {
+        return Err(CudaMorphologyError::Cuda(
+            "taps must be one or more (dy, dx) pairs".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses a tap offset that could overflow the generated kernels' `int`
 /// arithmetic on a `width` x `height` image.
 ///
@@ -137,7 +147,6 @@ __device__ __forceinline__ int map_index(int i, int len, int mode) {
 
 /// Generate the specialized source for one structuring element + op.
 fn morph_source(taps: &[i32], op: MorphOp, channels: u32) -> String {
-    let ntaps = taps.len() / 2;
     let (mut min_dy, mut max_dy, mut min_dx, mut max_dx) = (0i32, 0i32, 0i32, 0i32);
     let mut tap_lits = String::new();
     for (i, pair) in taps.chunks_exact(2).enumerate() {
@@ -156,26 +165,6 @@ fn morph_source(taps: &[i32], op: MorphOp, channels: u32) -> String {
         MorphOp::Dilate => ("0u", "max"),
         MorphOp::Erode => ("255u", "min"),
     };
-    // Zero-tap corner: both CPU ops default to 0 — emit a memset-style body.
-    if ntaps == 0 {
-        return r#"
-extern "C" __global__ void morphology_u8(
-    const unsigned char* __restrict__ src,
-    unsigned char* __restrict__       dst,
-    const unsigned char* __restrict__ constant_value,
-    int width, int height, unsigned int channels, int border
-) {
-    unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= (unsigned int)width || y >= (unsigned int)height) return;
-    size_t d = ((size_t)y * width + x) * CHN;
-    #pragma unroll
-    for (unsigned int ch = 0; ch < CHN; ++ch) dst[d + ch] = 0;
-}
-"#
-        .replace("CHN", &format!("{channels}u"))
-        .to_string();
-    }
 
     // Straight-line per-tap stanzas with literal offsets: the compiler folds
     // `dy*width + dx` into per-tap address math and every load issues
@@ -501,8 +490,8 @@ fn is_full_box(taps: &[i32], (dy_lo, dy_hi, dx_lo, dx_hi): (i32, i32, i32, i32))
 ///
 /// [`CudaMorphologyError::SliceTooSmall`] if `src` or `dst` holds fewer than
 /// `width * height * channels` bytes. [`CudaMorphologyError::Cuda`] for a zero
-/// image side or block dimension, an odd `taps` length, a tap offset beyond
-/// 32768 pixels (fewer on an image side near 2^31), a short
+/// image side or block dimension, an empty or odd-length `taps`, a tap offset
+/// beyond 32768 pixels (fewer on an image side near 2^31), a short
 /// `constant_value`, more than [`MORPH_MAX_TAPS`] taps outside the separable
 /// path, or a compile, allocation or launch failure.
 #[allow(clippy::too_many_arguments)]
@@ -537,11 +526,7 @@ pub fn launch_morphology_u8_cuda(
             need,
         });
     }
-    if !taps.len().is_multiple_of(2) {
-        return Err(CudaMorphologyError::Cuda(
-            "taps must be (dy, dx) pairs".into(),
-        ));
-    }
+    check_taps(taps)?;
     check_offsets(taps, width, height)?;
     if constant_value.len() < channels as usize {
         return Err(CudaMorphologyError::Cuda(
@@ -553,7 +538,7 @@ pub fn launch_morphology_u8_cuda(
     // path: max/min are associative, so row-fold + column-fold is EXACTLY
     // the 2D fold (byte-exact; borders map per axis, matching the direct
     // kernel for every padding mode).
-    if channels == 1 && !taps.is_empty() {
+    if channels == 1 {
         let mut ext = (i32::MAX, i32::MIN, i32::MAX, i32::MIN); // dy_lo, dy_hi, dx_lo, dx_hi
         for pair in taps.chunks_exact(2) {
             ext.0 = ext.0.min(pair[0]);
@@ -636,8 +621,8 @@ pub fn launch_morphology_u8_cuda(
 
     // Single-channel images take the 4-pixel-per-thread vector kernel
     // (same tap multiset per byte lane via __vmaxu4/__vminu4 — byte-exact);
-    // multi-channel and zero-tap elements use the scalar kernel.
-    let vectorized = channels == 1 && !taps.is_empty();
+    // multi-channel images use the scalar kernel.
+    let vectorized = channels == 1;
     let fn_name = if vectorized {
         "morphology_u8_c1v4"
     } else {

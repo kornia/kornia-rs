@@ -1,6 +1,6 @@
 use super::{
-    check_offsets, is_full_box, launch_morphology_u8_cuda, morph_sep_src, MorphBorder, MorphOp,
-    MORPH_MAX_OFFSET, SEP_MAX_UNROLLED,
+    check_offsets, check_taps, is_full_box, launch_morphology_u8_cuda, morph_sep_src, MorphBorder,
+    MorphOp, MORPH_MAX_OFFSET, SEP_MAX_UNROLLED,
 };
 use crate::cuda::color::test_utils::{default_stream, pattern_u8};
 use cudarc::driver::{CudaContext, CudaStream};
@@ -105,6 +105,47 @@ fn cached_kernels_are_per_device() {
         let stream = ctx.default_stream();
         assert_matches_host(&ctx, &stream, (32, 16), &row, MorphOp::Dilate);
         assert_matches_host(&ctx, &stream, (32, 16), &column, MorphOp::Dilate);
+    }
+}
+
+#[test]
+fn taps_must_be_one_or_more_pairs() {
+    assert!(check_taps(&[]).is_err());
+    assert!(check_taps(&[0]).is_err());
+    assert!(check_taps(&[0, 0, 1]).is_err());
+    assert!(check_taps(&[0, 0]).is_ok());
+}
+
+/// Without taps the launcher returns an error and leaves `dst` alone, for
+/// both the one-channel and the multi-channel kernel.
+#[test]
+fn launch_without_taps_errors_and_keeps_dst() {
+    let stream = default_stream();
+    let (w, h) = (8, 6);
+    for channels in [1, 3] {
+        let n = w * h * channels;
+        let d_src = stream.clone_htod(&pattern_u8(n)).unwrap();
+        let cval = stream.clone_htod(&vec![9u8; channels]).unwrap();
+        let mut d_dst = stream.clone_htod(&vec![7u8; n]).unwrap();
+        for op in [MorphOp::Dilate, MorphOp::Erode] {
+            let result = launch_morphology_u8_cuda(
+                stream.context(),
+                &stream,
+                &d_src,
+                &mut d_dst,
+                w as u32,
+                h as u32,
+                channels as u32,
+                &[],
+                &cval,
+                op,
+                MorphBorder::Constant,
+                None,
+            );
+            assert!(result.is_err(), "C={channels} {op:?}");
+        }
+        stream.synchronize().unwrap();
+        assert_eq!(stream.clone_dtoh(&d_dst).unwrap(), vec![7u8; n]);
     }
 }
 

@@ -1,0 +1,1 @@
+`morphology::Kernel::try_new` is the checked form of `Kernel::new`: it returns `ImageError::InvalidKernelLength` for a zero side or if `width * height` exceeds `isize::MAX`, so a bad size is reported when the kernel is built.

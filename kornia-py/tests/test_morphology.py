@@ -53,6 +53,24 @@ def test_bad_kernel_and_border_raise():
         imgproc.dilate(a, border="void")
 
 
+@pytest.mark.parametrize("op", ["dilate", "erode"])
+@pytest.mark.parametrize(
+    "kernel, size",
+    [
+        ("box", (0, 0)),
+        ("cross", (0, 0)),
+        ("ellipse", (0, 3)),
+        ("ellipse", (3, 0)),
+        # The product does not fit in the 64-bit size of a kernel.
+        ("box", (2**32, 2**32)),
+    ],
+)
+def test_empty_or_oversized_kernel_raises(op, kernel, size):
+    a = np.full((16, 16, 3), 200, dtype=np.uint8)
+    with pytest.raises(ValueError, match="kernel length"):
+        getattr(imgproc, op)(a, kernel=kernel, size=size)
+
+
 _CV2_BORDERS = {
     "constant": "BORDER_CONSTANT",
     "replicate": "BORDER_REPLICATE",

@@ -23,6 +23,8 @@ use kornia_image::{Image, ImageError, ImageSize};
 ///
 /// # Errors
 ///
+/// * [`ImageError::InvalidKernelLength`] if `kernel` is empty (it has a zero
+///   side). `dst` is not modified.
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
 /// * [`ImageError::MixedResidency`] if one image is on the host and the other on
 ///   a CUDA device.
@@ -37,6 +39,8 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    kernel.check_not_empty()?;
+
     // Device-resident operands route to the CUDA u8 kernel (bit-identical
     // output — min/max over the same tap multiset). Non-u8 device pairs and
     // mixed host/device pairs are typed errors; the CPU path below must
@@ -140,6 +144,8 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Errors
 ///
+/// * [`ImageError::InvalidKernelLength`] if `kernel` is empty (it has a zero
+///   side). `dst` is not modified.
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
 /// * [`ImageError::MixedResidency`] if one image is on the host and the other on
 ///   a CUDA device.
@@ -154,6 +160,8 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    kernel.check_not_empty()?;
+
     // See `dilate` — same device routing, min instead of max.
     #[cfg(feature = "cuda")]
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
@@ -259,6 +267,8 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Errors
 ///
+/// * [`ImageError::InvalidKernelLength`] if `kernel` is empty (it has a zero
+///   side). `dst` is not modified.
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
 /// * [`ImageError::MixedResidency`] if one image is on the host and the other on
 ///   a CUDA device.
@@ -273,6 +283,8 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    kernel.check_not_empty()?;
+
     // See `dilate` — same device routing; the temporary below is host memory.
     #[cfg(feature = "cuda")]
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
@@ -313,6 +325,8 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
 ///
 /// # Errors
 ///
+/// * [`ImageError::InvalidKernelLength`] if `kernel` is empty (it has a zero
+///   side). `dst` is not modified.
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
 /// * [`ImageError::MixedResidency`] if one image is on the host and the other on
 ///   a CUDA device.
@@ -327,6 +341,8 @@ pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
     padding_mode: PaddingMode,
     constant_value: [T; C],
 ) -> Result<(), ImageError> {
+    kernel.check_not_empty()?;
+
     // See `dilate` — same device routing; the temporary below is host memory.
     #[cfg(feature = "cuda")]
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
@@ -432,6 +448,64 @@ mod tests {
             height: 5,
         });
         assert!(kernel.data().is_empty());
+    }
+
+    /// An empty element is an error on every op and pixel type path (`u8` boxes
+    /// have their own), and `dst` keeps its content instead of turning zero.
+    #[test]
+    fn empty_kernel_is_an_error_and_keeps_dst() -> Result<(), ImageError> {
+        fn check<T: Copy + Default + Send + Sync + Ord + std::fmt::Debug + 'static>(
+            src_value: T,
+            dst_value: T,
+        ) -> Result<(), ImageError> {
+            let size = ImageSize {
+                width: 5,
+                height: 4,
+            };
+            let src = Image::<T, 2>::from_size_val(size, src_value)?;
+            let mut dst = Image::<T, 2>::from_size_val(size, dst_value)?;
+            let shapes = [
+                KernelShape::Box { size: 0 },
+                KernelShape::Cross { size: 0 },
+                KernelShape::Ellipse {
+                    width: 3,
+                    height: 0,
+                },
+                KernelShape::Ellipse {
+                    width: 0,
+                    height: 3,
+                },
+            ];
+            for shape in shapes {
+                let kernel = Kernel::new(shape.clone());
+                let sides = (kernel.width(), kernel.height());
+                for (name, op) in [
+                    ("dilate", dilate as fn(&_, &mut _, &_, _, _) -> _),
+                    ("erode", erode),
+                    ("open", open),
+                    ("close", close),
+                ] {
+                    let result = op(
+                        &src,
+                        &mut dst,
+                        &kernel,
+                        PaddingMode::Replicate,
+                        [src_value; 2],
+                    );
+                    assert!(
+                        matches!(result, Err(ImageError::InvalidKernelLength(w, h)) if (w, h) == sides),
+                        "{name} {shape:?}: got {result:?}"
+                    );
+                    assert!(
+                        dst.as_slice().iter().all(|v| *v == dst_value),
+                        "{name} {shape:?}: dst changed"
+                    );
+                }
+            }
+            Ok(())
+        }
+        check(200u8, 7)?;
+        check(-200i16, 7)
     }
 
     /// Dilating one bright pixel must draw the kernel centred on that pixel
