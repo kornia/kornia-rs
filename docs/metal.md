@@ -93,7 +93,13 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
    [`resize`](../crates/kornia-imgproc/src/resize/mod.rs#L137) and
    [`warp_affine`](../crates/kornia-imgproc/src/warp/affine.rs#L161) call
    `cuda::dispatch::pair_residency` directly without `try_device!`.
-   Leave CUDA lines untouched. The following call comes from the
+   For the RS03 pilot, follow [`resize_fast_u8`](../crates/kornia-imgproc/src/resize/mod.rs#L268)
+   to [`resize_fast_u8_aa`](../crates/kornia-imgproc/src/resize/mod.rs#L377).
+   Its Metal branch runs before the CUDA check. With nonempty input and output,
+   the Metal launcher admits packed RGB bilinear resize and calls
+   [`resize_u8_path`](../crates/kornia-imgproc/src/resize/mod.rs#L311) to select
+   generic bilinear or one of the exact 2× paths. Leave CUDA lines untouched.
+   The following call comes from the
    [`u8` grayscale entry point](../crates/kornia-imgproc/src/color/gray/mod.rs).
 
    ```rust
@@ -126,8 +132,21 @@ Call `gray_from_rgb` or `gray_from_rgb_u8` directly on the images.
 
    `MetalContext` has no public `PartialEq` or `same_context`. Let
    `MetalKernel::dispatch_1d` check every buffer against the kernel's context.
-   It rejects foreign buffers even when `threads == 0`, so do not return early
-   for empty images.
+   It rejects foreign buffers even when `threads == 0`. For resize, an empty
+   destination skips tap construction and dimension narrowing. Check both packed
+   layouts and call `dispatch_1d` with zero threads and placeholder parameters.
+   It validates context identity before any command buffer is created. An empty
+   source with a nonempty destination goes through
+   `resize_u8_path` to get the host size error before narrowing unused extents.
+
+   The [resize launcher](../crates/kornia-imgproc/src/metal/resize/resize_fast_u8.rs)
+   obtains generic bilinear taps from the CPU's `bilinear_axis_lut`. Pack one
+   pair of `u32` values per destination coordinate (source offset, Q14 weight of
+   the second tap), all x pairs followed by all y pairs. Upload the table with
+   `Tensor::to_metal` and bind it at buffer index 3. The command buffer retains the
+   Metal
+   allocation through execution, so the local table tensor can drop after
+   submission. Exact 2× paths use an unused inline placeholder at that index.
 5. **Add a parity test** under `crates/kornia-imgproc/tests/`, following
    [`metal_gray.rs`](../crates/kornia-imgproc/tests/metal_gray.rs). Start the file
    with `#![cfg(all(feature = "metal", target_vendor = "apple"))]`. Call the
@@ -201,3 +220,21 @@ The supplemental Linux check found zero added normal dependencies with `--featur
 2. Report one end-to-end zero-copy measurement from a real M-series Mac.
 3. The third pilot PR touches no shared file.
 4. Someone who did not write the plumbing can implement a kernel using this recipe alone.
+
+### G2 timing on Apple M4
+
+For individual pilot operations, put the measured timings and timing boundaries
+in the PR description. For the end-to-end G2 measurement, post the result on
+[#1586](https://github.com/kornia/kornia-rs/issues/1586). Time the resident chain
+through the final synchronized CPU view, including per-call coefficient
+construction and upload. Warm up the pipeline outside the timed samples.
+
+[One release run on Apple M4](https://github.com/kornia/kornia-rs/issues/1586#issuecomment-8133811745)
+used commit `b345e3b6` and 31 alternating CPU and Metal sample pairs after four
+warmup pairs. It resized 1920×1080 RGB to 1280×720 with bilinear interpolation,
+converted to grayscale and read the result on the CPU. The Metal input used
+`from_metal_nocopy`. Both kernels ran on one queue with a resident intermediate
+image. One final `metal_host_view` synchronized and borrowed the output. The final pixels
+matched the CPU output byte for byte. Median latency was 0.682458 ms on CPU and
+1.348959 ms on Metal: 1.98× slower than CPU for this workload. Metal remains
+at the pilot scope.
