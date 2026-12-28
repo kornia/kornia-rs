@@ -5,7 +5,7 @@ use kornia_image::{Image, ImageError};
 #[cfg(feature = "rayon")]
 use crate::parallel::prelude::*;
 
-use super::common::nearest_sample_u8;
+use super::common::{nearest_sample_u8, round_to_index};
 use super::kernels::process_affine_span;
 use crate::interpolation::{validate_interpolation, InterpolationMode};
 use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
@@ -286,8 +286,8 @@ pub fn warp_affine<const C: usize>(
                             for (dst_pixel, (&tx, &ty)) in pixels.zip(steps) {
                                 let sx = tx + sx0;
                                 let sy = ty + sy0;
-                                let xi = sx.round().clamp(0.0, src_w_f - 1.0) as usize;
-                                let yi = sy.round().clamp(0.0, src_h_f - 1.0) as usize;
+                                let xi = round_to_index(sx, src_w);
+                                let yi = round_to_index(sy, src_h);
                                 dst_pixel.copy_from_slice(&src_slice[(yi * src_w + xi) * C..][..C]);
                             }
                         }
