@@ -7,7 +7,7 @@ use pyo3::{exceptions::PyException, prelude::*, PyResult};
 
 use crate::image::{numpy_as_image, PyImage, PyImageSize};
 
-#[pyclass(name = "DecodeTagsConfig")]
+#[pyclass(name = "DecodeTagsConfig", module = "kornia_rs.apriltag")]
 pub struct PyDecodeTagsConfig(DecodeTagsConfig);
 
 #[pymethods]
@@ -169,7 +169,14 @@ impl PyDecodeTagsConfig {
     }
 }
 
-#[pyclass(name = "FitQuadConfig", eq, get_all, set_all, from_py_object)]
+#[pyclass(
+    name = "FitQuadConfig",
+    module = "kornia_rs.apriltag",
+    eq,
+    get_all,
+    set_all,
+    from_py_object
+)]
 #[derive(Default, PartialEq, Clone)]
 pub struct PyFitQuadConfig {
     pub cos_critical_rad: f32,
@@ -196,7 +203,7 @@ impl PyFitQuadConfig {
     }
 }
 
-#[pyclass(name = "AprilTagDecoder")]
+#[pyclass(name = "AprilTagDecoder", module = "kornia_rs.apriltag")]
 /// AprilTag detector for identifying and decoding AprilTags in images.
 ///
 /// The decoder is stateful and maintains internal buffers for performance.
@@ -246,7 +253,14 @@ impl PyAprilTagDecoder {
     }
 }
 
-#[pyclass(name = "ApriltagDetection", eq, get_all, set_all, from_py_object)]
+#[pyclass(
+    name = "ApriltagDetection",
+    module = "kornia_rs.apriltag",
+    eq,
+    get_all,
+    set_all,
+    from_py_object
+)]
 #[derive(PartialEq, Clone)]
 pub struct PyApriltagDetection {
     pub tag_family_kind: family::PyTagFamilyKind,
@@ -376,7 +390,14 @@ impl From<Detection> for PyApriltagDetection {
     }
 }
 
-#[pyclass(name = "Quad", eq, get_all, set_all, from_py_object)]
+#[pyclass(
+    name = "Quad",
+    module = "kornia_rs.apriltag",
+    eq,
+    get_all,
+    set_all,
+    from_py_object
+)]
 #[derive(PartialEq, Clone)]
 pub struct PyQuad {
     pub corners: [(f32, f32); 4],
@@ -412,7 +433,7 @@ impl From<Quad> for PyQuad {
 }
 
 /// 3D pose estimate for an AprilTag.
-#[pyclass(name = "TagPose", frozen, get_all)]
+#[pyclass(name = "TagPose", module = "kornia_rs.apriltag", frozen, get_all)]
 #[derive(Clone)]
 pub struct PyTagPose {
     /// 3×3 rotation matrix (world-to-camera, row-major), flattened to 9 elements.
@@ -451,7 +472,12 @@ pub mod family {
     use pyo3::{exceptions::PyException, prelude::*, Py, PyResult};
     use std::sync::Arc;
 
-    #[pyclass(name = "TagFamily", get_all, set_all)]
+    #[pyclass(
+        name = "TagFamily",
+        module = "kornia_rs.apriltag.family",
+        get_all,
+        set_all
+    )]
     pub struct PyTagFamily {
         pub name: String,
         pub width_at_border: usize,
@@ -525,7 +551,11 @@ pub mod family {
         }
     }
 
-    #[pyclass(name = "QuickDecode", from_py_object)]
+    #[pyclass(
+        name = "QuickDecode",
+        module = "kornia_rs.apriltag.family",
+        from_py_object
+    )]
     #[derive(Clone)]
     pub struct PyQuickDecode(pub QuickDecode);
 
@@ -553,7 +583,11 @@ pub mod family {
         }
     }
 
-    #[pyclass(name = "SharpeningBuffer", from_py_object)]
+    #[pyclass(
+        name = "SharpeningBuffer",
+        module = "kornia_rs.apriltag.family",
+        from_py_object
+    )]
     #[derive(Clone)]
     pub struct PySharpeningBuffer(pub SharpeningBuffer);
 
@@ -569,7 +603,12 @@ pub mod family {
         }
     }
 
-    #[pyclass(name = "TagFamilyKind", eq, from_py_object)]
+    #[pyclass(
+        name = "TagFamilyKind",
+        module = "kornia_rs.apriltag.family",
+        eq,
+        from_py_object
+    )]
     #[derive(PartialEq, Clone)]
     pub struct PyTagFamilyKind(pub TagFamilyKind);
 

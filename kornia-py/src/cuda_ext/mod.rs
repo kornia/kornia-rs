@@ -1689,7 +1689,7 @@ impl PyPreprocessor {
 
 /// Register `kornia_rs.cuda`.
 pub fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
-    let m = PyModule::new(py, "cuda")?;
+    let m = PyModule::new(py, "kornia_rs.cuda")?;
     m.add_function(wrap_pyfunction!(is_available, &m)?)?;
     m.add_function(wrap_pyfunction!(mem_get_info, &m)?)?;
     // Color conversions are no longer exposed here — they live behind the
