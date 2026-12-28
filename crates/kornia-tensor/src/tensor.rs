@@ -822,7 +822,8 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   through another alias.
     /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
     ///   write the memory.
-    /// - If the tensor is written through, `data` must carry write provenance (must not be derived
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
     ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed(
         shape: [usize; N],
@@ -886,7 +887,8 @@ impl<T, const N: usize> Tensor<T, N> {
     ///   through another alias.
     /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
     ///   write the memory.
-    /// - If the tensor is written through, `data` must carry write provenance (must not be derived
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
     ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed_host(
         shape: [usize; N],
