@@ -39,13 +39,26 @@ impl RxSO3F32 {
         quaternion: QuatF32::IDENTITY,
     };
 
-    /// Create from scale and quaternion
+    /// Create from scale and quaternion.
+    ///
+    /// `rotation` may have any length except zero and is normalized, and
+    /// `scale` must be positive.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use kornia_algebra::{QuatF32, RxSO3F32};
+    ///
+    /// let q = QuatF32::from_xyzw(0.0, 0.0, 0.0, 2.0);
+    /// let rxso3 = RxSO3F32::from_scale_quaternion(3.0, q);
+    /// assert!((rxso3.scale() - 3.0).abs() < 1e-5);
+    /// assert!((rxso3.rotation().w - 1.0).abs() < 1e-5);
+    /// ```
     pub fn from_scale_quaternion(scale: f32, rotation: QuatF32) -> Self {
         // Normalize quaternion and incorporate scale into its norm
         let rot_norm = rotation.length();
-        let combined_norm = (scale * rot_norm).sqrt();
         let q_normalized = rotation.0 / rot_norm;
-        let q_scaled = q_normalized * combined_norm;
+        let q_scaled = q_normalized * scale.sqrt();
 
         Self {
             quaternion: QuatF32::from(q_scaled),
@@ -162,6 +175,95 @@ mod tests {
 
         assert_relative_eq!(rxso3.scale(), scale, epsilon = EPSILON);
         assert_relative_eq!(rxso3.rotation().dot(rotation.0), 1.0, epsilon = EPSILON);
+    }
+
+    #[test]
+    fn test_rxso3_from_scale_quaternion_non_unit() {
+        let unit_rot = QuatF32::from_xyzw(0.1, -0.2, 0.3, 0.9).normalize();
+        let rot_mat = Mat3AF32::from_quat(unit_rot);
+
+        for scale in [0.75_f32, 3.0_f32] {
+            let expected_mat = rot_mat * scale;
+
+            for norm_factor in [0.25_f32, 0.5_f32, 2.0_f32, 3.5_f32] {
+                let unnormalized = QuatF32::from(unit_rot.0 * norm_factor);
+                assert_relative_eq!(unnormalized.length(), norm_factor, epsilon = EPSILON);
+
+                let rxso3 = RxSO3F32::from_scale_quaternion(scale, unnormalized);
+
+                assert_relative_eq!(rxso3.scale(), scale, epsilon = EPSILON);
+                assert_relative_eq!(rxso3.rotation().length(), 1.0, epsilon = EPSILON);
+                assert_relative_eq!(rxso3.rotation().dot(unit_rot.0), 1.0, epsilon = EPSILON);
+
+                for (got, want) in rxso3
+                    .matrix()
+                    .to_cols_array()
+                    .iter()
+                    .zip(expected_mat.to_cols_array())
+                {
+                    assert_relative_eq!(*got, want, epsilon = EPSILON);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_rxso3_from_scale_matrix() {
+        let scale = 2.5_f32;
+        let unit_rot = QuatF32::from_xyzw(0.1, -0.2, 0.3, 0.9).normalize();
+        let rot_mat = Mat3AF32::from_quat(unit_rot);
+        let rxso3 = RxSO3F32::from_scale_matrix(scale, rot_mat);
+
+        assert_relative_eq!(rxso3.scale(), scale, epsilon = EPSILON);
+        assert_relative_eq!(rxso3.rotation().length(), 1.0, epsilon = EPSILON);
+        assert_relative_eq!(
+            rxso3.rotation().dot(unit_rot.0).abs(),
+            1.0,
+            epsilon = EPSILON
+        );
+
+        let expected_mat = rot_mat * scale;
+        for (got, want) in rxso3
+            .matrix()
+            .to_cols_array()
+            .iter()
+            .zip(expected_mat.to_cols_array())
+        {
+            assert_relative_eq!(*got, want, epsilon = EPSILON);
+        }
+
+        // Unit-length columns with slight non-orthogonality make `QuatF32::from_mat3a`
+        // return a quaternion whose length differs from 1; `from_scale_matrix` must
+        // still normalize it and preserve the requested scale.
+        let shear = 0.2_f32;
+        let drifted_mat = Mat3AF32::from_cols(
+            Vec3AF32::new(1.0, 0.0, 0.0),
+            Vec3AF32::new(shear.sin(), shear.cos(), 0.0),
+            Vec3AF32::new(0.0, 0.0, 1.0),
+        );
+        let extracted_q = QuatF32::from_mat3a(&drifted_mat);
+        assert!((extracted_q.length() - 1.0).abs() > 1e-3);
+
+        let rxso3_drifted = RxSO3F32::from_scale_matrix(scale, drifted_mat);
+        let expected_unit_q = extracted_q.normalize();
+        let expected_drifted_mat = Mat3AF32::from_quat(expected_unit_q) * scale;
+
+        assert_relative_eq!(rxso3_drifted.scale(), scale, epsilon = EPSILON);
+        assert_relative_eq!(rxso3_drifted.rotation().length(), 1.0, epsilon = EPSILON);
+        assert_relative_eq!(
+            rxso3_drifted.rotation().dot(expected_unit_q.0),
+            1.0,
+            epsilon = EPSILON
+        );
+
+        for (got, want) in rxso3_drifted
+            .matrix()
+            .to_cols_array()
+            .iter()
+            .zip(expected_drifted_mat.to_cols_array())
+        {
+            assert_relative_eq!(*got, want, epsilon = EPSILON);
+        }
     }
 
     #[test]
