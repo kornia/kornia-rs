@@ -844,10 +844,26 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `domain` - The memory domain (Host or Device) where the data resides.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling `as_slice` or [`as_slice_mut`](Self::as_slice_mut) later
+    /// panics when `domain` is [`MemoryDomain::Device`].
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object containing at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `domain` must match the memory domain where `data` resides.
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed(
         shape: [usize; N],
         data: *const T,
@@ -864,8 +880,12 @@ impl<T, const N: usize> Tensor<T, N> {
             .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
-        let storage =
-            TensorStorage::from_borrowed(data, len_bytes, host_alloc(), domain, keepalive);
+        // SAFETY: `len_bytes` matches `len * size_of::<T>()` without `usize` overflow (checked
+        // above); non-null, alignment, single initialized allocation within `isize::MAX`,
+        // lifetime, domain, aliasing, and write-provenance rules come from `# Safety`.
+        let storage = unsafe {
+            TensorStorage::from_borrowed(data, len_bytes, host_alloc(), domain, keepalive)
+        };
 
         let strides = get_strides_from_shape(shape);
 
@@ -889,17 +909,34 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `len` - The length of the data.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`).
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object containing at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `data` must reside in [`MemoryDomain::Host`] memory (use [`Self::from_borrowed`] for
+    ///   [`MemoryDomain::Unified`] or [`MemoryDomain::Device`] memory).
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed_host(
         shape: [usize; N],
         data: *const T,
         len: usize,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, TensorError> {
-        Self::from_borrowed(shape, data, len, MemoryDomain::Host, keepalive)
+        // SAFETY: forwards the caller's `# Safety` contract with `MemoryDomain::Host`.
+        unsafe { Self::from_borrowed(shape, data, len, MemoryDomain::Host, keepalive) }
     }
 
     /// Creates a read-only tensor from a foreign borrowed buffer with zero-copy, specifying its memory domain.
@@ -915,10 +952,22 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `domain` - The memory domain (Host or Device) where the data resides.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling [`as_slice_mut`](Self::as_slice_mut) or
+    /// [`as_mut_ptr`](Self::as_mut_ptr) always panics on read-only storage, and calling
+    /// `as_slice` panics when `domain` is [`MemoryDomain::Device`].
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object readable for at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `domain` must match the memory domain where `data` resides.
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_readonly(
         shape: [usize; N],
         data: *const T,
@@ -935,8 +984,13 @@ impl<T, const N: usize> Tensor<T, N> {
             .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
-        let storage =
-            TensorStorage::from_borrowed_readonly(data, len_bytes, host_alloc(), domain, keepalive);
+        // SAFETY: `len_bytes` matches `len * size_of::<T>()` without `usize` overflow (checked
+        // above); non-null, alignment, single initialized allocation within `isize::MAX`,
+        // lifetime, domain, and aliasing rules come from `# Safety`, and read-only mode prevents
+        // mutable slice access.
+        let storage = unsafe {
+            TensorStorage::from_borrowed_readonly(data, len_bytes, host_alloc(), domain, keepalive)
+        };
 
         let strides = get_strides_from_shape(shape);
 
@@ -959,17 +1013,32 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `len` - The length of the data.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling [`as_slice_mut`](Self::as_slice_mut) or
+    /// [`as_mut_ptr`](Self::as_mut_ptr) always panics on read-only storage.
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object readable for at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `data` must reside in [`MemoryDomain::Host`] memory (use
+    ///   [`Self::from_borrowed_readonly`] for [`MemoryDomain::Unified`] or
+    ///   [`MemoryDomain::Device`] memory).
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_host_readonly(
         shape: [usize; N],
         data: *const T,
         len: usize,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, TensorError> {
-        Self::from_borrowed_readonly(shape, data, len, MemoryDomain::Host, keepalive)
+        // SAFETY: forwards the caller's `# Safety` contract with `MemoryDomain::Host` and
+        // read-only mode.
+        unsafe { Self::from_borrowed_readonly(shape, data, len, MemoryDomain::Host, keepalive) }
     }
 
     /// Returns the number of elements in the tensor storage.
