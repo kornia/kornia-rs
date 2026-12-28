@@ -371,8 +371,8 @@ NVRTC fallback is new too. It copies the same units with 1 channel, and 1 px/thr
   | 4 | 8 | 0.0958 / 0.0932 | 0.0946 / 0.0905 | 0.3854 / 0.3745 |
 
   From memory, these kernels move 172-190 GB/s of a 192 GB/s peak at every size. Copies with
-  1 px/thread were up to 6% faster there with 3 and 4 channels, but took 1.2 to 3.5 times as
-  long from the cache.
+  1 px/thread were up to 6% faster there with 3 and 4 channels, but slower from the cache: at
+  least 1.2 times as long, and 4.5 times with 1 channel at 3840x2160.
 - **8 instead of 4 px/thread with 1 channel** (#2083), same method and GPU, 1080p and 4K: 0.75 to
   0.87 times as long from the cache if the width is a multiple of 4, else 0.96 to 1.00 times. From
   memory, which 4 px/thread already used fully, as long if the rows start on a 128-byte line, else
