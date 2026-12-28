@@ -2,9 +2,9 @@
 //!
 //! * `histogram_u8`: grid-stride over the pixels, per-block shared `u32`
 //!   bins accumulated with `atomicAdd`, flushed to the global histogram.
-//!   Binning mirrors the CPU expression (`floorf(px / scale)` with the same
-//!   f32 `scale = 256 / num_bins`), and integer atomic addition is
-//!   commutative — counts are EXACTLY equal to the CPU's.
+//!   Binning mirrors the CPU expression (`px * num_bins / 256` in unsigned
+//!   integers, which cannot overflow for `num_bins <= 256`), and integer
+//!   atomic addition is commutative — counts are EXACTLY equal to the CPU's.
 //! * `equalize_lut_u8`: one block builds the 256-entry LUT. Thread 0 runs
 //!   the sequential cdf scan (256 adds — deterministic, sync-free), then
 //!   all threads evaluate OpenCV's exact formula:
@@ -30,8 +30,7 @@ extern "C" __global__ void histogram_u8(
     const unsigned char* __restrict__ src,
     unsigned int* __restrict__        hist,
     unsigned int n,
-    unsigned int num_bins,
-    float scale
+    unsigned int num_bins
 ) {
     extern __shared__ unsigned int bins[];
     for (unsigned int i = threadIdx.x; i < num_bins; i += blockDim.x) {
@@ -42,8 +41,8 @@ extern "C" __global__ void histogram_u8(
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int stride = gridDim.x * blockDim.x;
     for (unsigned int i = idx; i < n; i += stride) {
-        // Same binning expression as the CPU: (px as f32 / scale).floor().
-        unsigned int bin = (unsigned int)floorf((float)__ldg(&src[i]) / scale);
+        // Same exact integer binning as the CPU: level * num_bins / 256.
+        unsigned int bin = ((unsigned int)__ldg(&src[i]) * num_bins) / 256u;
         atomicAdd(&bins[bin], 1u);
     }
     __syncthreads();
@@ -131,7 +130,6 @@ pub fn launch_histogram_u8(
     hist: &mut CudaSlice<u32>,
     n: usize,
     num_bins: u32,
-    scale: f32,
 ) -> Result<(), CudaHistogramError> {
     if num_bins == 0 || num_bins > 256 {
         return Err(CudaHistogramError::Cuda(
@@ -162,7 +160,6 @@ pub fn launch_histogram_u8(
         .arg(hist)
         .arg(&n_u32)
         .arg(&num_bins)
-        .arg(&scale)
         .launch_cfg(cfg)
         .map_err(|e| CudaHistogramError::Cuda(e.to_string()))
 }
@@ -243,7 +240,7 @@ mod tests {
         let ctx = stream.context();
         let src = stream.alloc_zeros::<u8>(1).unwrap();
         let mut hist = stream.alloc_zeros::<u32>(256).unwrap();
-        let mut launch = |n| launch_histogram_u8(ctx, &stream, &src, &mut hist, n, 256, 1.0);
+        let mut launch = |n| launch_histogram_u8(ctx, &stream, &src, &mut hist, n, 256);
 
         let at_limit = launch(MAX_N);
         assert!(

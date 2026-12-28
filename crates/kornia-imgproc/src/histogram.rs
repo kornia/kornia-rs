@@ -4,7 +4,8 @@ use kornia_image::{Image, ImageError};
 
 /// Compute the pixel intensity histogram of an image.
 ///
-/// NOTE: this is limited to 8-bit 1-channel images.
+/// NOTE: this is limited to 8-bit 1-channel images. Each pixel intensity
+/// `level` in `0..=255` is placed in bin `level * num_bins / 256`.
 ///
 /// # Arguments
 ///
@@ -50,21 +51,19 @@ pub fn compute_histogram(
         return Err(ImageError::InvalidHistogramBins(num_bins));
     }
 
-    // we assume 8-bit images for now and range [0, 255]
-    let scale = 256.0 / num_bins as f32;
-
     #[cfg(feature = "cuda")]
     if let crate::cuda::dispatch::Residency::Device(exec) =
         crate::cuda::dispatch::single_residency(src)?
     {
-        return exec.run(|stream| {
-            cuda_adapters::compute_histogram_cuda(src, hist, num_bins, scale, stream)
-        });
+        return exec
+            .run(|stream| cuda_adapters::compute_histogram_cuda(src, hist, num_bins, stream));
     }
 
+    // `level` is in 0..=255 and `num_bins` is in 1..=256, so
+    // `level * num_bins <= 65_280` and the quotient stays in `0..num_bins`.
     let counts = count_levels(src.as_slice());
     for (level, count) in counts.into_iter().enumerate() {
-        hist[(level as f32 / scale).floor() as usize] += count;
+        hist[level * num_bins / 256] += count;
     }
 
     Ok(())
@@ -236,7 +235,6 @@ mod cuda_adapters {
         src: &Image<u8, 1>,
         hist: &mut [usize],
         num_bins: usize,
-        scale: f32,
         stream: &Arc<CudaStream>,
     ) -> Result<(), ImageError> {
         let ctx = stream.context();
@@ -246,7 +244,7 @@ mod cuda_adapters {
             .ok_or_else(|| untyped_device_err("source"))?;
         let n = src.rows() * src.cols();
         let mut d_hist = stream.alloc_zeros::<u32>(num_bins).map_err(err)?;
-        launch_histogram_u8(ctx, stream, s, &mut d_hist, n, num_bins as u32, scale).map_err(err)?;
+        launch_histogram_u8(ctx, stream, s, &mut d_hist, n, num_bins as u32).map_err(err)?;
         let host: Vec<u32> = stream.clone_dtoh(&d_hist).map_err(err)?;
         stream.synchronize().map_err(err)?;
         for (h, v) in hist.iter_mut().zip(host) {
@@ -265,7 +263,7 @@ mod cuda_adapters {
         let n = src.rows() * src.cols();
         let mut d_hist = stream.alloc_zeros::<u32>(256).map_err(err)?;
         let mut d_lut = stream.alloc_zeros::<u8>(256).map_err(err)?;
-        launch_histogram_u8(ctx, stream, s, &mut d_hist, n, 256, 1.0).map_err(err)?;
+        launch_histogram_u8(ctx, stream, s, &mut d_hist, n, 256).map_err(err)?;
         launch_equalize_lut_u8(ctx, stream, &d_hist, &mut d_lut, n).map_err(err)?;
         launch_apply_lut_u8(ctx, stream, s, d, &d_lut, n).map_err(err)?;
         Ok(())
@@ -305,6 +303,41 @@ mod cuda_tests {
                 let added = gpu.iter().sum::<usize>() - initial.iter().sum::<usize>();
                 assert_eq!(added, w * h);
             }
+        }
+    }
+
+    /// Device histogram counts must match both CPU and exact integer binning
+    /// (`level * num_bins / 256`) across every `num_bins` in `1..=256` and
+    /// every 8-bit pixel level `0..=255`.
+    #[test]
+    fn histogram_device_equals_host_all_bins_and_levels() {
+        let stream = default_stream();
+        // Every level 0..=255 with varying multiplicities `(level % 7) + 1`
+        // (1,018 pixels = 4 blocks) so any misplaced level changes bin counts
+        // and multi-block accumulation is exercised.
+        let mut data = Vec::with_capacity(1018);
+        let mut level_counts = [0usize; 256];
+        for level in 0..=255u8 {
+            let reps = (usize::from(level) % 7) + 1;
+            level_counts[usize::from(level)] = reps;
+            data.extend(std::iter::repeat_n(level, reps));
+        }
+        let src = Image::<u8, 1>::new(sz(data.len(), 1), data).unwrap();
+        let d_src = src.to_cuda(&stream).unwrap();
+
+        for num_bins in 1..=256 {
+            let mut expected = vec![0usize; num_bins];
+            for (level, &count) in level_counts.iter().enumerate() {
+                expected[level * num_bins / 256] += count;
+            }
+
+            let mut cpu = vec![0usize; num_bins];
+            compute_histogram(&src, &mut cpu, num_bins).unwrap();
+            assert_eq!(cpu, expected, "cpu bins={num_bins}");
+
+            let mut gpu = vec![0usize; num_bins];
+            compute_histogram(&d_src, &mut gpu, num_bins).unwrap();
+            assert_eq!(gpu, cpu, "gpu vs cpu bins={num_bins}");
         }
     }
 

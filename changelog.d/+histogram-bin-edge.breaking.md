@@ -1,0 +1,1 @@
+`kornia_imgproc::cuda::histogram::launch_histogram_u8` no longer takes a `scale` argument: the kernel now bins pixels using exact integer arithmetic (`px * num_bins / 256`). Drop the trailing `scale` argument from calls.
