@@ -22,20 +22,79 @@ pub enum LayerType {
 #[derive(Debug, Clone, Deserialize)]
 #[non_exhaustive]
 pub struct RopeParameters {
-    /// Base of the inverse frequencies.
+    /// Base of the inverse frequencies: positive and finite as `f32`, and not so small that the
+    /// angle of some position would overflow.
     pub rope_theta: f64,
     /// Fraction of `head_dim` that is rotated, in `(0, 1]`.
     pub partial_rotary_factor: f64,
     /// Rotated frequency pairs for the temporal, height and width positions.
     ///
-    /// [`Qwen35Config::validate`] checks only that they sum to the rotated pairs of a head, not
-    /// the order in which the interleaved sections take their slots.
+    /// Height and width take every third frequency, from the second and the third one, and
+    /// temporal takes the rest. [`Qwen35Config::validate`] checks that the sections sum to the
+    /// `pairs` rotated in a head, and that height and width fit their slots: at most
+    /// `(pairs + 1) / 3` and `pairs / 3`, rounded down.
     pub mrope_section: [usize; 3],
     /// Whether the three sections alternate along the frequencies.
     ///
     /// Must be `true`: [`Qwen35Config::validate`] rejects `false` as unsupported.
     pub mrope_interleaved: bool,
     rope_type: String,
+}
+
+impl RopeParameters {
+    /// Checks the parameters for heads of `head_dim` dimensions and counts the rotated pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen35Error::InvalidConfig`] if
+    ///
+    /// - `rope_type` is not `default` or `mrope_interleaved` is `false`,
+    /// - `partial_rotary_factor` is outside `(0, 1]` or rotates less than one pair,
+    /// - `mrope_section` does not sum to the pairs, or its height or width exceeds its slots,
+    /// - `rope_theta` is not positive and finite as `f32`, or so small that an angle overflows.
+    pub(super) fn rotated_pairs(&self, head_dim: usize) -> Result<usize, Qwen35Error> {
+        check_supported("rope_type", &self.rope_type, &["default"])?;
+        let factor = self.partial_rotary_factor;
+        let rotated = (factor * head_dim as f64) as usize;
+        let pairs = rotated / 2;
+        // A f64 sum, so that absurd section sizes cannot overflow.
+        let covered: f64 = self.mrope_section.iter().map(|&s| s as f64).sum();
+        let [_, height, width] = self.mrope_section;
+        let theta = self.rope_theta as f32;
+        let invalid = |reason: &str| Err(Qwen35Error::InvalidConfig(reason.to_string()));
+        if !self.mrope_interleaved {
+            return invalid("mrope_interleaved = false is not supported");
+        }
+        if !(factor > 0.0 && factor <= 1.0) {
+            return invalid("partial_rotary_factor must be in (0, 1]");
+        }
+        if pairs == 0 {
+            return invalid("partial_rotary_factor * head_dim must rotate at least one pair");
+        }
+        if covered * 2.0 != rotated as f64 {
+            return invalid("mrope_section must cover partial_rotary_factor * head_dim");
+        }
+        if height > (pairs + 1) / 3 || width > pairs / 3 {
+            return invalid("mrope_section height or width exceeds its interleaved slots");
+        }
+        if !(theta.is_finite() && theta > 0.0) {
+            return invalid("rope_theta must be positive and finite as f32");
+        }
+        // Below a base of 1 the last frequency is the largest one, otherwise none exceeds 1.
+        let largest = self.inverse_frequency(pairs - 1, pairs);
+        if !(usize::MAX as f32 * largest).is_finite() {
+            return invalid("rope_theta is too small for finite angles");
+        }
+        Ok(pairs)
+    }
+
+    /// Inverse frequency of rotated pair `i` of `pairs`.
+    ///
+    /// Every step rounds to `f32`: one rounding from `f64` would give other frequencies, and so
+    /// visibly other angles at large positions.
+    pub(super) fn inverse_frequency(&self, i: usize, pairs: usize) -> f32 {
+        1.0 / (self.rope_theta as f32).powf(i as f32 / pairs as f32)
+    }
 }
 
 /// Text decoder dimensions.
@@ -70,7 +129,7 @@ pub struct TextConfig {
     pub vocab_size: usize,
     /// Longest supported sequence, in tokens.
     pub max_position_embeddings: usize,
-    /// Epsilon of the RMS normalizations.
+    /// Epsilon of the RMS normalizations, positive and finite as `f32`.
     pub rms_norm_eps: f64,
     /// Id of the end-of-text token; chat turns end with a different token.
     pub eos_token_id: u32,
@@ -206,11 +265,10 @@ impl Qwen35Config {
         let rope = &t.rope_parameters;
         // Published files name the vision model type like the whole model; newer ones may not.
         #[rustfmt::skip]
-        let supported: [(&str, &str, &[&str]); 6] = [
+        let supported: [(&str, &str, &[&str]); 5] = [
             ("model_type", &self.model_type, &[MODEL_TYPE]),
             ("text model_type", &t.model_type, &["qwen3_5_text"]),
             ("vision model_type", &v.model_type, &[MODEL_TYPE, "qwen3_5_vision"]),
-            ("rope_type", &rope.rope_type, &["default"]),
             ("text hidden_act", &t.hidden_act, &["silu"]),
             ("vision hidden_act", &v.hidden_act, &["gelu_pytorch_tanh"]),
         ];
@@ -226,10 +284,7 @@ impl Qwen35Config {
             v.in_channels, v.patch_size, v.temporal_patch_size, v.spatial_merge_size,
             v.num_position_embeddings, v.out_hidden_size,
         ];
-        // f64 sums, so that absurd section sizes cannot overflow.
-        let rope_pairs: f64 = rope.mrope_section.iter().map(|&s| s as f64).sum();
-        let rotary = rope.partial_rotary_factor;
-        let rotated = (rotary * t.head_dim as f64).trunc();
+        let eps = t.rms_norm_eps as f32;
         let token_ids = [
             t.eos_token_id,
             self.image_token_id,
@@ -242,20 +297,13 @@ impl Qwen35Config {
         let checks = [
             (!t.attention_bias, "attention_bias is not supported"),
             (v.deepstack_visual_indexes.is_empty(), "deepstack_visual_indexes is not supported"),
-            (rope.mrope_interleaved, "mrope_interleaved = false is not supported"),
             (!dims.contains(&0), "every dimension must be nonzero"),
             (t.layer_types.len() == t.num_hidden_layers, "layer_types needs num_hidden_layers entries"),
             (t.num_attention_heads.is_multiple_of(t.num_key_value_heads),
                 "num_attention_heads must be a multiple of num_key_value_heads"),
             (t.linear_num_value_heads.is_multiple_of(t.linear_num_key_heads),
                 "linear_num_value_heads must be a multiple of linear_num_key_heads"),
-            (rotary > 0.0 && rotary <= 1.0, "partial_rotary_factor must be in (0, 1]"),
-            (rotated >= 2.0, "partial_rotary_factor * head_dim must rotate at least one pair"),
-            (rope_pairs * 2.0 == rotated, "mrope_section must cover partial_rotary_factor * head_dim"),
-            (rope.rope_theta.is_finite() && rope.rope_theta > 0.0,
-                "rope_theta must be positive and finite"),
-            (t.rms_norm_eps.is_finite() && t.rms_norm_eps > 0.0,
-                "rms_norm_eps must be positive and finite"),
+            (eps.is_finite() && eps > 0.0, "rms_norm_eps must be positive and finite as f32"),
             (token_ids.iter().all(|&id| (id as usize) < t.vocab_size),
                 "every token id must be less than vocab_size"),
             (v.hidden_size.is_multiple_of(v.num_heads),
@@ -266,7 +314,7 @@ impl Qwen35Config {
         ];
         match checks.iter().find(|(ok, _)| !ok) {
             Some((_, reason)) => Err(Qwen35Error::InvalidConfig(reason.to_string())),
-            None => Ok(()),
+            None => rope.rotated_pairs(t.head_dim).map(drop),
         }
     }
 }

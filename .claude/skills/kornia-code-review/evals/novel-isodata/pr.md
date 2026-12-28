@@ -1,8 +1,8 @@
-Title: feat(imgproc): add Otsu threshold
+Title: feat(imgproc): add isodata threshold
 
-Fixes #9996 (issue text: "Implement Otsu's automatic threshold for u8 grayscale images (see TODO in threshold.rs).")
+Fixes #9996 (issue text: "Implement the isodata automatic threshold for u8 grayscale images, next to `threshold_otsu`.")
 
-Adds `threshold_otsu`, which computes the histogram, picks the threshold that maximises between-class variance, and applies `threshold_binary`. Returns the chosen threshold.
+Adds `threshold_isodata`, which computes the histogram, moves the threshold to the middle of the two class means until it is stable, and applies `threshold_binary`. Returns the chosen threshold.
 
 Tests: cargo test -p kornia-imgproc threshold passes.
 

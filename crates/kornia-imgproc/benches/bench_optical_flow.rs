@@ -266,6 +266,21 @@ fn bench_optical_flow(c: &mut Criterion) {
             b.iter(|| black_box(build_fixed()))
         });
         if case.dims == [1920, 1080] {
+            // One frame, level 0 through 3, including both Scharr planes.
+            let prepare = |src: &Image<f32, 1>| {
+                let mut p = build_lk_pyramid(src, case.level).unwrap();
+                p.compute_gradients().unwrap();
+                p
+            };
+            group.bench_function("f32_pyramid_cpu/1080p", |b| b.iter(|| prepare(&f1)));
+            let mut host = prepare(&f1);
+            group.bench_function("f32_pyramid_rebuild_cpu/1080p", |b| {
+                b.iter(|| {
+                    host.rebuild(&f1, case.level).unwrap();
+                    host.compute_gradients().unwrap();
+                    black_box(&host);
+                })
+            });
             let build =
                 |src| LkPyramidU8::new(src, fixed_params.win_size, case.level, true).unwrap();
             group.bench_function("u8_pyramid_cpu/1080p", |b| b.iter(|| build(&u1)));
@@ -273,6 +288,31 @@ fn bench_optical_flow(c: &mut Criterion) {
             {
                 let ctx = cudarc::driver::CudaContext::new(0).unwrap();
                 let stream = ctx.new_stream().unwrap();
+                let frame = f1.to_cuda(&stream).unwrap();
+                let mut device = prepare(&frame);
+                stream.synchronize().unwrap();
+                group.bench_function("f32_pyramid_cuda/1080p", |b| {
+                    b.iter(|| {
+                        let p = prepare(&frame);
+                        stream.synchronize().unwrap();
+                        p
+                    })
+                });
+                group.bench_function("f32_pyramid_rebuild_cuda/1080p", |b| {
+                    b.iter(|| {
+                        device.rebuild(&frame, case.level).unwrap();
+                        device.compute_gradients().unwrap();
+                        stream.synchronize().unwrap();
+                        black_box(&device);
+                    })
+                });
+                group.bench_function("f32_pyramid_upload/1080p", |b| {
+                    b.iter(|| {
+                        let input = f1.to_cuda(&stream).unwrap();
+                        stream.synchronize().unwrap();
+                        input
+                    })
+                });
                 let input = u1.to_cuda(&stream).unwrap();
                 // Exclude upload and first-use compilation. Time completed builds.
                 black_box(build(&input));

@@ -89,14 +89,14 @@ fn reverse_rgb_quad([a, b, c]: [u32; 3]) -> [u32; 3] {
     ]
 }
 
-/// Mirror each row of a 1-channel u8 image, 4 px/thread: one word when both
+/// Mirror each row of a 1-channel u8 image, 8 px/thread: two words when both
 /// buffers are 4-byte aligned and `width` is a multiple of 4 (every row then
-/// starts on a word), else 4 bytes.
+/// starts on a word), else 8 bytes.
 ///
 /// # Safety
 ///
 /// `src` and `dst` each hold `width * height` pixels and do not overlap;
-/// `width <= i32::MAX`; the 2-D grid has `width.div_ceil(4)` x `height` threads,
+/// `width <= i32::MAX`; the 2-D grid has `width.div_ceil(8)` x `height` threads,
 /// rounded up to whole blocks. `launch_flip_u8` checks the lengths and the width
 /// and sizes the grid.
 #[kernel]
@@ -104,10 +104,10 @@ pub unsafe fn horizontal_flip_u8_c1(src: *const u8, dst: *mut u8, width: u32, he
     if word_aligned(src, dst) && width % 4 == 0 {
         let (src, dst) = (src as *const u32, dst as *mut u32);
         // SAFETY: this kernel's contract, in aligned units of 4 pixels.
-        unsafe { flip_units::<_, 1, HORIZONTAL>(src, dst, width / 4, height, u32::swap_bytes) }
+        unsafe { flip_units::<_, 2, HORIZONTAL>(src, dst, width / 4, height, u32::swap_bytes) }
     } else {
         // SAFETY: this kernel's contract, in units of one pixel.
-        unsafe { flip_units::<_, 4, HORIZONTAL>(src, dst, width, height, |p| p) }
+        unsafe { flip_units::<_, 8, HORIZONTAL>(src, dst, width, height, |p| p) }
     }
 }
 
@@ -116,7 +116,8 @@ pub unsafe fn horizontal_flip_u8_c1(src: *const u8, dst: *mut u8, width: u32, he
 ///
 /// # Safety
 ///
-/// As [`horizontal_flip_u8_c1`], with 3 bytes per pixel.
+/// As [`horizontal_flip_u8_c1`], with 3 bytes per pixel and a grid of
+/// `width.div_ceil(4)` x `height` threads.
 #[kernel]
 pub unsafe fn horizontal_flip_u8_c3(src: *const u8, dst: *mut u8, width: u32, height: u32) {
     if word_aligned(src, dst) && width % 4 == 0 {
@@ -135,7 +136,7 @@ pub unsafe fn horizontal_flip_u8_c3(src: *const u8, dst: *mut u8, width: u32, he
 ///
 /// # Safety
 ///
-/// As [`horizontal_flip_u8_c1`], with 4 bytes per pixel.
+/// As [`horizontal_flip_u8_c3`], with 4 bytes per pixel.
 #[kernel]
 pub unsafe fn horizontal_flip_u8_c4(src: *const u8, dst: *mut u8, width: u32, height: u32) {
     if word_aligned(src, dst) {

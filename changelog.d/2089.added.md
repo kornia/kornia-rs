@@ -1,0 +1,1 @@
+`kornia-3d` can now refine a rolling-shutter camera pose and its linear velocity after gyro de-rotation with `rolling_shutter::refine_pose_velocity`. Use `PoseVelocity::pose_at` to get the camera pose at a row’s capture time.

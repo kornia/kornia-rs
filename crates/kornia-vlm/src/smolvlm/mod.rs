@@ -34,7 +34,7 @@ pub struct SmolVlm {
     image_history: Vec<(Tensor, Tensor)>,
     index_pos: usize,        // index of the next token to be processed
     first_prompt: bool,      // whether this is the first prompt
-    token_history: Vec<u32>, // stores the history of generated tokens
+    token_history: Vec<u32>, // prompt and generated tokens fed to the model since the last clear
     preprocessor: SmolVlmImagePreprocessor,
     response: String,
 }
@@ -213,12 +213,8 @@ impl SmolVlm {
             let (s, _embed_dim) = logits.dims2()?;
             let last_logit = logits.i((s - 1, ..))?;
 
-            let output_logit = if self.config.do_sample {
-                candle_transformers::utils::apply_repeat_penalty(
-                    &last_logit,
-                    self.config.repeat_penalty,
-                    &delta_token,
-                )?
+            let output_logit = if self.config.do_sample && self.config.repeat_penalty != 1.0 {
+                penalize_repeats(&last_logit, self.config.repeat_penalty, &self.token_history)?
             } else {
                 last_logit.clone()
             };
@@ -352,5 +348,42 @@ impl SmolVlm {
         let model = SmolModel::load(&weights)?;
 
         Ok((model, tokenizer))
+    }
+}
+
+/// Applies the repeat penalty to every token in `token_history`; a token that occurs
+/// several times is penalised once.
+fn penalize_repeats(
+    last_logit: &Tensor,
+    repeat_penalty: f32,
+    token_history: &[u32],
+) -> Result<Tensor, SmolVlmError> {
+    Ok(candle_transformers::utils::apply_repeat_penalty(
+        last_logit,
+        repeat_penalty,
+        token_history,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Penalises the scores of tokens 0 to 3 by a factor of 2 for the given history.
+    fn penalized(token_history: &[u32]) -> Result<Vec<f32>, SmolVlmError> {
+        let logits = Tensor::new(&[4.0f32, 3.0, 2.5, 2.2], &Device::Cpu)?;
+        Ok(penalize_repeats(&logits, 2.0, token_history)?.to_vec1()?)
+    }
+
+    #[test]
+    fn repeat_penalty_covers_every_token_in_the_history() -> Result<(), SmolVlmError> {
+        assert_eq!(penalized(&[0, 1, 2])?, [2.0, 1.5, 1.25, 2.2]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_penalty_applies_once_to_a_token_that_occurs_twice() -> Result<(), SmolVlmError> {
+        assert_eq!(penalized(&[0, 1, 0])?, [2.0, 1.5, 2.5, 2.2]);
+        Ok(())
     }
 }

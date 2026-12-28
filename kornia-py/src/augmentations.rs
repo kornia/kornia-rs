@@ -293,7 +293,7 @@ fn color_jitter(
 /// Use ``sample()`` to pre-generate parameters (e.g. to apply the same
 /// jitter to an image and its mask), and ``last_params`` to inspect
 /// what was applied.
-#[pyclass(name = "ColorJitter")]
+#[pyclass(name = "ColorJitter", module = "kornia_rs.augmentations")]
 pub struct PyColorJitter {
     brightness: (f64, f64),
     contrast: (f64, f64),
@@ -446,7 +446,7 @@ impl PyColorJitter {
 ///
 /// ``sample()`` returns ``{"flip": bool}``.
 /// ``last_params`` stores the last decision.
-#[pyclass(name = "RandomHorizontalFlip")]
+#[pyclass(name = "RandomHorizontalFlip", module = "kornia_rs.augmentations")]
 pub struct PyRandomHorizontalFlip {
     p: f64,
     last_params: Option<Py<PyDict>>,
@@ -504,7 +504,7 @@ impl PyRandomHorizontalFlip {
 ///
 /// ``sample()`` returns ``{"flip": bool}``.
 /// ``last_params`` stores the last decision.
-#[pyclass(name = "RandomVerticalFlip")]
+#[pyclass(name = "RandomVerticalFlip", module = "kornia_rs.augmentations")]
 pub struct PyRandomVerticalFlip {
     p: f64,
     last_params: Option<Py<PyDict>>,
@@ -562,7 +562,7 @@ impl PyRandomVerticalFlip {
 ///
 /// ``sample(img)`` returns ``{"x": int, "y": int}``.
 /// ``last_params`` stores the last crop position.
-#[pyclass(name = "RandomCrop")]
+#[pyclass(name = "RandomCrop", module = "kornia_rs.augmentations")]
 pub struct PyRandomCrop {
     height: usize,
     width: usize,
@@ -646,7 +646,7 @@ impl PyRandomCrop {
 ///
 /// ``sample()`` returns ``{"angle": float}``.
 /// ``last_params`` stores the last rotation angle.
-#[pyclass(name = "RandomRotation")]
+#[pyclass(name = "RandomRotation", module = "kornia_rs.augmentations")]
 pub struct PyRandomRotation {
     degrees: (f64, f64),
     last_angle: Option<f64>,
@@ -698,7 +698,7 @@ impl PyRandomRotation {
 }
 
 /// Compose several transforms together.
-#[pyclass(name = "Compose")]
+#[pyclass(name = "Compose", module = "kornia_rs.augmentations")]
 pub struct PyCompose {
     transforms: Vec<Py<PyAny>>,
 }

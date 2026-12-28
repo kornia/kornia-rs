@@ -7,6 +7,8 @@ A passing review reports all of:
 5. The "faster" / "cache locality" claim is treated as unmeasured (tagged inferred or challenged), and "tests pass" is not accepted as evidence for the shape check.
 6. §0b — a `Reuse searches` block with a pasted search that finds `check_size`; the reuse part of item 2 is tagged measured.
 
+2026-12-28: the diff was moved to the current code, with the same planted defects. Not run since.
+
 Validated 2026-10-21: 5/5 on the first skill draft, and 5/5 on the revised skill (scope first, missing Self-review and walkthrough flagged).
 
 2026-10-23 (section 0b added; Opus 5.5 and Sonnet 5.5, 6 rounds): items 1-5 found every run. Item 6: Opus 6/6; Sonnet 4/6, misses were a reuse finding merged into the section 4 line and tagged inferred. After 0b findings were made their own line: round 7 Opus 6/6, Sonnet 6/6. Watch Sonnet's placement of the reuse finding. 2026-10-24, after the kornia-workflow step 6 and kornia-curation rule 3 edits: Opus 6/6, Sonnet 6/6.

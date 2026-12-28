@@ -2,7 +2,7 @@ Title: feat(imgproc): add triangle threshold
 
 Fixes #9995 (issue text: "Implement the triangle automatic threshold (OpenCV THRESH_TRIANGLE) for u8 grayscale images (see TODO in threshold.rs).")
 
-Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is right of the peak, final `thresh - 1`), and applies `threshold_binary`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
+Adds `threshold_triangle`, which builds the histogram with `compute_histogram`, picks the triangle threshold the way OpenCV's `getThreshVal_Triangle_8u` does (one-bin tail widening, mirrored when the long tail is right of the peak, final `thresh - 1`), and applies `threshold_binary`. The size and device checks are those of `threshold_otsu`. Returns the threshold as an `i32`, as OpenCV does: -1 (all pixels set) and 256 (none set) are handled without a binary pass.
 
 Changelog: `changelog.d/9994.added.md`. Bindings: not exposed in kornia-py or kornia-cpp; Rust only for now.
 
@@ -18,8 +18,8 @@ $ cargo test -p kornia-imgproc --doc threshold_triangle
 Bench: new `triangle` group in `bench_threshold` (`--features opencv_bench`), 640x480 and 1920x1080, `RAYON_NUM_THREADS=1`, Jetson Orin.
 
 ```text
-triangle/kornia/640x480     time: [844.75 µs 850.15 µs 855.92 µs]
-triangle/kornia/1920x1080   time: [5.5143 ms 5.5294 ms 5.5451 ms]
+triangle/kornia/640x480     time: [274.09 µs 274.13 µs 274.17 µs]
+triangle/kornia/1920x1080   time: [1.8184 ms 1.8204 ms 1.8231 ms]
 ```
 
 AI disclosure:
@@ -34,7 +34,7 @@ AI disclosure:
 Verdict: approve
 §0 — no finding — one concern, matches #9995 — [measured]
 §0b — no finding — histogram via compute_histogram, binary pass via threshold_binary, paper (Zack et al. 1977) named in the rustdoc, OpenCV THRESH_TRIANGLE named in this description — [measured]
-§1 — no finding — the 256-bin histogram is on the stack and the output goes into the caller's dst; the only allocations are compute_histogram's existing per-chunk buffers — [measured]
+§1 — no finding — the 256-bin histogram is on the stack and the output goes into the caller's dst; compute_histogram's own tables are on the stack too — [measured]
 §2 — no finding — compute_histogram and threshold_binary keep their own row parallelism; no new threads or locks — [inferred]
 §3 — no finding — new op, new bench group in bench_threshold — [measured]
 §4 — no finding — thresholds pinned from OpenCV 4.8.0, mirrored branch, -1 and 256 thresholds and one-bin histogram covered — [measured]
@@ -42,8 +42,8 @@ Verdict: approve
 §6 — no finding — changelog fragment present, AI disclosure complete, bindings stated — [measured]
 Reuse searches:
   $ rg -n 'pub fn compute_histogram|pub fn threshold_binary<' crates/kornia-imgproc/src
-  crates/kornia-imgproc/src/histogram.rs:43:pub fn compute_histogram(
-  crates/kornia-imgproc/src/threshold.rs:162:pub fn threshold_binary<T, const C: usize>(
+  crates/kornia-imgproc/src/histogram.rs:40:pub fn compute_histogram(
+  crates/kornia-imgproc/src/threshold.rs:166:pub fn threshold_binary<T, const C: usize>(
   Both are used.
 Skill gaps: none
 ```

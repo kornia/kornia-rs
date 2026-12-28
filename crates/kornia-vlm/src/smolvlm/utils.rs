@@ -4,6 +4,14 @@ pub struct SmolVlmConfig {
     pub seed: u64,
     pub temp: f64,
     pub top_p: f64,
+    /// Penalty for tokens that were already used; `1.0` turns it off. Only applies when
+    /// `do_sample` is `true`.
+    ///
+    /// It covers the whole token history, without a window: the prompt and every generated
+    /// token fed back to the model. The history keeps earlier turns until
+    /// [`SmolVlm::clear_context`](super::SmolVlm::clear_context) is called. Special tokens
+    /// count too, including `<end_of_utterance>`, so a value above `1.0` can make replies
+    /// longer.
     pub repeat_penalty: f32,
     pub do_sample: bool,
     pub debug: bool,

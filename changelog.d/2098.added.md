@@ -1,0 +1,1 @@
+`warp::warp_affine_u8` with bilinear sampling now runs a cuda-oxide kernel for device images with 1, 3 or 4 channels, with the same bytes as the CPU path. The NVRTC kernel stays as the fallback and for other channel counts.

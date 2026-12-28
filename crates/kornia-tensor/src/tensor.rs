@@ -261,6 +261,45 @@ fn strides_agree_on_addressed_axes<const N: usize>(
         .all(|(&extent, (&stride_a, &stride_b))| extent <= 1 || stride_a == stride_b)
 }
 
+/// Checks that the non-broadcast axes tile all `len` storage slots without gaps or overlap.
+///
+/// A zero extent makes the entire shape empty. Otherwise, an axis of extent 1
+/// has only index 0, and a zero stride repeats the same offset for every index.
+/// Neither changes the set of reached slots, so omitting both keeps broadcasts
+/// over dense storage eligible for the zip path.
+fn layout_covers_storage<const N: usize>(
+    shape: &[usize; N],
+    strides: &[usize; N],
+    len: usize,
+) -> bool {
+    if shape.contains(&0) {
+        return false;
+    }
+
+    let mut axes = [(0usize, 0usize); N];
+    let mut count = 0;
+    for (&extent, &stride) in shape.iter().zip(strides) {
+        if extent > 1 && stride > 0 {
+            axes[count] = (extent, stride);
+            count += 1;
+        }
+    }
+    axes[..count].sort_unstable_by_key(|&(_, stride)| stride);
+
+    // Each step along the next axis must skip exactly the block covered so far.
+    let mut expected = 1usize;
+    for &(extent, stride) in &axes[..count] {
+        if stride != expected {
+            return false;
+        }
+        expected = match expected.checked_mul(extent) {
+            Some(n) => n,
+            None => return false,
+        };
+    }
+    expected == len
+}
+
 /// Storage offsets of every logical index, visited in row-major order.
 ///
 /// The running offset uses wrapping arithmetic. For an index that is inside
@@ -805,10 +844,26 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `domain` - The memory domain (Host or Device) where the data resides.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling `as_slice` or [`as_slice_mut`](Self::as_slice_mut) later
+    /// panics when `domain` is [`MemoryDomain::Device`].
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object containing at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `domain` must match the memory domain where `data` resides.
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed(
         shape: [usize; N],
         data: *const T,
@@ -825,8 +880,12 @@ impl<T, const N: usize> Tensor<T, N> {
             .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
-        let storage =
-            TensorStorage::from_borrowed(data, len_bytes, host_alloc(), domain, keepalive);
+        // SAFETY: `len_bytes` matches `len * size_of::<T>()` without `usize` overflow (checked
+        // above); non-null, alignment, single initialized allocation within `isize::MAX`,
+        // lifetime, domain, aliasing, and write-provenance rules come from `# Safety`.
+        let storage = unsafe {
+            TensorStorage::from_borrowed(data, len_bytes, host_alloc(), domain, keepalive)
+        };
 
         let strides = get_strides_from_shape(shape);
 
@@ -850,17 +909,34 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `len` - The length of the data.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`).
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object containing at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `data` must reside in [`MemoryDomain::Host`] memory (use [`Self::from_borrowed`] for
+    ///   [`MemoryDomain::Unified`] or [`MemoryDomain::Device`] memory).
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - While a shared slice from the tensor or a view is in use, the memory must not be written
+    ///   through another alias.
+    /// - While a mutable slice from the tensor or a view is in use, no other alias may read or
+    ///   write the memory.
+    /// - If a mutable slice is obtained (for example via [`as_slice_mut`](Self::as_slice_mut)) or
+    ///   the tensor is written through, `data` must carry write provenance (must not be derived
+    ///   from a shared reference) and the memory must be writable.
     pub unsafe fn from_borrowed_host(
         shape: [usize; N],
         data: *const T,
         len: usize,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, TensorError> {
-        Self::from_borrowed(shape, data, len, MemoryDomain::Host, keepalive)
+        // SAFETY: forwards the caller's `# Safety` contract with `MemoryDomain::Host`.
+        unsafe { Self::from_borrowed(shape, data, len, MemoryDomain::Host, keepalive) }
     }
 
     /// Creates a read-only tensor from a foreign borrowed buffer with zero-copy, specifying its memory domain.
@@ -876,10 +952,22 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `domain` - The memory domain (Host or Device) where the data resides.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling [`as_slice_mut`](Self::as_slice_mut) or
+    /// [`as_mut_ptr`](Self::as_mut_ptr) always panics on read-only storage, and calling
+    /// `as_slice` panics when `domain` is [`MemoryDomain::Device`].
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object readable for at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `domain` must match the memory domain where `data` resides.
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_readonly(
         shape: [usize; N],
         data: *const T,
@@ -896,8 +984,13 @@ impl<T, const N: usize> Tensor<T, N> {
             .checked_mul(core::mem::size_of::<T>())
             .ok_or_else(|| TensorError::ShapeOverflow(shape.to_vec()))?;
 
-        let storage =
-            TensorStorage::from_borrowed_readonly(data, len_bytes, host_alloc(), domain, keepalive);
+        // SAFETY: `len_bytes` matches `len * size_of::<T>()` without `usize` overflow (checked
+        // above); non-null, alignment, single initialized allocation within `isize::MAX`,
+        // lifetime, domain, and aliasing rules come from `# Safety`, and read-only mode prevents
+        // mutable slice access.
+        let storage = unsafe {
+            TensorStorage::from_borrowed_readonly(data, len_bytes, host_alloc(), domain, keepalive)
+        };
 
         let strides = get_strides_from_shape(shape);
 
@@ -920,17 +1013,32 @@ impl<T, const N: usize> Tensor<T, N> {
     /// * `len` - The length of the data.
     /// * `keepalive` - A thread safe pointer to the host buffer.
     ///
+    /// # Panics
+    ///
+    /// Panics if `data` is null (after shape validation and byte-length overflow checks succeed,
+    /// which return `Err`). Calling [`as_slice_mut`](Self::as_slice_mut) or
+    /// [`as_mut_ptr`](Self::as_mut_ptr) always panics on read-only storage.
+    ///
     /// # Safety
     ///
-    /// - `data` must point to valid memory containing at least `len` elements of `T`.
-    /// - The memory must remain valid for the lifetime of `keepalive`.
+    /// - `data` must be non-null and properly aligned for `T`.
+    /// - When `len > 0`, `data` must point into a single allocated object readable for at least
+    ///   `len` initialized elements of `T`, with `len * size_of::<T>() <= isize::MAX`.
+    /// - `data` must reside in [`MemoryDomain::Host`] memory (use
+    ///   [`Self::from_borrowed_readonly`] for [`MemoryDomain::Unified`] or
+    ///   [`MemoryDomain::Device`] memory).
+    /// - The memory must remain valid (not freed externally) for the lifetime of `keepalive`.
+    /// - The memory must not be mutated (except inside `core::cell::UnsafeCell`) while a slice
+    ///   borrowed from the tensor or a view is in use.
     pub unsafe fn from_borrowed_host_readonly(
         shape: [usize; N],
         data: *const T,
         len: usize,
         keepalive: Arc<dyn Any + Send + Sync>,
     ) -> Result<Self, TensorError> {
-        Self::from_borrowed_readonly(shape, data, len, MemoryDomain::Host, keepalive)
+        // SAFETY: forwards the caller's `# Safety` contract with `MemoryDomain::Host` and
+        // read-only mode.
+        unsafe { Self::from_borrowed_readonly(shape, data, len, MemoryDomain::Host, keepalive) }
     }
 
     /// Returns the number of elements in the tensor storage.
@@ -1403,12 +1511,15 @@ impl<T, const N: usize> Tensor<T, N> {
 
     /// Perform an element-wise operation on two tensors.
     ///
-    /// Elements are paired by logical index. When the strides agree on every axis
-    /// whose extent is greater than 1 and both storages have the same length, the
-    /// storages are zipped and the output keeps `self`'s layout. Otherwise each
-    /// operand is read at its own offset and the output is row-major. A stride on
-    /// an axis of extent 0 or 1 does not change the offset, so it does not by
-    /// itself force the row-major path.
+    /// Elements are paired by logical index. The fast path zips the storages and
+    /// keeps `self`'s strides only when both storages have the same length, strides
+    /// agree on every axis of extent greater than 1, and either `T` is zero-sized
+    /// or the shape is nonempty and the layout covers every storage slot exactly
+    /// once after ignoring axes of extent 1 or stride 0.
+    /// This includes dense layouts, transposes and broadcasts over dense storage.
+    ///
+    /// Otherwise the operation walks logical indices and returns row-major strides.
+    /// If any extent is zero, the result is empty and `op` is never called.
     ///
     /// # Arguments
     ///
@@ -1470,13 +1581,13 @@ impl<T, const N: usize> Tensor<T, N> {
             )));
         }
 
-        // Zip only when storage slot `i` is the same logical element in both tensors
-        // and the output can keep `self`'s strides, which requires the same length.
-        // Axes of extent 0 or 1 do not affect the offset, so their strides are not
-        // compared. A length mismatch falls through to the logical walk: the extra
-        // elements are outside the shape, same as a padded stride.
+        // Equal lengths and matching strides on non-unit axes let us check coverage
+        // once for both tensors so `op` never sees padding. For zero-sized `T`,
+        // both slices are empty, so zipping never calls `op`.
         if self.numel() == other.numel()
             && strides_agree_on_addressed_axes(&self.shape, &self.strides, &other.strides)
+            && (core::mem::size_of::<T>() == 0
+                || layout_covers_storage(&self.shape, &self.strides, self.numel()))
         {
             let data = self
                 .as_slice()
@@ -1494,8 +1605,7 @@ impl<T, const N: usize> Tensor<T, N> {
             });
         }
 
-        // The storages are not the same layout. Read each logical index at its own
-        // offset and return a standard (row-major) layout.
+        // Walk logical indices in row-major order. A zero extent yields no offsets.
         self.check_layout()?;
         other.check_layout()?;
         let total = checked_numel(&self.shape)?;
@@ -1621,9 +1731,11 @@ where
 mod tests {
     use alloc::sync::Arc;
     use core::any::Any;
+    use core::cell::Cell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use crate::allocator::host_alloc;
+    use crate::storage::TensorStorage;
     use crate::tensor::{get_strides_from_shape, Tensor, TensorError};
 
     struct MockForeignBuffer {
@@ -2588,6 +2700,134 @@ mod tests {
         let c = a.element_wise_op(&e, |x, y| x + y)?;
         for (i, j, want) in [(0, 0, 11), (0, 1, 22), (1, 0, 33), (1, 1, 44)] {
             assert_eq!(c.get([i, j]), Some(&want), "c[{i}, {j}]");
+        }
+        Ok(())
+    }
+
+    fn tensor_with_storage<const N: usize>(
+        shape: [usize; N],
+        strides: [usize; N],
+        data: Vec<i32>,
+    ) -> Tensor<i32, N> {
+        Tensor {
+            shape,
+            strides,
+            storage: TensorStorage::from_vec(data, host_alloc()),
+        }
+    }
+
+    fn assert_row_major_division(
+        strides: [usize; 2],
+        dividends: Vec<i32>,
+        divisors: Vec<i32>,
+        expected: [i32; 4],
+    ) -> Result<(), TensorError> {
+        let a = tensor_with_storage([2, 2], strides, dividends);
+        let b = tensor_with_storage([2, 2], strides, divisors);
+        let out = a.element_wise_op(&b, |x, y| x / y)?;
+        assert_eq!(out.as_slice(), &expected);
+        assert_eq!(out.strides, [2, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_skips_matching_padding() -> Result<(), TensorError> {
+        assert_row_major_division(
+            [3, 1],
+            vec![8, 15, 0, 24, 35, 0],
+            vec![2, 3, 0, 4, 5, 0],
+            [4, 5, 6, 7],
+        )
+    }
+
+    #[test]
+    fn element_wise_op_skips_trailing_divisor_when_lengths_differ() -> Result<(), TensorError> {
+        assert_row_major_division(
+            [1, 2],
+            vec![8, 24, 15, 35],
+            vec![2, 4, 3, 5, 0],
+            [4, 5, 6, 7],
+        )
+    }
+
+    #[test]
+    fn element_wise_op_skips_unused_slot_in_overlapping_layout() -> Result<(), TensorError> {
+        assert_row_major_division([1, 1], vec![8, 15, 24, 0], vec![2, 3, 4, 0], [4, 5, 5, 6])
+    }
+
+    #[test]
+    fn element_wise_op_skips_hole_in_broadcast_layout() -> Result<(), TensorError> {
+        assert_row_major_division([0, 2], vec![8, 0, 15], vec![2, 0, 3], [4, 5, 4, 5])
+    }
+
+    #[test]
+    fn element_wise_op_preserves_broadcast_over_dense_storage() -> Result<(), TensorError> {
+        let a = tensor_with_storage([2, 2], [0, 1], vec![8, 15]);
+        let b = tensor_with_storage([2, 2], [0, 1], vec![2, 3]);
+        let out = a.element_wise_op(&b, |x, y| x / y)?;
+        assert_eq!(out.as_slice(), &[4, 5]);
+        assert_eq!(out.strides, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_rejects_overflowing_storage_coverage() {
+        let extent = usize::MAX / 2 + 1;
+        assert!(!super::layout_covers_storage(&[extent, 2], &[1, extent], 0));
+    }
+
+    #[test]
+    fn element_wise_op_skips_storage_for_zero_extent() -> Result<(), TensorError> {
+        for (dividends, divisors) in [(vec![], vec![]), (vec![8], vec![0])] {
+            let a = tensor_with_storage([0, 2], [1, 1], dividends);
+            let b = tensor_with_storage([0, 2], [1, 1], divisors);
+            let calls = Cell::new(0usize);
+            let out = a.element_wise_op(&b, |x, y| {
+                calls.set(calls.get() + 1);
+                x / y
+            })?;
+            assert_eq!(calls.get(), 0);
+            assert!(out.as_slice().is_empty());
+            assert_eq!(out.strides, [2, 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_skips_zero_sized_elements() -> Result<(), TensorError> {
+        fn check<const N: usize>(t: Tensor<(), N>) -> Result<(), TensorError> {
+            let calls = Cell::new(0usize);
+            let out = t.element_wise_op(&t, |_, _| calls.set(calls.get() + 1))?;
+            assert_eq!(calls.get(), 0);
+            assert!(out.as_slice().is_empty());
+            assert_eq!(out.strides, t.strides);
+            Ok(())
+        }
+
+        check(Tensor::<(), 1>::from_shape_vec([3], vec![(); 3])?)?;
+        check(Tensor::<(), 0>::from_shape_vec([], vec![()])?)
+    }
+
+    #[test]
+    fn element_wise_op_preserves_dense_layouts() -> Result<(), TensorError> {
+        for strides in [[2, 1], [1, 2]] {
+            let a = tensor_with_storage([2, 2], strides, vec![8, 15, 24, 35]);
+            let b = tensor_with_storage([2, 2], strides, vec![2, 3, 4, 5]);
+            let out = a.element_wise_op(&b, |x, y| x / y)?;
+            assert_eq!(out.as_slice(), &[4, 5, 6, 7]);
+            assert_eq!(out.strides, strides);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn element_wise_op_reads_only_the_scalar_slot() -> Result<(), TensorError> {
+        for (dividends, divisors) in [(vec![8], vec![2]), (vec![8, 0], vec![2, 0])] {
+            let a = tensor_with_storage([], [], dividends);
+            let b = tensor_with_storage([], [], divisors);
+            let out = a.element_wise_op(&b, |x, y| x / y)?;
+            assert_eq!(out.as_slice(), &[4]);
+            assert_eq!(out.strides, [0usize; 0]);
         }
         Ok(())
     }

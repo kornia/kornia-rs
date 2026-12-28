@@ -1,0 +1,1 @@
+`kornia_rs` submodules, their bound functions, and 25 `#[pyclass]` types now report full dotted module names (`kornia_rs.<submodule>`) matching `sys.modules` instead of bare leaf names or `builtins`. This fixes `inspect.getmodule` and `importlib.import_module` lookups on submodules and classes.

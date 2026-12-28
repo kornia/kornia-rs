@@ -46,6 +46,7 @@ pub use ransac::{
     solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
+pub(crate) use refine_analytic::{minimize, pinhole_point_jacobian, pose_jacobian_rows};
 pub use refine_analytic::{refine_pose_lm_analytic, refine_pose_lm_analytic_supports};
 pub use sqpnp::SQPnP;
 use thiserror::Error;
