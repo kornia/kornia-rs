@@ -11,7 +11,7 @@
 //! making it suitable for processing video streams with minimal allocation overhead.
 
 use crate::parallel::prelude::*;
-use kornia_image::Image;
+use kornia_image::{Image, ImageError};
 use std::ops::Range;
 
 // `trace_border` uses its 8-direction encoding inline; no module-level tables needed.
@@ -60,10 +60,14 @@ pub type HierarchyEntry = [i32; 4];
 
 /// Error type returned by contour-finding functions.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ContoursError {
     /// Returned when the number of distinct borders exceeds [`i16::MAX`].
     #[error("find_contours: too many borders (nbd overflow)")]
     NbdOverflow,
+    /// The CPU cannot read the source image.
+    #[error(transparent)]
+    Image(#[from] ImageError),
 }
 
 /// Output of [`find_contours`] and [`FindContoursExecutor::find_contours`].
@@ -219,8 +223,9 @@ impl FindContoursExecutor {
     ///
     /// # Errors
     ///
-    /// Returns [`ContoursError::NbdOverflow`] if the image contains more than `i16::MAX`
-    /// distinct borders.
+    /// * [`ContoursError::NbdOverflow`] if the image contains more than `i16::MAX`
+    ///   distinct borders.
+    /// * [`ContoursError::Image`] if `src` is in device memory.
     pub fn find_contours(
         &mut self,
         src: &Image<u8, 1>,
@@ -242,6 +247,10 @@ impl FindContoursExecutor {
     /// Contours and links are those of [`Self::find_contours`], but the links
     /// are border numbers (see [`ContoursView::hierarchy`]), not zero-based
     /// contour indices.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::find_contours`].
     pub fn find_contours_view(
         &mut self,
         src: &Image<u8, 1>,
@@ -303,6 +312,7 @@ impl FindContoursExecutor {
         mode: RetrievalMode,
         method: ContourApproximationMode,
     ) -> Result<(), ContoursError> {
+        crate::color::kernel_common::check_host(src)?;
         let height = src.height();
         let width = src.width();
         let padded_w = width + 2;
@@ -875,8 +885,9 @@ const _: () = {
 ///
 /// # Errors
 ///
-/// Returns [`ContoursError::NbdOverflow`] if the image contains more than `i16::MAX`
-/// distinct borders.
+/// * [`ContoursError::NbdOverflow`] if the image contains more than `i16::MAX`
+///   distinct borders.
+/// * [`ContoursError::Image`] if `src` is in device memory.
 ///
 /// # Example
 ///

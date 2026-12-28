@@ -1,5 +1,6 @@
 use super::box_u8::{self, Extremum};
 use super::kernels::Kernel;
+use crate::color::kernel_common::check_host_dst;
 use crate::padding::{spatial_padding, Padding2D, PaddingMode};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
@@ -61,6 +62,8 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
             src.height(),
         ));
     }
+    // The padding step checks `src`.
+    check_host_dst(dst)?;
 
     let width = src.width();
     let height = src.height();
@@ -175,6 +178,8 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
             src.height(),
         ));
     }
+    // The padding step checks `src`.
+    check_host_dst(dst)?;
 
     let width = src.width();
     let height = src.height();

@@ -16,6 +16,7 @@
 //! column is clamped to the edge pixel rather than read as border 0, as
 //! [`super::remap_u8`] does.
 
+use crate::color::kernel_common::{check_host, check_host_pair};
 use kornia_image::{Image, ImageError, ImageSize};
 use wide::{i16x16, i16x8, i32x8, u8x16};
 
@@ -150,6 +151,8 @@ impl RemapTable {
         if w < 2 || h < 2 || w * h > u32::MAX as usize {
             return Err(ImageError::InvalidImageSize(w, h, 2, 2));
         }
+        check_host(map_x)?;
+        check_host(map_y)?;
         let n = map_x.width() * map_x.height();
         let mut table = Self {
             src_size,
@@ -265,6 +268,7 @@ pub fn remap_u8_table(
             ));
         }
     }
+    check_host_pair(src, dst)?;
     let stride = table.src_size.width;
     let src = src.as_slice();
     let out = dst.as_slice_mut();

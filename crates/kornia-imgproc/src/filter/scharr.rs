@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host_dst, check_host_pair};
 use kornia_image::{Image, ImageError};
 
 /// Scharr smoothing taps `[3, 10, 3]`, applied across the derivative axis.
@@ -64,6 +65,8 @@ pub fn scharr_spatial_gradient_separable_f32(
     if w == 0 || h == 0 {
         return Ok(());
     }
+    check_host_pair(src, dx)?;
+    check_host_dst(dy)?;
     let (src, dx, dy) = (src.as_slice(), dx.as_slice_mut(), dy.as_slice_mut());
     // The row buffers are taken here, outside the AVX2 function, so the row
     // loops inline into it without crossing a closure.

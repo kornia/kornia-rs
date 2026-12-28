@@ -12,6 +12,7 @@ pub(crate) fn euclidean_distance(x1: Vec<f32>, x2: Vec<f32>) -> f32 {
 
 /// NOTE: only for testing, extremely slow
 pub fn distance_transform_vanilla(image: &Image<f32, 1>) -> Result<Image<f32, 1>, ImageError> {
+    crate::color::kernel_common::check_host(image)?;
     let mut output = vec![0.0f32; image.width() * image.height()];
     let slice = image.as_slice();
 
@@ -83,6 +84,7 @@ impl DistanceTransformExecutor {
     ///
     /// Returns an error if the output image cannot be created.
     pub fn execute(&mut self, image: &Image<f32, 1>) -> Result<Image<f32, 1>, ImageError> {
+        crate::color::kernel_common::check_host(image)?;
         let width = image.width();
         let height = image.height();
         let num_pixels = width * height;

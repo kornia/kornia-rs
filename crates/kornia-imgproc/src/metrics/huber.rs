@@ -1,6 +1,7 @@
 use kornia_image::{Image, ImageError};
 
 use super::sum_terms;
+use crate::color::kernel_common::check_host;
 
 /// Compute the Huber loss between two images.
 ///
@@ -70,6 +71,8 @@ pub fn huber<const C: usize>(
         ));
     }
 
+    check_host(image1)?;
+    check_host(image2)?;
     let huber = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| {
         let diff = a - b;
         if diff.abs() <= delta {

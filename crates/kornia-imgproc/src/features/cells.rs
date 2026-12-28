@@ -138,6 +138,10 @@ impl Default for CellDetectConfig {
 /// This is **Layer 1** of the layered API: it produces a flat list of
 /// corners inside the rect, with no cell bookkeeping or NMS. For the usual
 /// ORB-SLAM / Basalt cell loop, prefer [`fast_detect_cells_u8`].
+///
+/// # Panics
+///
+/// If an image is in device memory.
 pub fn fast_detect_rect_u8(
     image: &Image<u8, 1>,
     rect: Rect,
@@ -200,6 +204,10 @@ fn grid_dims(image_w: usize, image_h: usize, cell_size: usize) -> (usize, usize)
 ///
 /// Cells are processed in parallel via rayon with the `rayon` feature (the
 /// default), and one after the other on the calling thread without it.
+///
+/// # Panics
+///
+/// If an image is in device memory.
 pub fn fast_detect_cells_u8(
     image: &Image<u8, 1>,
     cfg: &CellDetectConfig,
@@ -283,6 +291,10 @@ pub fn fast_detect_cells_u8(
 /// Rescale uses the exact width/height ratio `levels[0].size / levels[i].size`
 /// rather than assuming a fixed factor (1.2×, 2×, …), so ORB-SLAM's 1.2×
 /// chain and Basalt's 2× chain both work without special-casing.
+///
+/// # Panics
+///
+/// If an image is in device memory.
 pub fn fast_detect_pyramid_u8(
     levels: &[&Image<u8, 1>],
     cfg: &CellDetectConfig,

@@ -3,7 +3,7 @@
 use kornia_image::{Image, ImageError};
 use num_traits::{AsPrimitive, PrimInt, WrappingAdd, WrappingSub};
 
-use crate::color::kernel_common::check_size;
+use crate::color::kernel_common::{check_host, check_host_dst, check_size};
 use crate::scratch::with_scratch;
 
 /// Largest window area for which every sum of `u8` pixels fits in `u32`.
@@ -36,10 +36,7 @@ const STACK_WIDTH: usize = 2048;
 /// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
 /// * [`ImageError::InvalidKernelLength`] if a window side is even or zero, or if
 ///   the window has more than 16 843 009 pixels (the limit of a `u32` sum).
-///
-/// # Panics
-///
-/// If `dst` is not empty and its storage is read-only.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is not empty and is read-only.
 ///
 /// # Example
 ///
@@ -73,10 +70,6 @@ pub fn box_sum_u8(
 /// # Errors
 ///
 /// As for [`box_sum_u8`], but the window can have any area below 2^56 pixels.
-///
-/// # Panics
-///
-/// If `dst` is not empty and its storage is read-only.
 ///
 /// # Example
 ///
@@ -133,15 +126,18 @@ fn check_args<D>(
     max_area: u64,
 ) -> Result<(), ImageError> {
     check_size(src, dst)?;
-    if !src.storage.domain().is_host_accessible() || !dst.storage.domain().is_host_accessible() {
-        return Err(ImageError::UnsupportedDevice);
-    }
+    check_host(src)?;
+    check_host(dst)?;
     (kernel_x as u64)
         .checked_mul(kernel_y as u64)
         // The area is odd only if both sides are.
         .filter(|&area| area % 2 == 1 && area <= max_area)
-        .map(|_| ())
-        .ok_or(ImageError::InvalidKernelLength(kernel_x, kernel_y))
+        .ok_or(ImageError::InvalidKernelLength(kernel_x, kernel_y))?;
+    // The kernels do not write an empty `dst`.
+    if !dst.storage.is_empty() {
+        check_host_dst(dst)?;
+    }
+    Ok(())
 }
 
 /// Returns a function from a window sum to its mean.

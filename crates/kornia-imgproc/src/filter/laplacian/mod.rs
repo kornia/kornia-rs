@@ -55,6 +55,7 @@ pub fn laplacian_u8<const C: usize>(
         Ok(())
     });
 
+    crate::color::kernel_common::check_host_pair(src, dst)?;
     kernels::laplacian_u8_to_i16(src, dst);
     Ok(())
 }

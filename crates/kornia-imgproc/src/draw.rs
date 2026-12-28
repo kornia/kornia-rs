@@ -25,6 +25,10 @@ use kornia_image::Image;
 /// * `p1` - The end point of the line as a tuple of (x, y).
 /// * `color` - The color of the line as an array of `C` elements.
 /// * `thickness` - The thickness of the line.
+///
+/// # Panics
+///
+/// If `img` is in device memory or is read-only.
 pub fn draw_line<const C: usize>(
     img: &mut Image<u8, C>,
     p0: (i64, i64),
@@ -123,6 +127,9 @@ pub fn draw_line<const C: usize>(
 /// * `color` - The color of the polygon lines as an array of `C` elements.
 /// * `thickness` - The thickness of the polygon lines.
 ///
+/// # Panics
+///
+/// If `img` is in device memory or is read-only.
 pub fn draw_polygon<const C: usize>(
     img: &mut Image<u8, C>,
     points: &[(i64, i64)],
@@ -155,6 +162,9 @@ pub fn draw_polygon<const C: usize>(
 /// * `line_color` - The color of the pen used to draw the polygon.
 /// * `thickness` - The thickness of the polygon lines.
 ///
+/// # Panics
+///
+/// If `img` is in device memory or is read-only.
 pub fn draw_filled_polygon<const C: usize>(
     img: &mut Image<u8, C>,
     points: &[(i64, i64)],

@@ -206,6 +206,10 @@ impl OrbCvDetector {
         if n_levels == 0 {
             return Ok(());
         }
+        // An empty image has no features.
+        if !src.storage.is_empty() {
+            crate::color::kernel_common::check_host(src)?;
+        }
         let trace = *super::TRACE;
         let t_call = trace.then(std::time::Instant::now);
         self.features_per_level(n_levels, &mut scratch.budgets);

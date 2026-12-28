@@ -231,6 +231,7 @@ pub fn clahe(
         ));
     }
 
+    crate::color::kernel_common::check_host_pair(src, dst)?;
     let luts = build_tile_luts(src, &g);
     let (w, tiles_x) = (src.cols(), g.tiles_x);
 

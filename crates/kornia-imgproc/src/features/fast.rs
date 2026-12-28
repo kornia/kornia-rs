@@ -99,6 +99,10 @@ impl FastDetector {
     ///
     /// The internal `corner_response` image is NOT populated. Callers that
     /// need the dense response image must still use `compute_corner_response_u8`.
+    ///
+    /// # Panics
+    ///
+    /// If `src` is in device memory.
     pub fn detect_direct_u8(&self, src: &Image<u8, 1>, border: usize) -> Vec<([usize; 2], f32)> {
         let height = src.height();
         let margin = border.max(3);
@@ -120,6 +124,10 @@ impl FastDetector {
     /// # Returns
     ///
     /// Returns a reference to the image containing the corner response.
+    ///
+    /// # Panics
+    ///
+    /// If `src` is in device memory.
     pub fn compute_corner_response(&mut self, src: &Image<f32, 1>) -> &Image<f32, 1> {
         let src_slice = src.as_slice();
 
@@ -214,6 +222,10 @@ impl FastDetector {
     /// Threshold is interpreted as a 0..1 fraction and rounded to the nearest u8.
     /// The output response image remains f32 so downstream NMS ranking is unchanged.
     /// See [`fast_detect_rows_u8`] for the response and the speed per arc length.
+    ///
+    /// # Panics
+    ///
+    /// If `src` is in device memory.
     pub fn compute_corner_response_u8(&mut self, src: &Image<u8, 1>) -> &Image<f32, 1> {
         let src_slice = src.as_slice();
         let width = src.width();
@@ -492,6 +504,10 @@ pub fn suppress_direct_standalone(
 /// not call from within another `par_iter` — use
 /// [`fast_detect_rows_u8_serial`] instead to avoid nested-parallelism
 /// scheduler thrash on rayon's global pool.
+///
+/// # Panics
+///
+/// If `src` is in device memory.
 pub fn fast_detect_rows_u8(
     src: &Image<u8, 1>,
     threshold: f32,
@@ -505,6 +521,10 @@ pub fn fast_detect_rows_u8(
 /// Serial variant of [`fast_detect_rows_u8`]. Use this from inside an outer
 /// `par_iter` so the row loop runs on the caller's rayon worker rather than
 /// re-entering the global pool.
+///
+/// # Panics
+///
+/// If `src` is in device memory.
 pub fn fast_detect_rows_u8_serial(
     src: &Image<u8, 1>,
     threshold: f32,

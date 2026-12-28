@@ -1,6 +1,7 @@
 use kornia_image::{Image, ImageError};
 
 use super::sum_terms;
+use crate::color::kernel_common::check_host;
 
 /// Compute the mean squared error (MSE) between two images.
 ///
@@ -63,6 +64,8 @@ pub fn mse<const C: usize>(
         ));
     }
 
+    check_host(image1)?;
+    check_host(image2)?;
     let mse = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| (a - b).powi(2));
 
     Ok((mse / image1.numel() as f64) as f32)

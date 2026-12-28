@@ -153,6 +153,7 @@ pub fn connected_components(
         return Ok(n);
     }
 
+    crate::color::kernel_common::check_host_pair(src, labels)?;
     let (w, h) = (src.cols(), src.rows());
     let s = src.as_slice();
     use crate::parallel::prelude::*;

@@ -3,7 +3,7 @@ use std::cmp::PartialOrd;
 
 use kornia_image::{Image, ImageError};
 
-use crate::color::kernel_common::{par_strip_dispatch, par_strip_dispatch_nm};
+use crate::color::kernel_common::{check_host_pair, par_strip_dispatch, par_strip_dispatch_nm};
 use crate::filter::box_sum::map_box_means;
 use crate::histogram::compute_histogram;
 
@@ -88,14 +88,10 @@ impl AdaptiveThresholdMean {
     /// # Errors
     ///
     /// * [`ImageError::InvalidImageSize`] if source and destination sizes differ.
-    /// * [`ImageError::UnsupportedDevice`] if either image is in device or unified
-    ///   memory. This check is present only with the `cuda` feature of this crate.
-    ///
-    /// # Panics
-    ///
-    /// * Without the `cuda` feature of this crate, a nonempty image in device
-    ///   memory panics when the host reads it. A unified image runs on the host.
-    /// * A nonempty `dst` with read-only storage panics when the result is written.
+    /// * [`ImageError::UnsupportedDevice`] if a nonempty image is in device memory.
+    ///   With the `cuda` feature of this crate, also if an empty image is in device
+    ///   memory or if an image is in unified memory.
+    /// * [`ImageError::ReadOnlyDestination`] if `dst` is not empty and is read-only.
     ///
     /// # Example
     ///
@@ -116,6 +112,10 @@ impl AdaptiveThresholdMean {
         #[cfg(feature = "cuda")]
         if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
             return Err(ImageError::UnsupportedDevice);
+        }
+        // The kernel does not read or write empty images.
+        if !dst.storage.is_empty() {
+            check_host_pair(src, dst)?;
         }
 
         // The clamp avoids overflow and changes no comparison with a `u8` mean.
@@ -423,6 +423,7 @@ where
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let kernel = |src: &[T], dst: &mut [u8], _: usize| {
         // Only for one-byte values: with AVX2, `f32` images with three channels
@@ -488,6 +489,7 @@ where
     T: Copy + Send + Sync,
 {
     crate::color::kernel_common::check_size(src, dst)?;
+    check_host_pair(src, dst)?;
 
     let kernel = move |src: &[T], dst: &mut [T], _: usize| {
         for (dst_value, &value) in dst.iter_mut().zip(src) {
@@ -561,8 +563,9 @@ pub fn compute_otsu_threshold(src: &Image<u8, 1>) -> Result<u8, ImageError> {
 /// # Errors
 ///
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
-/// * [`ImageError::UnsupportedDevice`], with the `cuda` feature, if an image is
-///   in device or unified memory.
+/// * [`ImageError::UnsupportedDevice`] if an image is in device memory, or, with
+///   the `cuda` feature, in unified memory.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
 ///
 /// `dst` is not written when an error is returned.
 ///

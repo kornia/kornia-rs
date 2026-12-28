@@ -241,6 +241,8 @@ mod tests {
             BinaryArray::from_vec(vec![&[7u8, 8][..], &[9, 10, 11]]),
         );
         let img = Image::<u8, 1>::try_from_arrow(arr)?;
+        assert!(img.is_readonly());
+        assert!(!img.clone().is_readonly());
         assert_eq!(img.as_slice(), &[7, 8]);
 
         // A sliced (offset) binary array must use its own first value.

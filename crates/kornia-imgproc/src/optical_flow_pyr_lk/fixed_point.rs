@@ -351,6 +351,7 @@ impl LkPyramidU8 {
             }
             self.device.clear();
         }
+        crate::color::kernel_common::check_host(image)?;
         let reuse = self.win_size == win_size
             && self.levels.len() == sizes.len()
             && self

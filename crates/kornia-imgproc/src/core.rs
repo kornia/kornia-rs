@@ -1,4 +1,5 @@
 // reference: https://www.strchr.com/standard_deviation_in_one_pass
+use crate::color::kernel_common::{check_host, check_host_pair};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -16,6 +17,10 @@ use kornia_image::{Image, ImageError};
 /// A tuple containing the mean and standard deviation of the image.
 /// The first element of the tuple is the standard deviation and the
 /// second element is the mean.
+///
+/// # Panics
+///
+/// If `image` is in device memory.
 ///
 /// # Example
 ///
@@ -78,6 +83,14 @@ pub fn std_mean(image: &Image<u8, 3>) -> ([f64; 3], [f64; 3]) {
 /// # Returns
 ///
 /// The output image after applying the mask.
+///
+/// # Errors
+///
+/// The function does not change `dst` on error.
+///
+/// * [`ImageError::InvalidImageSize`] if the images differ in size.
+/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
 ///
 /// # Example
 ///
@@ -143,6 +156,10 @@ pub fn bitwise_and<const C: usize>(
         ));
     }
 
+    check_host_pair(src1, dst)?;
+    check_host(src2)?;
+    check_host(mask)?;
+
     // apply the mask to the image
 
     dst.as_slice_mut()
@@ -173,8 +190,11 @@ pub fn bitwise_and<const C: usize>(
 ///
 /// # Errors
 ///
-/// Returns [`ImageError::InvalidImageSize`] if any source height differs from
-/// the destination height or the combined width exceeds the destination width.
+/// The function does not change `dst` on error.
+///
+/// * [`ImageError::InvalidImageSize`] if the heights differ or `dst` is too narrow.
+/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
 ///
 /// # Example
 ///
@@ -233,6 +253,10 @@ pub fn hconcat<const C: usize>(
             dst.cols(),
             dst.rows(),
         ));
+    }
+
+    for img in src.iter().filter(|img| img.cols() * C != 0) {
+        check_host_pair(img, dst)?;
     }
 
     let dst_cols = dst.cols() * C;

@@ -7,6 +7,7 @@ use crate::parallel::prelude::*;
 
 use super::common::nearest_sample_u8;
 use super::kernels::process_affine_span;
+use crate::color::kernel_common::check_host_pair;
 use crate::interpolation::{validate_interpolation, InterpolationMode};
 use crate::parallel::{par_row_chunks_mut, par_rows_exact_mut};
 
@@ -169,6 +170,7 @@ pub fn warp_affine<const C: usize>(
     }
 
     let m_inv = inverse_affine_matrix(m)?;
+    check_host_pair(src, dst)?;
 
     let src_w = src.cols();
     let src_h = src.rows();
@@ -477,6 +479,7 @@ fn warp_affine_u8_bilinear<const C: usize>(
     }
 
     let m_inv = inverse_affine_matrix(m)?;
+    check_host_pair(src, dst)?;
     let src_w = src.cols() as i32;
     let src_h = src.rows() as i32;
     let src_stride = src.cols() * C;
@@ -558,6 +561,7 @@ fn warp_affine_u8_nearest<const C: usize>(
     }
 
     let m_inv = inverse_affine_matrix(m)?;
+    check_host_pair(src, dst)?;
     let (src_w, src_h) = (src.cols(), src.rows());
     let (src_w_f, src_h_f) = (src_w as f32, src_h as f32);
     let (dsx, dsy) = (m_inv[0], m_inv[3]);

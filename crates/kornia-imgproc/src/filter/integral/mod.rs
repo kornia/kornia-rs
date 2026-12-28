@@ -1,4 +1,4 @@
-use crate::color::kernel_common::check_size;
+use crate::color::kernel_common::{check_host_pair, check_size};
 use kornia_image::{Image, ImageError};
 
 /// CUDA kernels for integral image
@@ -63,6 +63,11 @@ pub fn integral_image_f32<const C: usize>(
         Ok(())
     });
 
+    // Without a row element there is nothing to read or write.
+    if src.cols() * C == 0 {
+        return Ok(());
+    }
+    check_host_pair(src, dst)?;
     kernels::integral_image_two_pass(src, dst);
     Ok(())
 }
@@ -134,6 +139,11 @@ pub fn integral_image_u8<const C: usize>(
         Ok(())
     });
 
+    // Without a row element there is nothing to read or write.
+    if src.cols() * C == 0 {
+        return Ok(());
+    }
+    check_host_pair(src, dst)?;
     kernels::integral_image_two_pass(src, dst);
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host, check_host_dst, check_host_pair};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
 
@@ -251,6 +252,10 @@ impl Padding2D {
 /// - The destination size does not match the padded source size.
 /// - `src` is empty, `dst` is nonempty, and the mode is not [`PaddingMode::Constant`].
 ///
+/// For a nonempty `dst`, these errors also leave `dst` unchanged:
+/// - [`ImageError::UnsupportedDevice`] if `dst` or a nonempty `src` is in device memory.
+/// - [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
+///
 /// # Example
 ///
 /// ```rust
@@ -319,6 +324,12 @@ where
         return Ok(());
     }
 
+    // The constant fill does not read an empty `src`.
+    if !src_empty {
+        check_host(src)?;
+    }
+    check_host_dst(dst)?;
+
     let new_data = dst.as_slice_mut();
     // Other modes overwrite the entire border after the center is copied.
     if matches!(padding_mode, PaddingMode::Constant) {
@@ -370,6 +381,8 @@ where
 /// - The source image has zero width or zero height.
 /// - The destination image is not square.
 /// - The destination size does not equal `max(src.width(), src.height())`.
+/// - An image is in device memory ([`ImageError::UnsupportedDevice`]).
+/// - The destination image is read-only ([`ImageError::ReadOnlyDestination`]).
 ///
 /// # Example
 ///
@@ -422,6 +435,7 @@ where
     }
 
     if src_width == src_height {
+        check_host_pair(src, dst)?;
         dst.as_slice_mut().copy_from_slice(src.as_slice());
         return Ok(());
     }

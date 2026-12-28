@@ -37,7 +37,8 @@ pub fn validate_interpolation(interpolation: InterpolationMode) -> Result<(), Im
 /// # Errors
 ///
 /// Returns [`ImageError::ChannelIndexOutOfBounds`] if `c >= C`, and
-/// [`ImageError::InvalidImageSize`] if the image is empty.
+/// [`ImageError::InvalidImageSize`] if the image is empty. Returns
+/// [`ImageError::UnsupportedDevice`] if the image is in device memory.
 pub fn interpolate_pixel<const C: usize>(
     image: &Image<f32, C>,
     u: f32,
@@ -57,6 +58,7 @@ pub fn interpolate_pixel<const C: usize>(
             1,
         ));
     }
+    crate::color::kernel_common::check_host(image)?;
     // Clamp into `[0, cols] x [0, rows]`: a no-op for in-range coordinates and,
     // past the far edge, every sampler already replicates the last pixel. Below
     // zero the samplers would otherwise blend/extrapolate (bilinear truncates

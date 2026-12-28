@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host_pair;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -162,6 +163,12 @@ fn copy_row<T: Copy>(src_row: &[T], dst_row: &mut [T]) {
 /// * `x` - The x-coordinate of the top-left corner of the region to crop.
 /// * `y` - The y-coordinate of the top-left corner of the region to crop.
 ///
+/// # Errors
+///
+/// * [`ImageError::PixelIndexOutOfBounds`] if the region is not fully inside `src`.
+/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
+///
 /// # Examples
 ///
 /// ```rust
@@ -209,6 +216,7 @@ where
     if dst.cols() == 0 || dst.rows() == 0 {
         return Ok(());
     }
+    check_host_pair(src, dst)?;
     let dst_cols = dst.cols();
     let src_cols = src.cols();
     let row_bytes = dst_cols * C * std::mem::size_of::<T>();

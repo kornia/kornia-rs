@@ -245,6 +245,7 @@ impl OrbDetector {
     }
 
     fn build_pyramid(&self, img: &Image<f32, 1>) -> Result<Vec<Image<f32, 1>>, ImageError> {
+        crate::color::kernel_common::check_host(img)?;
         let img = Image::from_size_slice(img.size(), img.as_slice())?;
 
         let base = img.size();
@@ -643,6 +644,7 @@ impl OrbDetector {
         img: &Image<u8, 1>,
         trace: bool,
     ) -> Result<Vec<ProcessedOctaveU8>, ImageError> {
+        crate::color::kernel_common::check_host(img)?;
         use std::sync::{Arc, OnceLock};
 
         let features_per_level = self.features_per_level();
@@ -907,6 +909,9 @@ impl OrbDetector {
             let Some(target) = self.level_size_u8(base, prev_size, octave) else {
                 break;
             };
+            if octave == 1 {
+                crate::color::kernel_common::check_host(src)?;
+            }
             let slot = octave - 1;
             if slot == pyramid.len() {
                 pyramid.push(Image::from_size_val(target, 0u8)?);
@@ -1026,6 +1031,9 @@ impl OrbDetector {
                 }
             }
         }
+        for level in levels {
+            crate::color::kernel_common::check_host(level)?;
+        }
         let per_octave = levels
             .par_iter()
             .enumerate()
@@ -1094,6 +1102,7 @@ impl OrbDetector {
         if self.n_scales == 0 {
             return Ok(());
         }
+        crate::color::kernel_common::check_host(src)?;
         let OrbScratch { levels, octave: ws } = scratch;
         self.features_per_level_into(&mut ws.features_per_level);
 

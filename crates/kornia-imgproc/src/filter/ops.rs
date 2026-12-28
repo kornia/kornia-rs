@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host_dst, check_host_pair};
 use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
 use kornia_image::{Image, ImageError, ImageSize};
@@ -117,6 +118,7 @@ pub fn box_blur_u8<const C: usize>(
     try_device!(src, dst, |stream| super::cuda::separable_blur_u8_cuda(
         src, dst, &ikx, &iky, stream
     ));
+    check_host_pair(src, dst)?;
     separable_blur_u8_striped(
         src.as_slice(),
         dst.as_slice_mut(),
@@ -277,6 +279,7 @@ pub fn box_blur_fast<const C: usize>(
     dst: &mut Image<f32, C>,
     sigma: (f32, f32),
 ) -> Result<(), ImageError> {
+    check_host_pair(src, dst)?;
     // The kernels are full box widths, always odd, and the filter takes a radius.
     let [x_radii, y_radii] = [sigma.0, sigma.1].map(|sigma| {
         kernels::box_blur_fast_kernels_1d(sigma, 3)
@@ -331,6 +334,9 @@ pub fn spatial_gradient_float<const C: usize>(
             dy.rows(),
         ));
     }
+
+    check_host_pair(src, dx)?;
+    check_host_dst(dy)?;
 
     let (sobel_x, sobel_y) = kernels::normalized_sobel_kernel3();
     let cols = src.cols();
@@ -399,6 +405,9 @@ pub fn spatial_gradient_float_parallel_row<const C: usize>(
             dy.rows(),
         ));
     }
+
+    check_host_pair(src, dx)?;
+    check_host_dst(dy)?;
 
     let (sobel_x, sobel_y) = kernels::normalized_sobel_kernel3();
     let cols = src.cols();
@@ -488,6 +497,9 @@ pub fn spatial_gradient_float_parallel<const C: usize>(
             dy.rows(),
         ));
     }
+
+    check_host_pair(src, dx)?;
+    check_host_dst(dy)?;
 
     let (sobel_x, sobel_y) = kernels::normalized_sobel_kernel3();
     let cols = src.cols();
@@ -635,6 +647,9 @@ pub fn scharr_spatial_gradient_float<const C: usize>(
             dy.rows(),
         ));
     }
+
+    check_host_pair(src, dx)?;
+    check_host_dst(dy)?;
 
     let (scharr_x, scharr_y) = kernels::normalized_scharr_kernel3();
     let cols = src.cols();
@@ -798,6 +813,7 @@ pub fn gaussian_blur_u8<const C: usize>(
             super::cuda::separable_blur_u8_cuda(src, dst, q8_taps(&ikx), q8_taps(&iky), stream)
         }
     });
+    check_host_pair(src, dst)?;
 
     // Binomial fast path ([`blur_u8_path`]): one H-pass and one V-pass of
     // halving-adds that stay in u8 (no widen/multiply/pack). Other k=3 sigmas

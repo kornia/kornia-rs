@@ -941,6 +941,13 @@ impl Preprocessor {
         if src.as_cudaslice().is_some() || dst.as_cudaslice().is_some() {
             return Err(PreprocessError::NotHostData);
         }
+        if !src.storage.domain().is_host_accessible() || !dst.storage.domain().is_host_accessible()
+        {
+            return Err(PreprocessError::NotHostData);
+        }
+        if dst.storage.is_readonly() {
+            return Err(ImageError::ReadOnlyDestination.into());
+        }
 
         let (dst_h, dst_w) = (dst.shape[2], dst.shape[3]);
         let pixels = dst_h * dst_w;

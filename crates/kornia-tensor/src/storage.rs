@@ -86,6 +86,15 @@ impl<T> TensorStorage<T> {
         self.owner.domain()
     }
 
+    /// Returns `true` if the storage is read-only.
+    ///
+    /// [`as_mut_slice`](Self::as_mut_slice) and [`as_mut_ptr`](Self::as_mut_ptr)
+    /// panic on read-only storage.
+    #[inline]
+    pub fn is_readonly(&self) -> bool {
+        self.owner.is_readonly()
+    }
+
     /// Returns the backend reported by the resource that owns this storage.
     ///
     /// ```rust
@@ -1067,6 +1076,8 @@ mod tests {
         };
         // buf is still alive here; s.as_slice() reads from buf
         assert_eq!(s.as_slice(), &[1u8, 2, 3, 4]);
+        assert!(s.is_readonly());
+        assert!(!TensorStorage::from_vec(vec![1u8], host_alloc()).is_readonly());
         // s drops here, buf drops after (stack order)
     }
 

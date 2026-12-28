@@ -90,6 +90,7 @@ impl LkFrame {
     pub fn new(image: &Image<u8, 1>, win: usize, frame_id: u64) -> Result<Self, LkWindowError> {
         check_window(win)?;
         check_size(image.size(), win)?;
+        crate::color::kernel_common::check_host(image)?;
         Ok(Self {
             levels: vec![copy_image(image)?],
             built: 1,
@@ -116,6 +117,7 @@ impl LkFrame {
     /// [`LkWindowError::ImageTooSmall`] when the image is smaller than a window.
     pub fn rebuild(&mut self, image: &Image<u8, 1>, frame_id: u64) -> Result<(), LkWindowError> {
         check_size(image.size(), self.win)?;
+        crate::color::kernel_common::check_host(image)?;
         if self.levels[0].size() == image.size() {
             self.levels[0]
                 .as_slice_mut()

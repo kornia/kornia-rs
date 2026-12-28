@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host, check_host_pair};
 use kornia_image::{Image, ImageError};
 use num_traits::Float;
 
@@ -52,6 +53,8 @@ where
             dst.height(),
         ));
     }
+    check_host_pair(src1, dst)?;
+    check_host(src2)?;
 
     // compute the weighted sum
     parallel::par_iter_rows_val_two(src1, src2, dst, |&src1_pixel, &src2_pixel, dst_pixel| {
@@ -163,6 +166,7 @@ where
             _ => return Err(ImageError::MixedResidency),
         }
     }
+    check_host_pair(src, dst)?;
 
     // Both adjust_brightness_f32 kernels mirror this addition and ordered clamp.
     if clip_output {

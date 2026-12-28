@@ -1,0 +1,1 @@
+`kornia_imgproc::contours::ContoursError` is now `#[non_exhaustive]` and has a new `Image(ImageError)` variant. `find_contours` returns this variant for an image in device memory; before, it caused a panic. To migrate, add a `_` arm to each `match` on `ContoursError`.
