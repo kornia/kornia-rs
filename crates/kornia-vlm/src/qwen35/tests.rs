@@ -320,9 +320,10 @@ fn validate_rejects_each_zero_dimension() -> TestResult {
 }
 
 #[test]
-fn validate_rejects_non_finite_floats() -> TestResult {
+fn validate_rejects_floats_outside_the_f32_range() -> TestResult {
     let config = Qwen35Config::from_json_str(CONFIG_0_8B)?;
-    for value in [f64::INFINITY, f64::NAN] {
+    // The last two are positive and finite, but infinite and zero as f32.
+    for value in [f64::INFINITY, f64::NAN, 1e39, 1e-46] {
         let mut theta = config.clone();
         theta.text_config.rope_parameters.rope_theta = value;
         let mut eps = config.clone();
