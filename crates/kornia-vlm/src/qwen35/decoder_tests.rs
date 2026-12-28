@@ -5,6 +5,7 @@ use std::fs;
 use safetensors::{tensor::TensorView, Dtype, SafeTensors};
 use serde_json::Value;
 
+use super::attention::{AttentionScratch, FullAttentionLayer, KvCache};
 use super::ops::*;
 use super::weights::{Qwen35Weights, WeightsError};
 use super::*;
@@ -15,11 +16,19 @@ const CONFIG_0_8B: &str = include_str!("../../tests/fixtures/qwen35/config_0.8b.
 const CONFIG: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_config.json");
 const MODEL: &[u8] = include_bytes!("../../tests/fixtures/qwen35/pr2_tiny_model.safetensors");
 const ORACLE: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_oracle.json");
+const LAYER: usize = 3;
 const PREFIX: &str = "model.language_model.layers.3.";
 /// Largest accepted difference from the reference activations.
 const TOLERANCE: f32 = 2e-6;
 const NORMS: [&str; 2] = ["input_layernorm", "post_attention_layernorm"];
 const MLP: [&str; 3] = ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
+const HEAD_NORMS: [&str; 2] = ["self_attn.q_norm", "self_attn.k_norm"];
+const ATTENTION: [&str; 4] = [
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+];
 
 fn full_name(name: &str) -> String {
     format!("{PREFIX}{name}.weight")
@@ -40,6 +49,30 @@ impl Checkpoint {
 
     fn tensor(&mut self, name: &str) -> TestResult<&mut (Dtype, Vec<usize>, Vec<u8>)> {
         Ok(self.0.get_mut(&full_name(name)).ok_or("tensor")?)
+    }
+
+    /// Overwrites the elements of a bf16 tensor for which `select(row, col)` holds; the elements
+    /// of a vector are rows.
+    fn fill(
+        &mut self,
+        name: &str,
+        value: f32,
+        select: impl Fn(usize, usize) -> bool,
+    ) -> TestResult {
+        let (_, shape, data) = self.tensor(name)?;
+        let cols = shape.get(1).copied().unwrap_or(1);
+        let bits = ((value.to_bits() >> 16) as u16).to_le_bytes();
+        for (i, element) in data.as_chunks_mut().0.iter_mut().enumerate() {
+            if select(i / cols, i % cols) {
+                *element = bits;
+            }
+        }
+        Ok(())
+    }
+
+    fn layer(&self) -> TestResult<Result<FullAttentionLayer, DecoderError>> {
+        let (config, (_dir, weights)) = (tiny_config()?, self.weights()?);
+        Ok(FullAttentionLayer::from_weights(&config, LAYER, &weights))
     }
 
     fn weights(&self) -> TestResult<(tempfile::TempDir, Qwen35Weights)> {
@@ -81,6 +114,54 @@ fn load_error(checkpoint: &Checkpoint, name: &str) -> TestResult<DecoderError> {
         load_mlp(checkpoint)?.err()
     };
     Ok(err.ok_or_else(|| format!("{name} loads"))?)
+}
+
+/// The tiny full attention layer with what it needs to run.
+struct Runner {
+    layer: FullAttentionLayer,
+    rope: TextRope,
+    cache: KvCache,
+    scratch: AttentionScratch,
+}
+
+impl Runner {
+    fn new(checkpoint: &Checkpoint, max_context_len: usize) -> TestResult<Self> {
+        let config = tiny_config()?;
+        let layer = checkpoint.layer()??;
+        let cache = KvCache::try_new(max_context_len, config.num_key_value_heads, config.head_dim)?;
+        Ok(Self {
+            rope: TextRope::new(&config)?,
+            scratch: AttentionScratch::new(&layer, &cache),
+            cache,
+            layer,
+        })
+    }
+
+    fn forward(&mut self, hidden: &[f32], position: usize) -> Result<Vec<f32>, DecoderError> {
+        let mut out = vec![0.0; hidden.len()];
+        let (cache, scratch) = (&mut self.cache, &mut self.scratch);
+        self.layer
+            .forward(hidden, &self.rope, position, cache, scratch, &mut out)?;
+        Ok(out)
+    }
+
+    fn self_attn(&mut self, hidden: &[f32], position: usize) -> Result<Vec<f32>, DecoderError> {
+        let mut out = vec![0.0; hidden.len()];
+        let (cache, scratch) = (&mut self.cache, &mut self.scratch);
+        self.layer
+            .forward_self_attn(hidden, &self.rope, position, cache, scratch, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Attention outputs of `hidden` from an empty cache, with the tiny checkpoint changed by `edit`.
+fn self_attn_with(
+    edit: impl Fn(&mut Checkpoint) -> TestResult,
+    hidden: &[f32],
+) -> TestResult<Vec<f32>> {
+    let mut checkpoint = Checkpoint::tiny()?;
+    edit(&mut checkpoint)?;
+    Ok(Runner::new(&checkpoint, 6)?.self_attn(hidden, 0)?)
 }
 
 /// The reason why the configuration check and the rotary embedding both reject `config`.
@@ -138,50 +219,6 @@ fn max_abs_diff_keeps_nan_and_every_error() {
 #[should_panic(expected = "max abs diff NaN")]
 fn assert_close_rejects_nan() {
     assert_close("nan", &[f32::NAN, 0.0], &[0.0; 2], f32::INFINITY);
-}
-
-#[test]
-fn norms_and_mlp_require_each_tensor() -> TestResult {
-    let checkpoint = Checkpoint::tiny()?;
-    for name in NORMS.into_iter().chain(MLP) {
-        let mut broken = checkpoint.clone();
-        broken.0.remove(&full_name(name)).ok_or("tensor")?;
-        let err = load_error(&broken, name)?;
-        assert!(
-            matches!(&err, DecoderError::Weights(WeightsError::MissingTensor(n)) if *n == full_name(name)),
-            "{name}: {err:?}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn norms_and_mlp_reject_other_shapes() -> TestResult {
-    let checkpoint = Checkpoint::tiny()?;
-    for name in NORMS.into_iter().chain(MLP) {
-        // The same bytes, as a transposed matrix or a row vector.
-        let mut broken = checkpoint.clone();
-        let (_, shape, _) = broken.tensor(name)?;
-        let original = shape.clone();
-        if shape.len() == 1 {
-            shape.insert(0, 1);
-        } else {
-            shape.reverse();
-        }
-        let changed = shape.clone();
-        assert_ne!(changed, original);
-        let DecoderError::Weights(err) = load_error(&broken, name)? else {
-            panic!("{name}")
-        };
-        assert!(
-            matches!(err, WeightsError::UnexpectedShape { .. }),
-            "{err:?}"
-        );
-        let name = full_name(name);
-        let expected = format!("tensor `{name}` has shape {changed:?}, expected {original:?}");
-        assert_eq!(err.to_string(), expected);
-    }
-    Ok(())
 }
 
 #[test]
@@ -558,5 +595,483 @@ fn norms_and_mlp_match_the_reference() -> TestResult {
             assert_close(&what, &got, &probe(step, name)?, TOLERANCE);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn layer_requires_each_of_its_tensors() -> TestResult {
+    let checkpoint = Checkpoint::tiny()?;
+    let names = [&NORMS[..], &HEAD_NORMS, &ATTENTION, &MLP].concat();
+    let stored = checkpoint.0.keys().filter(|name| name.starts_with(PREFIX));
+    assert_eq!((names.len(), stored.count()), (11, 11));
+    for name in names {
+        let mut broken = checkpoint.clone();
+        broken.0.remove(&full_name(name)).ok_or("tensor")?;
+        let err = broken.layer()?.unwrap_err();
+        assert!(
+            matches!(&err, DecoderError::Weights(WeightsError::MissingTensor(n)) if *n == full_name(name)),
+            "{name}: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn layer_rejects_other_shapes_and_dtypes() -> TestResult {
+    let checkpoint = Checkpoint::tiny()?;
+    for name in [&NORMS[..], &HEAD_NORMS, &ATTENTION, &MLP].concat() {
+        // The same bytes, as a transposed matrix or a row vector.
+        let mut broken = checkpoint.clone();
+        let (_, shape, _) = broken.tensor(name)?;
+        let original = shape.clone();
+        if shape.len() == 1 {
+            shape.insert(0, 1);
+        } else {
+            shape.reverse();
+        }
+        let changed = shape.clone();
+        assert_ne!(changed, original);
+        match broken.layer()?.unwrap_err() {
+            DecoderError::Weights(WeightsError::UnexpectedShape {
+                name: n,
+                expected,
+                got,
+            }) => assert_eq!((n, expected, got), (full_name(name), original, changed)),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    // Norms may be stored in f32, projections may not.
+    let vectors = [NORMS, HEAD_NORMS].concat().into_iter();
+    let matrices = [&ATTENTION[..], &MLP].concat().into_iter();
+    for (name, dtype, target) in vectors
+        .map(|name| (name, Dtype::F16, "f32"))
+        .chain(matrices.map(|name| (name, Dtype::F32, "bf16")))
+    {
+        let mut broken = checkpoint.clone();
+        let tensor = broken.tensor(name)?;
+        tensor.0 = dtype;
+        if dtype == Dtype::F32 {
+            tensor.2 = vec![0; tensor.2.len() * 2];
+        }
+        let DecoderError::Weights(err) = broken.layer()?.unwrap_err() else {
+            panic!("{name}")
+        };
+        assert!(matches!(err, WeightsError::InvalidDType { .. }), "{err:?}");
+        let name = full_name(name);
+        let expected = format!("cannot read tensor `{name}` of dtype {dtype} as {target}");
+        assert_eq!(err.to_string(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn layer_rejects_configs_it_cannot_run() -> TestResult {
+    let (_dir, weights) = Checkpoint::tiny()?.weights()?;
+    let config = tiny_config()?;
+    for (layer, expected) in [
+        (0, "invalid config: layer 0 is not full attention"),
+        (4, "invalid config: layer 4 is not full attention"),
+    ] {
+        let err = FullAttentionLayer::from_weights(&config, layer, &weights).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+    }
+    for (heads, kv_heads, head_dim) in [
+        (4, 0, 32),
+        (4, 3, 32),
+        (4, 8, 32),
+        (0, 2, 32),
+        (4, 2, 0),
+        // Overflows when doubled for the gate, and before that.
+        (4, 2, usize::MAX / 4),
+        (4, 2, usize::MAX),
+    ] {
+        let mut broken = config.clone();
+        broken.num_attention_heads = heads;
+        broken.num_key_value_heads = kv_heads;
+        broken.head_dim = head_dim;
+        let err = FullAttentionLayer::from_weights(&broken, LAYER, &weights).unwrap_err();
+        assert!(
+            matches!(&err, DecoderError::Config(Qwen35Error::InvalidConfig(reason)) if reason.starts_with("invalid attention heads")),
+            "[{heads}, {kv_heads}, {head_dim}]: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn layer_rejects_an_epsilon_that_is_not_positive_and_finite() -> TestResult {
+    let (_dir, weights) = Checkpoint::tiny()?.weights()?;
+    let mut config = tiny_config()?;
+    // The last two are positive and finite, but infinite and zero as f32.
+    for eps in [0.0, -1e-6, f64::NAN, f64::INFINITY, 1e39, 1e-46] {
+        config.rms_norm_eps = eps;
+        let err = FullAttentionLayer::from_weights(&config, LAYER, &weights).unwrap_err();
+        let expected = "invalid config: rms_norm_eps must be positive and finite as f32";
+        assert_eq!(err.to_string(), expected, "{eps}");
+    }
+    // The smallest accepted one still keeps the norms of a zero token finite.
+    config.rms_norm_eps = f64::from(f32::from_bits(1));
+    let mut runner = Runner::new(&Checkpoint::tiny()?, 1)?;
+    runner.layer = FullAttentionLayer::from_weights(&config, LAYER, &weights)?;
+    assert_eq!(runner.forward(&[0.0; 16], 0)?, [0.0; 16]);
+    Ok(())
+}
+
+#[test]
+fn each_query_is_followed_by_its_own_gate() -> TestResult {
+    let hidden = [1.0; 32];
+    let unchanged = self_attn_with(|_| Ok(()), &hidden)?;
+    for head in 0..4 {
+        // A closed gate and a zeroed output projection of the same head have the same effect.
+        let gate = (2 * head + 1) * 32..(2 * head + 2) * 32;
+        let closed =
+            |c: &mut Checkpoint| c.fill(ATTENTION[0], -100.0, |row, _| gate.contains(&row));
+        let output = head * 32..(head + 1) * 32;
+        let dropped =
+            |c: &mut Checkpoint| c.fill(ATTENTION[3], 0.0, |_, col| output.contains(&col));
+        let closed = self_attn_with(closed, &hidden)?;
+        assert_eq!(closed, self_attn_with(dropped, &hidden)?, "head {head}");
+        assert!(max_abs_diff(&unchanged, &closed) > 1e-3, "head {head}");
+    }
+    Ok(())
+}
+
+#[test]
+fn consecutive_queries_share_a_key_value_head() -> TestResult {
+    let hidden = [1.0; 32];
+    let unchanged = self_attn_with(|_| Ok(()), &hidden)?;
+    for kv_head in 0..2 {
+        // Without its values, exactly the two query heads of the group output nothing.
+        let values = kv_head * 32..(kv_head + 1) * 32;
+        let no_values =
+            |c: &mut Checkpoint| c.fill(ATTENTION[2], 0.0, |row, _| values.contains(&row));
+        let outputs = kv_head * 64..(kv_head + 1) * 64;
+        let dropped =
+            |c: &mut Checkpoint| c.fill(ATTENTION[3], 0.0, |_, col| outputs.contains(&col));
+        let no_values = self_attn_with(no_values, &hidden)?;
+        assert_eq!(no_values, self_attn_with(dropped, &hidden)?, "{kv_head}");
+        assert!(max_abs_diff(&unchanged, &no_values) > 1e-3, "{kv_head}");
+    }
+    Ok(())
+}
+
+#[test]
+fn query_and_key_norms_are_zero_centered() -> TestResult {
+    let hidden = probe("prefill", "layer_3_input_norm")?;
+    let with_norms = |q: f32, k: f32| {
+        let edit = |c: &mut Checkpoint| {
+            c.fill(HEAD_NORMS[0], q, |_, _| true)?;
+            c.fill(HEAD_NORMS[1], k, |_, _| true)
+        };
+        self_attn_with(edit, &hidden)
+    };
+    // A weight of -1 zeroes the queries or the keys, so every cached token counts the same.
+    let uniform = with_norms(-1.0, -1.0)?;
+    assert_eq!(with_norms(-1.0, 0.0)?, uniform);
+    assert_eq!(with_norms(0.0, -1.0)?, uniform);
+    let neutral = with_norms(0.0, 0.0)?;
+    assert!(max_abs_diff(&neutral, &uniform) > 1e-3);
+    // The scores depend only on the product of both scales.
+    let (q, k) = (with_norms(1.0, 0.0)?, with_norms(0.0, 1.0)?);
+    assert_close("scaled query or key", &q, &k, 1e-6);
+    assert!(max_abs_diff(&neutral, &q) > 1e-3);
+    // Such large scores would overflow an exponential.
+    assert!(with_norms(100.0, 100.0)?.iter().all(|v| v.is_finite()));
+    Ok(())
+}
+
+#[test]
+fn tokens_attend_only_to_the_past() -> TestResult {
+    let hidden = probe("prefill", "layer_3_in")?;
+    let run = |hidden: &[f32]| -> TestResult<Vec<f32>> {
+        Ok(Runner::new(&Checkpoint::tiny()?, 5)?.forward(hidden, 0)?)
+    };
+    let expected = run(&hidden)?;
+    for token in 0..5 {
+        let mut changed = hidden.clone();
+        for v in &mut changed[token * 16..(token + 1) * 16] {
+            *v = 1.0 - *v;
+        }
+        let got = run(&changed)?;
+        assert_eq!(got[..token * 16], expected[..token * 16], "{token}");
+        for (later, (got, expected)) in got.chunks(16).zip(expected.chunks(16)).enumerate() {
+            let changes = max_abs_diff(got, expected) > 1e-4;
+            assert_eq!(changes, later >= token, "{token} -> {later}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_rejects_bad_sizes() -> TestResult {
+    // The largest buffer that a `Vec` can ask for, which no allocator grants, and one above it.
+    let too_large = isize::MAX as usize / 4;
+    // Twice this overflows to a size that could be allocated.
+    let wraps_to_two = usize::MAX / 2 + 2;
+    for (len, heads, dim) in [
+        (0, 2, 4),
+        (3, 0, 4),
+        (3, 2, 0),
+        (wraps_to_two, 2, 1),
+        (wraps_to_two, 1, 2),
+        (too_large, 1, 1),
+        (too_large + 1, 1, 1),
+    ] {
+        let err = KvCache::try_new(len, heads, dim).unwrap_err();
+        assert!(matches!(
+            err,
+            DecoderError::Config(Qwen35Error::InvalidConfig(_))
+        ));
+        let expected = format!("invalid config: invalid cache size [{len}, {heads}, {dim}]");
+        assert_eq!(err.to_string(), expected);
+    }
+
+    let mut cache = KvCache::try_new(2, 2, 4)?;
+    for (k, v) in [(7, 8), (8, 7), (16, 16), (0, 0)] {
+        let result = cache.append(&vec![1.0; k], &vec![1.0; v]);
+        assert!(matches!(result, Err(DecoderError::InvalidInput(_))));
+        assert_eq!(cache.len(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_never_reallocates() -> TestResult {
+    let mut cache = KvCache::try_new(3, 2, 4)?;
+    let buffers = |c: &KvCache| [&c.k, &c.v].map(|b| (b.as_ptr(), b.capacity()));
+    let initial = buffers(&cache);
+    assert!(initial.iter().all(|(_, capacity)| *capacity >= 3 * 2 * 4));
+    for _ in 0..2 {
+        for len in 1..=3 {
+            cache.append(&[1.0; 8], &[2.0; 8])?;
+            assert_eq!((cache.len(), buffers(&cache)), (len, initial));
+        }
+        cache.reset();
+        assert_eq!((cache.len(), buffers(&cache)), (0, initial));
+    }
+    Ok(())
+}
+
+#[test]
+fn cache_overflow_changes_nothing() -> TestResult {
+    let mut cache = KvCache::try_new(2, 2, 4)?;
+    assert_eq!(cache.len(), 0);
+    for len in 1..=2 {
+        cache.append(&[1.0; 8], &[1.0; 8])?;
+        assert_eq!(cache.len(), len);
+    }
+    let err = cache.append(&[1.0; 8], &[1.0; 8]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "2 cached and 1 new tokens exceed the context length 2"
+    );
+    assert_eq!(cache.len(), 2);
+
+    // Two tokens do not fit after five in a cache of six: not even the first one is added.
+    let (prompt, next) = (
+        probe("prefill", "layer_3_in")?,
+        probe("decode_step_1", "layer_3_in")?,
+    );
+    let mut runner = Runner::new(&Checkpoint::tiny()?, 6)?;
+    let first = runner.forward(&prompt, 0)?;
+    let expected = runner.forward(&next, 5)?;
+    for _ in 0..2 {
+        runner.cache.reset();
+        assert_eq!(runner.cache.len(), 0);
+    }
+    // The six tokens still in the buffers do not count any more.
+    assert_eq!(runner.forward(&prompt, 0)?, first);
+    for result in [
+        runner.forward(&[1.0; 32], 5),
+        runner.self_attn(&[1.0; 32], 5),
+    ] {
+        assert!(matches!(
+            result,
+            Err(DecoderError::ContextLengthExceeded {
+                current: 5,
+                added: 2,
+                max: 6
+            })
+        ));
+        assert_eq!(runner.cache.len(), 5);
+    }
+    assert_eq!(runner.forward(&next, 5)?, expected);
+    assert_eq!(runner.cache.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn rope_of_another_head_size_leaves_the_cache_unchanged() -> TestResult {
+    let (prompt, next) = (
+        probe("prefill", "layer_3_in")?,
+        probe("decode_step_1", "layer_3_in")?,
+    );
+    let mut runner = Runner::new(&Checkpoint::tiny()?, 6)?;
+    runner.forward(&prompt, 0)?;
+    let expected = runner.forward(&next, 5)?;
+    runner.cache.reset();
+    runner.forward(&prompt, 0)?;
+
+    let other = TextRope::new(&config_with_sections([11, 11, 10], 32)?.text_config)?;
+    assert_eq!((runner.rope.head_dim(), other.head_dim()), (32, 256));
+    let rope = std::mem::replace(&mut runner.rope, other);
+    for result in [runner.forward(&next, 5), runner.self_attn(&next, 5)] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "invalid decoder input: rotary head has length 256, expected 32"
+        );
+        assert_eq!(runner.cache.len(), 5);
+    }
+    runner.rope = rope;
+    assert_eq!(runner.forward(&next, 5)?, expected);
+    Ok(())
+}
+
+#[test]
+fn layer_rejects_inputs_of_other_sizes() -> TestResult {
+    let config = tiny_config()?;
+    let layer = Checkpoint::tiny()?.layer()??;
+    let rope = TextRope::new(&config)?;
+    let mut wide = Checkpoint::tiny()?;
+    let mut wide_config = config.clone();
+    wide_config.intermediate_size = 64;
+    for name in MLP {
+        let (_, shape, data) = wide.tensor(name)?;
+        let dim = shape.iter().position(|d| *d == 32).ok_or("dim")?;
+        shape[dim] = 64;
+        *data = data.repeat(2);
+    }
+    let (_dir, weights) = wide.weights()?;
+    let wide = FullAttentionLayer::from_weights(&wide_config, LAYER, &weights)?;
+
+    let whole = "hidden states must be whole tokens";
+    let heads = "cache is for other heads";
+    let buffers = "scratch buffers are for another layer or a shorter cache";
+    let overflow = "position overflows";
+    let max = usize::MAX;
+    // Hidden and output lengths, position, cache heads and head size, length of the scratch cache.
+    let cases = [
+        ((32, 32, 0, (2, 32), 4), &layer, None),
+        ((32, 32, 0, (2, 32), 5), &layer, None),
+        ((16, 16, max - 1, (2, 32), 4), &layer, None),
+        ((32, 32, max - 2, (2, 32), 4), &layer, None),
+        ((16, 16, max, (2, 32), 4), &layer, Some(overflow)),
+        ((32, 32, max - 1, (2, 32), 4), &layer, Some(overflow)),
+        ((0, 0, 0, (2, 32), 4), &layer, Some(whole)),
+        ((15, 15, 0, (2, 32), 4), &layer, Some(whole)),
+        ((31, 31, 0, (2, 32), 4), &layer, Some(whole)),
+        (
+            (32, 16, 0, (2, 32), 4),
+            &layer,
+            Some("layer output has length 16, expected 32"),
+        ),
+        (
+            (32, 48, 0, (2, 32), 4),
+            &layer,
+            Some("layer output has length 48, expected 32"),
+        ),
+        ((32, 32, 0, (4, 32), 4), &layer, Some(heads)),
+        ((32, 32, 0, (2, 16), 4), &layer, Some(heads)),
+        ((32, 32, 0, (4, 16), 4), &layer, Some(heads)),
+        ((32, 32, 0, (2, 32), 3), &layer, Some(buffers)),
+        ((32, 32, 0, (2, 32), 4), &wide, Some(buffers)),
+    ];
+    for (sizes, scratch_layer, expected) in cases {
+        let (hidden, out, position, (heads, head_dim), scratch_len) = sizes;
+        let (hidden, mut out) = (vec![1.0; hidden], vec![9.0; out]);
+        let mut cache = KvCache::try_new(4, heads, head_dim)?;
+        let scratch_cache = KvCache::try_new(scratch_len, heads, head_dim)?;
+        let mut scratch = AttentionScratch::new(scratch_layer, &scratch_cache);
+        for run in [
+            FullAttentionLayer::forward,
+            FullAttentionLayer::forward_self_attn,
+        ] {
+            cache.reset();
+            let result = run(
+                &layer,
+                &hidden,
+                &rope,
+                position,
+                &mut cache,
+                &mut scratch,
+                &mut out,
+            );
+            let Some(reason) = expected else {
+                result?;
+                assert_eq!(cache.len(), hidden.len() / 16);
+                assert!(out.iter().all(|v| v.is_finite()), "{sizes:?}");
+                continue;
+            };
+            let expected = format!("invalid decoder input: {reason}");
+            assert_eq!(result.unwrap_err().to_string(), expected, "{sizes:?}");
+            assert_eq!(cache.len(), 0, "{sizes:?}");
+            assert!(out.iter().all(|v| *v == 9.0), "{sizes:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn full_attention_layer_matches_the_reference() -> TestResult {
+    let checkpoint = Checkpoint::tiny()?;
+    let mut attention = Runner::new(&checkpoint, 6)?;
+    let mut whole = Runner::new(&checkpoint, 6)?;
+    for (step, position, tokens) in [("prefill", 0, 5), ("decode_step_1", 5, 1)] {
+        let (normed, hidden) = (
+            probe(step, "layer_3_input_norm")?,
+            probe(step, "layer_3_in")?,
+        );
+        assert_eq!((normed.len(), hidden.len()), (tokens * 16, tokens * 16));
+        for (name, got) in [
+            ("layer_3_self_attn", attention.self_attn(&normed, position)?),
+            ("layer_3", whole.forward(&hidden, position)?),
+        ] {
+            let what = format!("{step} {name}");
+            assert_close(&what, &got, &probe(step, name)?, TOLERANCE);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn splitting_a_sequence_does_not_change_the_output() -> TestResult {
+    let hidden = [
+        probe("prefill", "layer_3_in")?,
+        probe("decode_step_1", "layer_3_in")?,
+    ]
+    .concat();
+    let run = |chunks: &[usize]| -> TestResult<Vec<f32>> {
+        let mut runner = Runner::new(&Checkpoint::tiny()?, 6)?;
+        let mut out = Vec::new();
+        for &len in chunks {
+            let start = runner.cache.len();
+            out.extend(runner.forward(&hidden[start * 16..(start + len) * 16], start)?);
+        }
+        assert_eq!(runner.cache.len(), 6);
+        Ok(out)
+    };
+    let expected = run(&[5, 1])?;
+    for chunks in [&[3, 2, 1][..], &[1; 6], &[6]] {
+        let what = format!("chunks {chunks:?} against [5, 1]");
+        assert_close(&what, &run(chunks)?, &expected, 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn positions_are_independent_of_the_cache_length() -> TestResult {
+    let (prompt, next) = (
+        probe("prefill", "layer_3_in")?,
+        probe("decode_step_1", "layer_3_in")?,
+    );
+    let run = |start: usize, gap: usize| -> TestResult<Vec<f32>> {
+        let mut runner = Runner::new(&Checkpoint::tiny()?, 6)?;
+        runner.forward(&prompt, start)?;
+        Ok(runner.forward(&next, start + 5 + gap)?)
+    };
+    let expected = run(0, 0)?;
+    // Attention sees only the differences between positions.
+    assert_close("shifted by 7", &run(7, 0)?, &expected, 1e-5);
+    assert!(max_abs_diff(&run(0, 7)?, &expected) > 1e-3);
     Ok(())
 }

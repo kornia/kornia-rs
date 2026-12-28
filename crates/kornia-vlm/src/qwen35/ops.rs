@@ -12,6 +12,12 @@ pub(crate) enum DecoderError {
     Config(#[from] Qwen35Error),
     #[error("invalid decoder input: {0}")]
     InvalidInput(String),
+    #[error("{current} cached and {added} new tokens exceed the context length {max}")]
+    ContextLengthExceeded {
+        current: usize,
+        added: usize,
+        max: usize,
+    },
 }
 
 /// Checks the length of the slice called `what`.
@@ -214,6 +220,11 @@ impl TextRope {
             head_dim: cfg.head_dim,
             pairs: (0..count).map(pair).collect(),
         })
+    }
+
+    /// Dimensions of the heads that [`apply_3d`](Self::apply_3d) rotates.
+    pub(crate) fn head_dim(&self) -> usize {
+        self.head_dim
     }
 
     /// Rotates `head` in place by a position; dimensions past the rotated ones do not change.
