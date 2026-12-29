@@ -55,6 +55,7 @@
 
 use faer::prelude::Solve;
 use faer::Mat;
+use kornia_algebra::optim::{RobustLoss, TukeyLoss};
 use kornia_algebra::{Vec3AF32, Vec3F64, SE3F32};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use thiserror::Error;
@@ -132,18 +133,37 @@ const MAX_LM_DIAGONAL: f32 = 1e24;
 /// `f32::MAX ≈ 3.4e38`.
 const MAX_INITIAL_LAMBDA: f32 = 1e10;
 
+/// Resolve each scale once, before the observation loop. Tukey uses the
+/// squared cutoff directly so rounding a square root cannot move the cutoff.
+#[derive(Clone, Copy)]
+enum SchurLoss {
+    Identity,
+    Huber(f32),
+    Cauchy(f32),
+    Tukey(TukeyLoss),
+}
+
+impl SchurLoss {
+    fn new(kind: RobustKernelKind, scale_sq: f32) -> Self {
+        match kind {
+            RobustKernelKind::Identity => Self::Identity,
+            RobustKernelKind::Huber => Self::Huber(scale_sq.sqrt()),
+            RobustKernelKind::Cauchy => Self::Cauchy(scale_sq.sqrt()),
+            RobustKernelKind::Tukey => {
+                TukeyLoss::from_scale_sq(scale_sq).map_or(Self::Identity, Self::Tukey)
+            }
+        }
+    }
+}
+
 /// IRLS weight `w = ρ'(s)` for `s = ‖r‖²`. The residual and its Jacobian rows are scaled by √w,
 /// which is what makes the normal equations those of the robust problem.
-///
-/// `Tukey` deliberately falls back to `Cauchy`, matching `BaParams::robust`'s documented fallback
-/// and `ba::build_robust_loss`. NOTE this disagrees with `impl RobustKernel for RobustKernelKind`
-/// in [`crate::ransac`], which dispatches `Tukey` to the real hard redescender — the same enum
-/// value means two different kernels depending on which module consumes it.
 #[inline]
-fn robust_weight(kind: RobustKernelKind, scale: f32, r_sq: f32) -> f32 {
-    match kind {
-        RobustKernelKind::Identity => 1.0,
-        RobustKernelKind::Huber => {
+fn robust_weight(loss: SchurLoss, r_sq: f32) -> f32 {
+    match loss {
+        SchurLoss::Identity => 1.0,
+        SchurLoss::Tukey(loss) => loss.weight(r_sq),
+        SchurLoss::Huber(scale) => {
             // Knee tested as `s <= scale²`, NOT `sqrt(s) <= scale`, to match
             // `kornia_algebra::optim::losses::HuberLoss::weight`. In f32 `sqrt` and squaring
             // round differently, so the two predicates disagree for `s` within an ulp of
@@ -155,7 +175,7 @@ fn robust_weight(kind: RobustKernelKind, scale: f32, r_sq: f32) -> f32 {
                 scale / r_sq.sqrt()
             }
         }
-        RobustKernelKind::Cauchy | RobustKernelKind::Tukey => {
+        SchurLoss::Cauchy(scale) => {
             let s2 = scale * scale;
             s2 / (s2 + r_sq)
         }
@@ -170,10 +190,11 @@ fn robust_weight(kind: RobustKernelKind, scale: f32, r_sq: f32) -> f32 {
 /// `½k‖r‖` where the loss is `k‖r‖ − k²/2`, so it moves at HALF the true rate on every
 /// downweighted observation, and a step's measured reduction comes out halved.
 #[inline]
-fn robust_cost(kind: RobustKernelKind, scale: f32, r_sq: f32) -> f32 {
-    match kind {
-        RobustKernelKind::Identity => 0.5 * r_sq,
-        RobustKernelKind::Huber => {
+fn robust_cost(loss: SchurLoss, r_sq: f32) -> f32 {
+    match loss {
+        SchurLoss::Identity => 0.5 * r_sq,
+        SchurLoss::Tukey(loss) => 0.5 * loss.rho(r_sq),
+        SchurLoss::Huber(scale) => {
             // Same knee predicate as `robust_weight` — they are a derivative pair and must
             // switch branches on the identical condition.
             if r_sq <= scale * scale {
@@ -182,8 +203,7 @@ fn robust_cost(kind: RobustKernelKind, scale: f32, r_sq: f32) -> f32 {
                 scale * r_sq.sqrt() - 0.5 * scale * scale
             }
         }
-        // Tukey shares Cauchy's weight here, so it shares Cauchy's loss too.
-        RobustKernelKind::Cauchy | RobustKernelKind::Tukey => {
+        SchurLoss::Cauchy(scale) => {
             let s2 = scale * scale;
             // `ln_1p`, NOT `(1.0 + x).ln()`. In f32 the latter quantises `x` to multiples of
             // ~1.19e-7 before taking the log, which is exactly the converged regime this cost
@@ -1287,7 +1307,8 @@ fn sparse_llt_solve(
 /// accept test compares the true robust cost ½ρ(s)), plus `max_iterations`,
 /// `initial_lambda` and `cost_tolerance`.
 ///
-/// `RobustKernelKind::Tukey` maps to Cauchy, as it does in `BaParams::robust`. A non-finite or
+/// Tukey needs a good starting estimate (for example from RANSAC). Rejected
+/// observations retain their capped cost but have zero weight. A non-finite or
 /// non-positive `BaParams::robust_scale_sq` collapses to plain L2 for every kernel, as
 /// `BaParams::robust_scale_sq` documents.
 ///
@@ -1538,7 +1559,7 @@ fn bundle_adjust_schur_impl(
     // A non-finite or non-positive `robust_scale_sq` collapses to plain L2, matching what
     // `BaParams::robust_scale_sq` documents ("Default `f32::INFINITY` collapses to the L2 fast
     // path even for non-Identity kernel choices") and what `ba::build_robust_loss` enforces for
-    // the non-Schur solver. Without this, `Cauchy`/`Tukey` at the DEFAULT scale give
+    // the non-Schur solver. Without this, `Cauchy` at the DEFAULT scale gives
     // `w = inf/inf` and `cost = 0.5·inf·ln(1) = inf·0`, i.e. NaN — and since `NaN < cost` is
     // false, every step is rejected and the solver returns its input poses with `Ok`.
     let robust = if params.robust_scale_sq.is_finite() && params.robust_scale_sq > 0.0 {
@@ -1550,22 +1571,22 @@ fn bundle_adjust_schur_impl(
     // no floor, and the guard above has already excluded the non-finite and non-positive cases, so
     // a floor could only make the two solvers disagree: at `robust_scale_sq = 1e-20` a floor gives
     // this solver a knee 1e4x wider than `ba::bundle_adjust` gets from the same `BaParams`.
-    let robust_scale = params.robust_scale_sq.sqrt();
+    let loss = SchurLoss::new(robust, params.robust_scale_sq);
     // Separate knee for the σ-WHITENED residual families (depth measurements, motion priors).
     // `0.0` — the default — reuses the reprojection knee, so nothing changes for callers that do
     // not set it. See `BaParams::depth_robust_scale_sq` for why sharing one knee across two
     // different residual units silently throws the whitened family away.
     //
     // Bound BEFORE the closures below shadow the free functions of the same name.
-    let depth_scale = if params.depth_robust_scale_sq > 0.0 {
-        params.depth_robust_scale_sq.sqrt()
+    let depth_loss = if params.depth_robust_scale_sq > 0.0 {
+        SchurLoss::new(robust, params.depth_robust_scale_sq)
     } else {
-        robust_scale
+        loss
     };
-    let depth_weight = |r_sq: f32| -> f32 { robust_weight(robust, depth_scale, r_sq) };
-    let depth_cost = |r_sq: f32| -> f32 { robust_cost(robust, depth_scale, r_sq) };
-    let robust_weight = |r_sq: f32| -> f32 { robust_weight(robust, robust_scale, r_sq) };
-    let robust_cost = |r_sq: f32| -> f32 { robust_cost(robust, robust_scale, r_sq) };
+    let depth_weight = |r_sq: f32| robust_weight(depth_loss, r_sq);
+    let depth_cost = |r_sq: f32| robust_cost(depth_loss, r_sq);
+    let robust_weight = |r_sq: f32| robust_weight(loss, r_sq);
+    let robust_cost = |r_sq: f32| robust_cost(loss, r_sq);
 
     // Clamped, because `MAX_LM_DIAGONAL`'s overflow argument assumes a bounded λ. That bound
     // otherwise holds only via the `λ > 1e10` breaks on the reject and factorisation-failure
@@ -1780,7 +1801,7 @@ fn bundle_adjust_schur_impl(
 
                 // ── Apply IRLS robust weight to the depth residual ────────
                 // The depth residual is a single scalar r_z (already scaled by
-                // 1/σ_depth). Use the same Huber/Cauchy gate as the
+                // 1/σ_depth). Use the same robust kernel as the
                 // reprojection path so outlier depth measurements (e.g.
                 // boundary mis-samples) do not dominate the normal equations.
                 // The gate uses ‖r_z‖² of the *whitened* residual, matching
@@ -3614,17 +3635,15 @@ mod tests {
             RobustKernelKind::Identity,
             RobustKernelKind::Huber,
             RobustKernelKind::Cauchy,
-            // Tukey is aliased to Cauchy here; included so the alias is pinned rather than
-            // merely assumed.
             RobustKernelKind::Tukey,
         ] {
+            let loss = SchurLoss::new(kind, scale * scale);
             // Straddle the knee: inside, at, and well past it.
             for &r in &[0.1_f32, 0.9, 1.4, 1.5, 1.6, 3.0, 10.0] {
                 let s = r * r;
                 let h = 1e-3_f32 * s.max(1.0);
-                let d_num =
-                    (robust_cost(kind, scale, s + h) - robust_cost(kind, scale, s - h)) / (2.0 * h);
-                let d_ana = 0.5 * robust_weight(kind, scale, s);
+                let d_num = (robust_cost(loss, s + h) - robust_cost(loss, s - h)) / (2.0 * h);
+                let d_ana = 0.5 * robust_weight(loss, s);
                 assert!(
                     (d_num - d_ana).abs() <= 2e-3 * d_ana.abs().max(1e-3),
                     "{kind:?} at r={r}: d/ds cost = {d_num}, but w/2 = {d_ana}"
@@ -3637,15 +3656,13 @@ mod tests {
     /// Pinning the factor keeps the regression legible if the above ever fails.
     #[test]
     fn huber_surrogate_moves_at_half_the_true_rate() {
-        let scale = 1.0_f32;
+        let loss = SchurLoss::new(RobustKernelKind::Huber, 1.0);
         for &r in &[1.5_f32, 3.0, 10.0] {
             let s = r * r;
             let h = 1e-4_f32 * s;
-            let surrogate = |s: f32| 0.5 * robust_weight(RobustKernelKind::Huber, scale, s) * s;
+            let surrogate = |s: f32| 0.5 * robust_weight(loss, s) * s;
             let d_surr = (surrogate(s + h) - surrogate(s - h)) / (2.0 * h);
-            let d_true = (robust_cost(RobustKernelKind::Huber, scale, s + h)
-                - robust_cost(RobustKernelKind::Huber, scale, s - h))
-                / (2.0 * h);
+            let d_true = (robust_cost(loss, s + h) - robust_cost(loss, s - h)) / (2.0 * h);
             let ratio = d_surr / d_true;
             assert!(
                 (ratio - 0.5).abs() < 1e-2,
@@ -3717,7 +3734,8 @@ mod tests {
                 if r_sq > scale * scale {
                     saturated += 1;
                 }
-                expected += robust_cost(RobustKernelKind::Huber, scale, r_sq);
+                expected +=
+                    robust_cost(SchurLoss::new(RobustKernelKind::Huber, scale * scale), r_sq);
             }
 
             assert!(
@@ -3799,6 +3817,7 @@ mod tests {
         let scale = 1.5_f32;
         let huber = HuberLoss::new(scale).unwrap();
         let cauchy = CauchyLoss::new(scale).unwrap();
+        let tukey = TukeyLoss::new(scale).unwrap();
         // Straddle the knee tightly: consecutive f32 values either side of scale².
         let knee = scale * scale;
         let radii = [
@@ -3817,8 +3836,9 @@ mod tests {
                 (RobustKernelKind::Identity, IdentityLoss.weight(s)),
                 (RobustKernelKind::Huber, huber.weight(s)),
                 (RobustKernelKind::Cauchy, cauchy.weight(s)),
+                (RobustKernelKind::Tukey, tukey.weight(s)),
             ] {
-                let ours = robust_weight(kind, scale, s);
+                let ours = robust_weight(SchurLoss::new(kind, scale * scale), s);
                 assert!(
                     (ours - theirs).abs() <= 1e-4 * theirs.abs().max(f32::MIN_POSITIVE),
                     "{kind:?} at r={r}: ba_schur weight {ours} != kornia-algebra weight {theirs}"
@@ -3837,6 +3857,7 @@ mod tests {
         let scale = 1.5_f32;
         let huber = HuberLoss::new(scale).unwrap();
         let cauchy = CauchyLoss::new(scale).unwrap();
+        let tukey = TukeyLoss::new(scale).unwrap();
         // The small radii matter as much as the large ones. An earlier revision stopped at 0.1,
         // and that was the only reason this test and `cauchy_cost_is_accurate_for_small_residuals`
         // could coexist: `CauchyLoss::rho` used `(1.0 + x).ln()` and was 28% low at r=1e-3, so
@@ -3848,8 +3869,9 @@ mod tests {
                 (RobustKernelKind::Identity, IdentityLoss.rho(s)),
                 (RobustKernelKind::Huber, huber.rho(s)),
                 (RobustKernelKind::Cauchy, cauchy.rho(s)),
+                (RobustKernelKind::Tukey, tukey.rho(s)),
             ] {
-                let ours = robust_cost(kind, scale, s);
+                let ours = robust_cost(SchurLoss::new(kind, scale * scale), s);
                 // Relative only — an absolute floor would let the small-r cases pass vacuously,
                 // which is exactly how the earlier revision hid the divergence.
                 assert!(
@@ -3870,7 +3892,7 @@ mod tests {
             for &r in &[1e-4_f32, 1e-3, 1e-2, 0.1] {
                 let s = r * r;
                 // For s << scale², ½ρ(s) → ½s.
-                let ours = robust_cost(RobustKernelKind::Cauchy, scale, s);
+                let ours = robust_cost(SchurLoss::new(RobustKernelKind::Cauchy, scale * scale), s);
                 let quadratic = 0.5 * s;
                 assert!(
                     ours > 0.0,
@@ -3935,6 +3957,49 @@ mod tests {
         (vec![pose0, pose1], perturbed, obs, cam)
     }
 
+    #[test]
+    fn tukey_rejecting_a_pixel_still_allows_its_depth_to_move_the_point() {
+        let obs = BaObservation {
+            pixel: [420.0, 240.0],
+            fixed_pose: true,
+            ..Default::default()
+        }
+        .with_depth(5.0, 1.0);
+        let params = BaParams {
+            robust: RobustKernelKind::Tukey,
+            robust_scale_sq: 0.25,
+            depth_robust_scale_sq: 4.0,
+            ..Default::default()
+        };
+        let result = bundle_adjust_schur(
+            &[Pose3d::IDENTITY],
+            &[Vec3F64::new(0.0, 0.0, 6.0)],
+            &[obs],
+            &test_camera(),
+            &params,
+        )
+        .unwrap();
+        assert!((result.points[0].z - 5.0).abs() < 1e-4);
+        assert!(result.points[0].x.abs() < 1e-6);
+        assert!((result.final_cost - 0.25 / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tukey_bundle_adjustment_recovers_clean_projections() {
+        let (poses, points, obs, camera) = perturbed_two_view_problem();
+        let params = BaParams {
+            robust: RobustKernelKind::Tukey,
+            robust_scale_sq: 20.0 * 20.0,
+            ..Default::default()
+        };
+        for result in [
+            crate::ba::bundle_adjust(&poses, &points, &obs, &camera, &params).unwrap(),
+            bundle_adjust_schur(&poses, &points, &obs, &camera, &params).unwrap(),
+        ] {
+            assert!(result.final_cost < 1e-4, "cost={}", result.final_cost);
+        }
+    }
+
     /// `BaParams::robust_scale_sq` documents that its `f32::INFINITY` default "collapses to the
     /// L2 fast path even for non-Identity kernel choices", and `ba::build_robust_loss` enforces
     /// that for the non-Schur solver. Before the guard, `Cauchy` at the default scale made every
@@ -3942,13 +4007,6 @@ mod tests {
     /// returned its INPUT poses with `Ok` and no error.
     #[test]
     fn infinite_robust_scale_collapses_to_l2_instead_of_nan() {
-        // Unit-level: the kernels themselves must not produce NaN at the default scale.
-        for kind in [RobustKernelKind::Cauchy, RobustKernelKind::Tukey] {
-            let w = robust_weight(kind, f32::INFINITY, 4.0);
-            let c = robust_cost(kind, f32::INFINITY, 4.0);
-            assert!(w.is_nan() && c.is_nan(), "precondition for the guard below");
-        }
-
         // Solver-level: the guard must make Cauchy-with-default-scale behave exactly like L2.
         let (poses, points, obs, cam) = perturbed_two_view_problem();
         let l2 = bundle_adjust_schur(
@@ -3962,6 +4020,20 @@ mod tests {
             },
         )
         .unwrap();
+        let tukey = bundle_adjust_schur(
+            &poses,
+            &points,
+            &obs,
+            &cam,
+            &BaParams {
+                max_iterations: 20,
+                robust: RobustKernelKind::Tukey,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tukey.points, l2.points);
+        assert_eq!(tukey.final_cost, l2.final_cost);
         let cauchy_default_scale = bundle_adjust_schur(
             &poses,
             &points,
@@ -4740,7 +4812,7 @@ mod tests {
         // With Huber: outlier is downweighted, reconstruction is much better.
         // Huber caps the GRADIENT contribution at the scale parameter (it does
         // not zero it out — that would require a redescending kernel like
-        // Cauchy/Tukey). With robust_scale_sq=5.99 and a 25 σ outlier we still
+        // Tukey). With robust_scale_sq=5.99 and a 25 σ outlier we still
         // get ~scale/r_abs ≈ 10% weight; combined with point uncertainty from
         // the 2× scale-drift init, the outlier-affected point converges to
         // O(few cm) of residual error, vs decimetres without Huber.
