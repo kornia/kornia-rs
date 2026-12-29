@@ -909,14 +909,18 @@ impl OrbDetector {
             let Some(target) = self.level_size_u8(base, prev_size, octave) else {
                 break;
             };
-            if octave == 1 {
-                crate::color::kernel_common::check_host(src)?;
-            }
             let slot = octave - 1;
-            if slot == pyramid.len() {
-                pyramid.push(Image::from_size_val(target, 0u8)?);
-            } else if pyramid[slot].size() != target {
-                pyramid[slot] = Image::from_size_val(target, 0u8)?;
+            if pyramid.get(slot).is_none_or(|level| level.size() != target) {
+                // The new level is in host memory. A reused level can be on the device of `src`.
+                if octave == 1 {
+                    crate::color::kernel_common::check_host(src)?;
+                }
+                let level = Image::from_size_val(target, 0u8)?;
+                if slot == pyramid.len() {
+                    pyramid.push(level);
+                } else {
+                    pyramid[slot] = level;
+                }
             }
             if octave == 1 {
                 resize_fast_u8(src, &mut pyramid[0], InterpolationMode::Bilinear)?;

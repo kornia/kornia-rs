@@ -883,7 +883,8 @@ impl Preprocessor {
     /// [`PreprocessError::UnsupportedChannels`] if `C` is not 3 or 4;
     /// [`PreprocessError::NotDeviceImage`] / [`PreprocessError::NotDeviceTensor`] if a
     /// CUDA preprocessor gets host operands; [`PreprocessError::NotHostData`] if a CPU
-    /// preprocessor gets device operands; [`PreprocessError::Cuda`] on a launch failure.
+    /// preprocessor gets device operands; [`PreprocessError::Image`] if a CPU preprocessor
+    /// gets a read-only `dst`; [`PreprocessError::Cuda`] on a launch failure.
     pub fn run<const C: usize>(
         &self,
         src: &Image<u8, C>,

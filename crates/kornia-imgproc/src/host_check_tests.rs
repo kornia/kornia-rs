@@ -11,6 +11,7 @@ use crate::{
     crop::crop_image,
     depth::{flying_pixel_mask, invalidate_masked_depth},
     distance_transform::{distance_transform_vanilla, DistanceTransformExecutor},
+    draw::{draw_filled_polygon, draw_line, draw_polygon},
     enhance::{add_weighted, adjust_brightness},
     features::*,
     filter::*,
@@ -50,6 +51,7 @@ const NO_PADDING: Padding2D = Padding2D {
 const CONSTANT: PaddingMode = PaddingMode::Constant;
 const BILINEAR: InterpolationMode = InterpolationMode::Bilinear;
 const AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+const TRIANGLE: [(i64, i64); 3] = [(0, 0), (0, 7), (7, 0)];
 const PERSPECTIVE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// Borrows zero pixels as read-only host memory or as device memory.
@@ -106,6 +108,9 @@ fn rejects_readonly_dst() {
         "spatial_padding" => spatial_padding(g, &mut dst(), NO_PADDING, CONSTANT, [0]),
         "spatial_padding, empty src" => spatial_padding(empty, &mut dst(), fill, CONSTANT, [0]),
         "pad_to_square" => pad_to_square(g, &mut dst(), CONSTANT, [0]),
+        "draw_line" => draw_line(&mut dst(), (0, 0), (7, 7), [1], 1),
+        "draw_polygon" => draw_polygon(&mut dst(), &TRIANGLE, [1], 1),
+        "draw_filled_polygon" => draw_filled_polygon(&mut dst(), &TRIANGLE, [1], [1], 0),
 
         "linear_rgb_from_rgb" => linear_rgb_from_rgb(f3, &mut dst()),
         "rgb_from_lab f64" => rgb_from_lab(d3, &mut dst()),
@@ -278,6 +283,7 @@ fn rejects_device_image_without_writing() {
         "bitwise_and mask" => bitwise_and(hg, hg, dst, g),
         "spatial_padding" => spatial_padding(g, dst, NO_PADDING, CONSTANT, [0]),
         "pad_to_square" => pad_to_square(g, dst, CONSTANT, [0]),
+        "draw_line" => draw_line(&mut borrowed(SIZE, device), (0, 0), (7, 7), [1], 1),
         "gray_from_rgb" => gray_from_rgb(g3, dst),
         "lab_from_rgb" => lab_from_rgb(f3, &mut host(SIZE)),
         "rgb_from_yuyv" => rgb_from_yuyv(&[0; 128], &mut borrowed(SIZE, device)),
@@ -314,6 +320,8 @@ fn rejects_device_image_without_writing() {
         "DistanceTransformExecutor" => DistanceTransformExecutor::new().execute(f),
         "OrbDetector::detect" => OrbDetector::new().detect(f),
         "OrbDetector::extract" => OrbDetector::new().extract(f, &[], &[], &[]),
+        "OrbDetector::build_pyramid_u8_into" =>
+            OrbDetector::new().build_pyramid_u8_into(g, &mut Vec::new()),
         "OrbDetector::detect_and_extract_u8" => OrbDetector::new().detect_and_extract_u8(g),
         "OrbDetector::detect_and_extract_u8_into" => OrbDetector::new()
             .detect_and_extract_u8_into(g, &mut OrbScratch::default(), &mut OrbFeatures::default()),

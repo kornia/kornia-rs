@@ -1,4 +1,5 @@
-use kornia_image::Image;
+use crate::color::kernel_common::check_host_dst;
+use kornia_image::{Image, ImageError};
 
 /// Draws a line on an image inplace.
 ///
@@ -26,19 +27,21 @@ use kornia_image::Image;
 /// * `color` - The color of the line as an array of `C` elements.
 /// * `thickness` - The thickness of the line.
 ///
-/// # Panics
+/// # Errors
 ///
-/// If `img` is in device memory or is read-only.
+/// * [`ImageError::UnsupportedDevice`] if `img` is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `img` is read-only. Clone it to get a writable image.
 pub fn draw_line<const C: usize>(
     img: &mut Image<u8, C>,
     p0: (i64, i64),
     p1: (i64, i64),
     color: [u8; C],
     thickness: usize,
-) {
+) -> Result<(), ImageError> {
     if thickness == 0 {
-        return;
+        return Ok(());
     }
+    check_host_dst(img)?;
 
     // Walk the line from the smaller x to the larger x, as OpenCV does, so that the
     // result is independent of the order of the endpoints (Bresenham's rounding of the
@@ -116,6 +119,8 @@ pub fn draw_line<const C: usize>(
             y0 += sy;
         }
     }
+
+    Ok(())
 }
 
 /// Draws a polygon on an image inplace.
@@ -127,17 +132,18 @@ pub fn draw_line<const C: usize>(
 /// * `color` - The color of the polygon lines as an array of `C` elements.
 /// * `thickness` - The thickness of the polygon lines.
 ///
-/// # Panics
+/// # Errors
 ///
-/// If `img` is in device memory or is read-only.
+/// * [`ImageError::UnsupportedDevice`] if `img` is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `img` is read-only. Clone it to get a writable image.
 pub fn draw_polygon<const C: usize>(
     img: &mut Image<u8, C>,
     points: &[(i64, i64)],
     color: [u8; C],
     thickness: usize,
-) {
+) -> Result<(), ImageError> {
     if points.len() < 3 {
-        return;
+        return Ok(());
     }
 
     let num_points = points.len();
@@ -146,8 +152,10 @@ pub fn draw_polygon<const C: usize>(
         let start = points[i];
         // mod to close the polygon
         let end = points[(i + 1) % num_points];
-        draw_line(img, start, end, color, thickness);
+        draw_line(img, start, end, color, thickness)?;
     }
+
+    Ok(())
 }
 
 /// Draws a colored polygon on an image inplace.
@@ -162,20 +170,22 @@ pub fn draw_polygon<const C: usize>(
 /// * `line_color` - The color of the pen used to draw the polygon.
 /// * `thickness` - The thickness of the polygon lines.
 ///
-/// # Panics
+/// # Errors
 ///
-/// If `img` is in device memory or is read-only.
+/// * [`ImageError::UnsupportedDevice`] if `img` is in device memory.
+/// * [`ImageError::ReadOnlyDestination`] if `img` is read-only. Clone it to get a writable image.
 pub fn draw_filled_polygon<const C: usize>(
     img: &mut Image<u8, C>,
     points: &[(i64, i64)],
     fill_color: [u8; C],
     line_color: [u8; C],
     thickness: usize,
-) {
+) -> Result<(), ImageError> {
     let n = points.len();
     if n < 3 {
-        return;
+        return Ok(());
     }
+    check_host_dst(img)?;
 
     // adding edges to edge list.
     let mut edges = Vec::with_capacity(n);
@@ -230,7 +240,7 @@ pub fn draw_filled_polygon<const C: usize>(
     }
 
     // drawing the polygon outline
-    draw_polygon(img, points, line_color, thickness);
+    draw_polygon(img, points, line_color, thickness)
 }
 
 #[cfg(test)]
@@ -248,7 +258,7 @@ mod tests {
             vec![0; 25],
         )?;
 
-        draw_line(&mut img, (0, 0), (4, 4), [255], 1);
+        draw_line(&mut img, (0, 0), (4, 4), [255], 1)?;
 
         #[rustfmt::skip]
         assert_eq!(
@@ -286,7 +296,7 @@ mod tests {
                 },
                 0,
             )?;
-            draw_line(&mut img, p0, p1, [255], 1);
+            draw_line(&mut img, p0, p1, [255], 1)?;
 
             let mut want = vec![0u8; 7 * 5];
             for (x, y) in expected {
@@ -332,7 +342,7 @@ mod tests {
                     },
                     0,
                 )?;
-                draw_line(&mut img, p0, p1, [255], 1);
+                draw_line(&mut img, p0, p1, [255], 1)?;
                 assert_eq!(img.as_slice(), want.as_slice(), "{p0:?} -> {p1:?}");
             }
         }
@@ -354,8 +364,8 @@ mod tests {
             }) {
                 let mut ab = Image::<u8, 1>::from_size_val(size, 0)?;
                 let mut ba = Image::<u8, 1>::from_size_val(size, 0)?;
-                draw_line(&mut ab, (x0, y0), (x1, y1), [255], thickness);
-                draw_line(&mut ba, (x1, y1), (x0, y0), [255], thickness);
+                draw_line(&mut ab, (x0, y0), (x1, y1), [255], thickness)?;
+                draw_line(&mut ba, (x1, y1), (x0, y0), [255], thickness)?;
                 assert_eq!(
                     ab.as_slice(),
                     ba.as_slice(),
@@ -377,7 +387,7 @@ mod tests {
         )?;
 
         let points: [(i64, i64); 3] = [(0, 0), (0, 3), (4, 0)];
-        draw_polygon(&mut img, &points, [255], 1);
+        draw_polygon(&mut img, &points, [255], 1)?;
 
         #[rustfmt::skip]
         assert_eq!(
@@ -404,7 +414,7 @@ mod tests {
         )?;
 
         let points: [(i64, i64); 3] = [(0, 0), (0, 3), (4, 0)];
-        draw_filled_polygon(&mut img, &points, [150], [255], 1);
+        draw_filled_polygon(&mut img, &points, [150], [255], 1)?;
 
         #[rustfmt::skip]
         assert_eq!(
@@ -431,7 +441,7 @@ mod tests {
         )?;
 
         let points: [(i64, i64); 3] = [(0, 0), (3, 0), (4, 0)];
-        draw_filled_polygon(&mut img, &points, [150], [255], 1);
+        draw_filled_polygon(&mut img, &points, [150], [255], 1)?;
 
         #[rustfmt::skip]
         assert_eq!(
@@ -452,7 +462,7 @@ mod tests {
         let mut img = Image::<u8, 1>::from_size_val([10, 10].into(), 0).unwrap();
 
         // Draw horizontal line (2,5) -> (7,5), thickness 5
-        draw_line(&mut img, (2, 5), (7, 5), [255], 5);
+        draw_line(&mut img, (2, 5), (7, 5), [255], 5).unwrap();
 
         let slice = img.as_slice();
         for y in 0..10 {
@@ -467,7 +477,7 @@ mod tests {
         let mut img = Image::<u8, 1>::from_size_val([20, 20].into(), 0).unwrap();
 
         // Draw horizontal line at y=10 with thickness 4. Should occupy y=[8..11].
-        draw_line(&mut img, (5, 10), (15, 10), [255], 4);
+        draw_line(&mut img, (5, 10), (15, 10), [255], 4).unwrap();
 
         let slice = img.as_slice();
         for x in 5..=15 {
@@ -482,7 +492,7 @@ mod tests {
         let mut img = Image::<u8, 1>::from_size_val([20, 20].into(), 0).unwrap();
 
         // Diagonal line (0,0) -> (10,10), thickness 6
-        draw_line(&mut img, (0, 0), (10, 10), [255], 6);
+        draw_line(&mut img, (0, 0), (10, 10), [255], 6).unwrap();
 
         let slice = img.as_slice();
         // Verify span-based cap: no vertical overshoot at (10,11) or corner overshoot at (11,11)
