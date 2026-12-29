@@ -62,5 +62,31 @@ fn bench_hamming_match(c: &mut Criterion) {
     }
 }
 
+/// Whole calls on descriptors that are on the GPU: kernels, download and filters.
+#[cfg(feature = "cuda")]
+fn bench_hamming_match_cuda(c: &mut Criterion) {
+    let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+    let stream = ctx.default_stream();
+    let mut group = c.benchmark_group("hamming_match/cuda");
+    for count in [512, 1024, 4096, 16384] {
+        let upload = |seed| stream.clone_htod(&descriptors(count, seed)).unwrap();
+        let (queries, candidates) = (upload(0x1234_5678), upload(0x9876_5432));
+        let (queries, candidates) = (queries.as_view(), candidates.as_view());
+        let mut matcher =
+            kornia_imgproc::cuda::hamming::HammingMatcher::new(&stream, count).unwrap();
+        for (direction, mutual, ratio) in
+            [("forward", false, None), ("mutual_ratio", true, Some(0.9))]
+        {
+            group.bench_function(BenchmarkId::new(direction, count), |b| {
+                b.iter(|| matcher.match_descriptors(&queries, &candidates, None, mutual, ratio))
+            });
+        }
+    }
+    group.finish();
+}
+
+#[cfg(feature = "cuda")]
+criterion_group!(benches, bench_hamming_match, bench_hamming_match_cuda);
+#[cfg(not(feature = "cuda"))]
 criterion_group!(benches, bench_hamming_match);
 criterion_main!(benches);
