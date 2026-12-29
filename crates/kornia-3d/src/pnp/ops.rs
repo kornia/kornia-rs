@@ -1,7 +1,9 @@
-use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64};
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64};
+use kornia_imgproc::calibration::distortion::{distort_point_polynomial, PolynomialDistortion};
+use kornia_imgproc::calibration::CameraIntrinsic;
 use nalgebra::{Matrix3, Vector3};
 
-use super::PnPResult;
+use super::{PnPError, PnPIntrinsics, PnPResult};
 
 /// Whether every component of `v` is finite.
 #[inline]
@@ -66,17 +68,40 @@ pub(crate) fn compute_centroid(pts: &[Vec3AF32]) -> Vec3AF32 {
 
 /// The centroid of `points` and their covariance about it, in `f64`: in `f32` the centroid of 500
 /// points 1 km from the origin is off by 0.6 mm.
-pub(super) fn centroid_and_covariance(points: &[Vec3AF32]) -> (Vec3F64, Matrix3<f64>) {
+pub(super) fn centroid_and_covariance<K: PnPIntrinsics>(
+    points: &[K::Vec3],
+) -> (Vec3F64, Matrix3<f64>) {
     let n = points.len() as f64;
-    let sum = points
-        .iter()
-        .fold(Vec3F64::ZERO, |sum, &p| sum + Vec3F64::from(p));
+    let sum = points.iter().fold(Vec3F64::ZERO, |sum, &p| sum + p.into());
     let centroid = sum / n;
     let scatter = points.iter().fold(Matrix3::zeros(), |scatter, &p| {
-        let d = Vector3::from(Vec3F64::from(p) - centroid);
+        let d = Vector3::from(p.into() - centroid);
         scatter + d * d.transpose()
     });
     (centroid, scatter / n)
+}
+
+/// Root-mean-square reprojection error in pixels over the points in front of the camera, from the
+/// points in the camera frame and their pixels.
+pub(super) fn compute_rmse_f64(
+    matches: impl Iterator<Item = (Vec3F64, Vec2F64)>,
+    camera: &CameraIntrinsic,
+    distortion: Option<&PolynomialDistortion>,
+) -> Result<f64, PnPError> {
+    let (mut sum_sq, mut in_front) = (0.0, 0.0);
+    for (p, uv) in matches {
+        if p.z <= 0.0 {
+            continue;
+        }
+        let inv_z = 1.0 / p.z;
+        let u = camera.fx * p.x * inv_z + camera.cx;
+        let v = camera.fy * p.y * inv_z + camera.cy;
+        let (u, v) = distortion.map_or((u, v), |d| distort_point_polynomial(u, v, camera, d));
+        sum_sq += (u - uv.x).powi(2) + (v - uv.y).powi(2);
+        in_front += 1.0;
+    }
+    let rmse = (in_front > 0.0).then_some((sum_sq / in_front).sqrt());
+    rmse.ok_or(PnPError::CheiralityCheckFailed)
 }
 
 /// Construct compact intrinsics vectors used for fast projection.
