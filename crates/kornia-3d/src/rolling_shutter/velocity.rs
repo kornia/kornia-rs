@@ -271,6 +271,7 @@ struct Problem<I> {
 }
 
 impl<I: Iterator<Item = Match> + Clone> Problem<I> {
+    /// Residual of every match at the given pose and velocity, with the prior weight.
     fn residuals<'a>(&'a self, (pose, way): &'a State) -> impl Iterator<Item = Residual> + 'a {
         let matches = self.matches.clone();
         matches.map(move |m| m.residual(*pose * m.world, *way, self.weight))
