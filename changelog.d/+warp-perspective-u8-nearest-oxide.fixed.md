@@ -1,0 +1,1 @@
+`warp::warp_affine_u8` with bilinear sampling now returns `ImageError::InvalidImageShape` for a source side above `i32::MAX`, for host and device images. The CPU path used to return `Ok` with a wrong image.

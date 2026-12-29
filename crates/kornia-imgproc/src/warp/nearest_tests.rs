@@ -417,8 +417,8 @@ mod cuda {
         }
     }
 
-    /// 35 NVRTC kernels in one context (affine C = 1, 3 and 4 are cuda-oxide), three
-    /// more than the cache holds, then the first ones again.
+    /// 36 NVRTC kernels in one context (C = 1, 3 and 4 are cuda-oxide), four more
+    /// than the cache holds, then some of them again.
     #[test]
     fn u8_nearest_device_equals_host_past_the_cache_cap() {
         let stream = default_stream();
@@ -428,7 +428,7 @@ mod cuda {
                 $(assert_u8_nearest_pair::<$c>(&h, sz(5, 7), sz(9, 6), &stream);)*
             };
         }
-        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1 2 3 4);
+        check!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 2 5 6 7);
     }
 
     /// Seeded sweep of small images. Quarter-step coefficients put many

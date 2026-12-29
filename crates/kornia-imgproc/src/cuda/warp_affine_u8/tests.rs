@@ -15,7 +15,7 @@ fn check<const C: usize>(
 ) {
     let mode = InterpolationMode::Bilinear;
     check_affine_u8::<C>(src_size, dst_size, m, mode, |stream, src, dst, m_inv| {
-        let oxide = build.select(stream, oxide_kernel(stream, C as u32));
+        let oxide = || build.select(stream, oxide_kernel(stream, C as u32));
         let dims = |(w, h): (usize, usize)| (w as u32, h as u32);
         let (src_size, dst_size) = (dims(src_size), dims(dst_size));
         let ctx = stream.context();
@@ -98,7 +98,7 @@ fn warp_affine_u8_bilinear_c4_nvrtc_fallback_bit_exact() {
 }
 
 /// Empty images, short buffers and blocks with more rows than the kernel has room
-/// for are errors, not launches.
+/// for are errors, found before a kernel is loaded.
 #[test]
 fn warp_affine_u8_bilinear_bad_sizes() {
     let stream = default_stream();
@@ -124,6 +124,11 @@ fn warp_affine_u8_bilinear_bad_sizes() {
             result.is_err(),
             "{src_size:?} -> {dst_size:?}, block {block:?}"
         );
+        let oxide = || panic!("loaded for {src_size:?} -> {dst_size:?}, block {block:?}");
+        let result = launch(
+            ctx, &stream, &src, &mut dst, &m, src_size, dst_size, 3, block, oxide,
+        );
+        assert!(result.is_err());
     }
     // Refused for the side, before the length of the buffer.
     let ctx = stream.context();

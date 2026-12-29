@@ -230,15 +230,15 @@ pub fn launch_warp_affine_u8_bilinear_cuda(
     channels: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaWarpU8Error> {
-    let oxide = oxide_kernel(stream, channels);
+    let oxide = || oxide_kernel(stream, channels);
     let (src_size, dst_size) = ((src_width, src_height), (dst_width, dst_height));
     launch(
         ctx, stream, src, dst, m_inv, src_size, dst_size, channels, block_dim, oxide,
     )
 }
 
-/// [`launch_warp_affine_u8_bilinear_cuda`] with the `oxide` kernel, or NVRTC's
-/// for `None`. Both take the same arguments.
+/// [`launch_warp_affine_u8_bilinear_cuda`] with the kernel from `oxide`, or NVRTC's for `None`.
+/// Loading binds the module to the context, so `oxide` is called after the checks.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     ctx: &Arc<CudaContext>,
@@ -250,7 +250,7 @@ fn launch(
     (dst_width, dst_height): (u32, u32),
     channels: u32,
     block_dim: Option<(u32, u32)>,
-    oxide: Option<&CudaKernel>,
+    oxide: impl FnOnce() -> Option<&'static CudaKernel>,
 ) -> Result<(), CudaWarpU8Error> {
     super::check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
         .map_err(CudaWarpU8Error::Cuda)?;
@@ -283,7 +283,7 @@ fn launch(
     }
 
     let nvrtc;
-    let kernel = match oxide {
+    let kernel = match oxide() {
         Some(kernel) => kernel,
         None => {
             nvrtc = nvrtc_kernel(ctx, channels)?;

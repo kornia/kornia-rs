@@ -1,6 +1,7 @@
 use std::f32::consts::PI;
 
 use kornia_image::{Image, ImageError};
+use kornia_tensor::TensorError;
 // Rayon's iterator traits; the serial build needs none of the stand-in's.
 #[cfg(feature = "rayon")]
 use crate::parallel::prelude::*;
@@ -422,6 +423,8 @@ fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
 /// * [`ImageError::CannotComputeDeterminant`] if the determinant of
 ///   `m` is zero, or if it or the inverse is not finite in `f32`. `dst` is
 ///   then unchanged.
+/// * [`ImageError::InvalidImageShape`] for [`InterpolationMode::Bilinear`] if a
+///   side of `src` is above `i32::MAX`.
 /// * With the `cuda` feature of this crate: [`ImageError::MixedResidency`] for
 ///   a host/device pair, and [`ImageError::Cuda`] if a device image has a zero
 ///   dimension or the kernel launch fails.
@@ -462,6 +465,15 @@ fn warp_affine_u8_bilinear<const C: usize>(
     dst: &mut Image<u8, C>,
     m: &[f32; 6],
 ) -> Result<(), ImageError> {
+    // Before the dispatch, so host and device images give the same error.
+    let (Ok(src_w), Ok(src_h)) = (i32::try_from(src.cols()), i32::try_from(src.rows())) else {
+        return Err(ImageError::InvalidImageShape(
+            TensorError::UnsupportedOperation(
+                "warp_affine_u8: source sides must be <= i32::MAX".into(),
+            ),
+        ));
+    };
+
     // Device pairs route to the CUDA u8 kernel (bit-identical output — the
     // kernel mirrors this function's span + Q16/Q10 arithmetic; see
     // `cuda::warp_affine_u8`). Mixed host/device pairs are a typed error;
@@ -477,8 +489,6 @@ fn warp_affine_u8_bilinear<const C: usize>(
     }
 
     let m_inv = inverse_affine_matrix(m)?;
-    let src_w = src.cols() as i32;
-    let src_h = src.rows() as i32;
     let src_stride = src.cols() * C;
     let dst_w = dst.cols();
     let dst_stride = dst_w * C;
@@ -588,6 +598,31 @@ fn warp_affine_u8_nearest<const C: usize>(
 mod tests {
 
     use kornia_image::{Image, ImageError, ImageSize};
+
+    /// Bilinear refuses a source side above `i32::MAX`, which its i32 indices cannot hold.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn warp_affine_u8_bilinear_rejects_huge_sides() -> Result<(), ImageError> {
+        use crate::interpolation::InterpolationMode::Bilinear;
+        let m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let (max, one) = (i32::MAX as usize, [1, 1].into());
+        // No rows or no columns, so nothing is allocated.
+        for (side, ok) in [(max, true), (max + 1, false)] {
+            for size in [[side, 0], [0, side]] {
+                let src = Image::<u8, 1>::new(size.into(), vec![])?;
+                let mut dst = Image::<u8, 1>::from_size_val(one, 7)?;
+                let result = super::warp_affine_u8(&src, &mut dst, &m, Bilinear);
+                if ok {
+                    result?;
+                    assert_eq!(dst.as_slice(), &[0]);
+                } else {
+                    assert!(matches!(result, Err(ImageError::InvalidImageShape(_))));
+                    assert_eq!(dst.as_slice(), &[7]);
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// A matrix without a usable inverse is an error in both modes and leaves
     /// `dst` alone. A strong downscale is still valid.

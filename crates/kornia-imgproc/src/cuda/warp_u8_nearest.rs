@@ -22,11 +22,11 @@
 //! The launcher takes the inverted matrix: the adapters invert with the
 //! function the CPU path calls, so the inversion is shared, not mirrored.
 //!
-//! The affine warp of 1, 3 and 4 channels is written in Rust
-//! (`kornia-oxide-kernels/device/src/warp.rs`), with the NVRTC kernel below as
-//! its fallback: on a GPU older than sm_75, in a build without real PTX, if that
-//! module fails to load, or in a second context of a device. Everything else
-//! runs on NVRTC.
+//! The warps of 1, 3 and 4 channels are written in Rust
+//! (`kornia-oxide-kernels/device/src/warp.rs`), with the NVRTC kernels below as
+//! their fallback: on a GPU older than sm_75, in a build without real PTX, if that
+//! module fails to load, or in a second context of a device. Other channel counts
+//! run on NVRTC.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -180,6 +180,9 @@ fn oxide_kernel(
         (InverseMap::Affine(_), 1) => oxide::entry::WARP_AFFINE_U8_NEAREST_C1,
         (InverseMap::Affine(_), 3) => oxide::entry::WARP_AFFINE_U8_NEAREST_C3,
         (InverseMap::Affine(_), 4) => oxide::entry::WARP_AFFINE_U8_NEAREST_C4,
+        (InverseMap::Perspective(_), 1) => oxide::entry::WARP_PERSPECTIVE_U8_NEAREST_C1,
+        (InverseMap::Perspective(_), 3) => oxide::entry::WARP_PERSPECTIVE_U8_NEAREST_C3,
+        (InverseMap::Perspective(_), 4) => oxide::entry::WARP_PERSPECTIVE_U8_NEAREST_C4,
         _ => return None,
     };
     // The loader caches a permanent failure, so after one this is a lookup.
@@ -196,12 +199,12 @@ pub(crate) fn launch_warp_u8_nearest_cuda(
     dst_size: (u32, u32),
     channels: u32,
 ) -> Result<(), ImageError> {
-    let oxide = oxide_kernel(stream, map, channels);
+    let oxide = || oxide_kernel(stream, map, channels);
     launch(stream, src, dst, map, src_size, dst_size, channels, oxide)
 }
 
-/// [`launch_warp_u8_nearest_cuda`] with the `oxide` kernel, or NVRTC's for `None`.
-/// Both take the same arguments.
+/// [`launch_warp_u8_nearest_cuda`] with the kernel from `oxide`, or NVRTC's for `None`.
+/// Loading binds the module to the context, so `oxide` is called after the checks.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     stream: &Arc<CudaStream>,
@@ -211,7 +214,7 @@ fn launch(
     (src_w, src_h): (u32, u32),
     (dst_w, dst_h): (u32, u32),
     channels: u32,
-    oxide: Option<&CudaKernel>,
+    oxide: impl FnOnce() -> Option<&'static CudaKernel>,
 ) -> Result<(), ImageError> {
     check_geometry(src_w, src_h, dst_w, dst_h, None).map_err(ImageError::Cuda)?;
     for (what, got, w, h) in [
@@ -227,7 +230,7 @@ fn launch(
     }
 
     let nvrtc;
-    let kernel = match oxide {
+    let kernel = match oxide() {
         Some(kernel) => kernel,
         None => {
             nvrtc = kernel(stream, map, channels)?;
