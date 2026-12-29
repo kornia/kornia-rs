@@ -302,6 +302,7 @@ fn rejects_device_image_without_writing() {
         "resize" => resize(f, &mut host([4, 4].into()), BILINEAR),
         "resize_opencv_u8" => resize_opencv_u8(g, dst, BILINEAR),
         "warp_perspective" => warp_perspective(f, dst_f, &PERSPECTIVE, BILINEAR),
+        "remap src" => remap(f, dst_f, hf, hf, BILINEAR),
         "remap_u8_table" => remap_u8_table(g, dst, table),
         "RemapTable::from_maps x" => RemapTable::from_maps(f, hf, SIZE, RemapQuantisation::Q10Trunc),
         "RemapTable::from_maps y" => RemapTable::from_maps(hf, f, SIZE, RemapQuantisation::Q10Trunc),
@@ -330,11 +331,11 @@ fn rejects_device_image_without_writing() {
         "OrbCvDetector" =>
             OrbCvDetector::default().detect_and_extract_u8(g, &mut OrbCvScratch::default()),
     }
-    // With `cuda`, these ops ask for the CUDA stream of the borrowed image and fail there.
+    // With `cuda`, these calls give `ImageError::Cuda`. `compute_histogram` needs the
+    // CUDA stream of the image. `remap` does not accept device maps for host images.
     #[cfg(not(feature = "cuda"))]
     rejects! {
         "compute_histogram" => compute_histogram(g, &mut [0; 256], 256),
-        "remap src" => remap(f, dst_f, hf, hf, BILINEAR),
         "remap map_x" => remap(hf, dst_f, f, hf, BILINEAR),
         "remap map_y" => remap(hf, dst_f, hf, f, BILINEAR),
         "remap_u8 map_x" => remap_u8(hg, dst, f, hf, BILINEAR),
@@ -357,20 +358,27 @@ fn rejects_device_image_without_writing() {
     assert_errors! { PreprocessError::NotHostData,
         "Preprocessor" => preprocessor.run(g3, tensor),
     }
-    let pixels = Arc::new(vec![0.0f32; 192]);
-    // SAFETY: `pixels` holds all 192 values and the tensor keeps it alive. No code writes it.
-    let readonly = &mut unsafe {
-        Tensor::from_borrowed_readonly(
-            [1, 3, 8, 8],
-            pixels.as_ptr(),
-            192,
-            MemoryDomain::Host,
-            pixels.clone(),
-        )
+    let borrowed_tensor = |domain| {
+        let pixels = Arc::new(vec![0.0f32; 192]);
+        // SAFETY: `pixels` holds all 192 values and the tensor keeps it alive. No code
+        // writes it, and host code does not read it if it claims device memory.
+        unsafe {
+            Tensor::from_borrowed_readonly(
+                [1, 3, 8, 8],
+                pixels.as_ptr(),
+                192,
+                domain,
+                pixels.clone(),
+            )
+        }
+        .unwrap()
+    };
+    let hg3 = &host::<u8, 3>(SIZE);
+    assert_errors! { PreprocessError::NotHostData,
+        "Preprocessor, device dst" => preprocessor.run(hg3, &mut borrowed_tensor(device)),
     }
-    .unwrap();
     assert_errors! { PreprocessError::Image(ImageError::ReadOnlyDestination),
-        "Preprocessor, read-only dst" => preprocessor.run(&host::<u8, 3>(SIZE), readonly),
+        "Preprocessor, read-only dst" => preprocessor.run(hg3, &mut borrowed_tensor(MemoryDomain::Host)),
     }
 
     assert!(dst.as_slice().iter().all(|&v| v == 7));

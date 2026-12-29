@@ -244,17 +244,17 @@ pub fn bilateral_filter(
         return Ok(());
     }
 
-    let t = build_tables(d, sigma_color, sigma_space);
-
     #[cfg(feature = "cuda")]
     {
         use crate::try_device;
-        try_device!(src, dst, |stream| cuda_adapters::bilateral_cuda(
-            src, dst, &t, stream
-        ));
+        try_device!(src, dst, |stream| {
+            let t = build_tables(d, sigma_color, sigma_space);
+            cuda_adapters::bilateral_cuda(src, dst, &t, stream)
+        });
     }
 
     check_host_pair(src, dst)?;
+    let t = build_tables(d, sigma_color, sigma_space);
     let (w, h) = (src.cols(), src.rows());
     let s = src.as_slice();
     let simd_end = simd_region_end(w);

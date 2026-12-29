@@ -198,17 +198,17 @@ impl OrbCvDetector {
         scratch: &mut OrbCvScratch,
         out: &mut OrbFeatures,
     ) -> Result<(), ImageError> {
+        let n_levels = self.n_levels.min(MAX_LEVELS);
+        // An empty image has no features.
+        if n_levels != 0 && !src.storage.is_empty() {
+            crate::color::kernel_common::check_host(src)?;
+        }
         out.keypoints_xy.clear();
         out.orientations.clear();
         out.descriptors.clear();
         out.octaves.clear();
-        let n_levels = self.n_levels.min(MAX_LEVELS);
         if n_levels == 0 {
             return Ok(());
-        }
-        // An empty image has no features.
-        if !src.storage.is_empty() {
-            crate::color::kernel_common::check_host(src)?;
         }
         let trace = *super::TRACE;
         let t_call = trace.then(std::time::Instant::now);

@@ -1102,11 +1102,13 @@ impl OrbDetector {
     ) -> Result<(), ImageError> {
         let trace = *super::TRACE;
         let t0 = trace.then(std::time::Instant::now);
+        if self.n_scales != 0 {
+            crate::color::kernel_common::check_host(src)?;
+        }
         out.clear();
         if self.n_scales == 0 {
             return Ok(());
         }
-        crate::color::kernel_common::check_host(src)?;
         let OrbScratch { levels, octave: ws } = scratch;
         self.features_per_level_into(&mut ws.features_per_level);
 

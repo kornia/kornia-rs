@@ -592,6 +592,7 @@ pub fn threshold_otsu(
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
         return Err(ImageError::UnsupportedDevice);
     }
+    check_host_pair(src, dst)?;
 
     let threshold = compute_otsu_threshold(src)?;
     threshold_binary(src, dst, threshold, max_value)?;
