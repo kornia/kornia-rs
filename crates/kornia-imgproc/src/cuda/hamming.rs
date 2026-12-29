@@ -87,8 +87,8 @@ impl From<DriverError> for HammingCudaError {
 
 /// Matches sets of 32-byte binary descriptors that are on the GPU.
 ///
-/// Holds the kernel and all buffers, so a matcher that is reused allocates nothing but the
-/// returned matches.
+/// Holds the kernel and all buffers, so a matcher that is reused allocates only the returned
+/// matches and the short argument lists of the launches.
 ///
 /// # Example
 ///

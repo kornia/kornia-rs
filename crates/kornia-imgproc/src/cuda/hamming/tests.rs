@@ -129,6 +129,9 @@ fn matchers_of_two_contexts_work_side_by_side() {
     for matcher in &mut matchers {
         matcher.kernel = nvrtc_kernel(&matcher.stream).unwrap();
     }
+    // The simulator also runs a kernel of another context, so compare the handles.
+    let [first, second] = matchers.each_ref().map(|m| m.kernel.cu_function());
+    assert_ne!(first, second);
     check_both(&mut matchers);
 }
 
