@@ -6,6 +6,9 @@ use super::{io_error, Qwen35Error};
 use crate::hub::HubClient;
 
 const MODEL_TYPE: &str = "qwen3_5";
+/// Largest accepted `head_dim`, far above the published 256: a damaged value must not cause a huge
+/// allocation.
+const MAX_HEAD_DIM: usize = 1 << 16;
 
 /// Token mixer of a text layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -49,6 +52,7 @@ impl RopeParameters {
     /// Returns [`Qwen35Error::InvalidConfig`] if
     ///
     /// - `rope_type` is not `default` or `mrope_interleaved` is `false`,
+    /// - `head_dim` is larger than 65536,
     /// - `partial_rotary_factor` is outside `(0, 1]` or rotates less than one pair,
     /// - `mrope_section` does not sum to the pairs, or its height or width exceeds its slots,
     /// - `rope_theta` is not positive and finite as `f32`, or so small that an angle overflows.
@@ -64,6 +68,9 @@ impl RopeParameters {
         let invalid = |reason: &str| Err(Qwen35Error::InvalidConfig(reason.to_string()));
         if !self.mrope_interleaved {
             return invalid("mrope_interleaved = false is not supported");
+        }
+        if head_dim > MAX_HEAD_DIM {
+            return invalid(&format!("head_dim must be at most {MAX_HEAD_DIM}"));
         }
         if !(factor > 0.0 && factor <= 1.0) {
             return invalid("partial_rotary_factor must be in (0, 1]");
@@ -113,7 +120,7 @@ pub struct TextConfig {
     pub num_attention_heads: usize,
     /// Key/value heads of a full attention layer.
     pub num_key_value_heads: usize,
-    /// Width of a full attention head; `hidden_size` does not determine it.
+    /// Width of a full attention head, at most 65536; `hidden_size` does not determine it.
     pub head_dim: usize,
     /// Window of the causal convolution in a linear attention layer.
     pub linear_conv_kernel_dim: usize,
