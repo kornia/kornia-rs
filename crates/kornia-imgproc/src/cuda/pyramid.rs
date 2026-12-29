@@ -391,6 +391,7 @@ extern "C" __global__ void pyrup_u8_c{channels}(
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PyrKernelKey {
     LkScharrF32,
+    LkTrackF32,
     DownF32 { channels: u32 },
     UpHF32 { channels: u32 },
     UpVF32 { channels: u32 },
@@ -434,6 +435,15 @@ fn get_or_compile(
         }
     }
     Ok(map.entry(key).or_insert(built).clone())
+}
+
+/// Compile the f32 tracker only when prebuilt PTX is unavailable.
+pub(crate) fn lk_track(ctx: &Arc<CudaContext>) -> Result<Arc<CudaKernel>, CudaPyramidError> {
+    get_or_compile(ctx, PyrKernelKey::LkTrackF32, || {
+        let src = include_str!("../optical_flow_pyr_lk/track.cu");
+        let name = kornia_oxide_kernels::entry::LK_TRACK_F32;
+        (name.into(), format!("{REFLECT_101}{src}"))
+    })
 }
 
 /// NVRTC twin of the normalized, clamp-border LK gradient in device/src/lk.rs.
