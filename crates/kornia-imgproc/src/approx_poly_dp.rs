@@ -9,9 +9,17 @@ pub struct InvalidEpsilon(f64);
 
 /// Simplify a polyline or closed contour using the Douglas–Peucker algorithm.
 ///
-/// Returns a subsequence of the input `[x, y]` points in order. Each omitted
-/// point lies within `epsilon` pixels of the segment replacing its part of
-/// the curve. Zero removes only points lying exactly on that segment.
+/// # Arguments
+///
+/// * `points` – Pixel coordinates `[x, y]` in traversal order.
+/// * `epsilon` – Maximum distance in pixels from an omitted point to the
+///   segment replacing its part of the curve. Zero removes only points lying
+///   exactly on that segment.
+/// * `closed` – If true, include the edge from the last point to the first.
+///
+/// # Returns
+///
+/// A subsequence of the input points in traversal order.
 ///
 /// Open curves keep both endpoints. Closed curves start at the first point
 /// and split at the first farthest point from it, unless the entire curve
@@ -122,8 +130,10 @@ pub fn approx_poly_dp(
     Ok(result)
 }
 
-// Compute floor(epsilon² * scale), saturating above any possible numerator.
-// Rounding to f64 can erase a one-unit difference in squared distances.
+/// Compute `floor(epsilon² * scale)` for a validated tolerance, saturating
+/// above the largest possible distance numerator. The scale is one for
+/// endpoint distances and the squared segment length for interior projections.
+/// Rounding to f64 can erase a one-unit difference in squared distances.
 fn squared_limit(epsilon: f64, scale: u128) -> u128 {
     // All i32 segment lengths are below 2^33. A nonzero cross product is
     // at least one, so no positive distance is smaller than 2^-33.
@@ -246,7 +256,7 @@ mod tests {
         Ok(())
     }
 
-    // Measure directly to the closest point instead of using the cross product.
+    /// Measure distance to the closest point independently of the cross product.
     fn segment_distance(p: [i32; 2], a: [i32; 2], b: [i32; 2]) -> f64 {
         let [p, a, b] = [p, a, b].map(|v| Vec2F64::from_array(v.map(f64::from)));
         let d = b - a;
