@@ -2,21 +2,23 @@ name: Python Release
 
 on:
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Leave blank to validate. Type "publish" to upload the 0.2.1 CPython 3.15 wheels.'
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
-# env:
-#   REGISTRY: ghcr.io
-#   IMAGE_NAME: ${{ github.repository }}
-
+# Backfill only the missing 0.2.1 wheels. The original tag covers earlier CPython releases.
 jobs:
   linux:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t"]
+        python-version: ["3.15", "3.15t"]
         target: [x86_64, aarch64]
     # Neutralize the in-repo `.cargo/config.toml` (which targets the local
     # Jetson cross-test setup: `x86_64-linux-gnu-gcc` cross-linker plus
@@ -37,15 +39,11 @@ jobs:
     steps:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          # Pin maturin 1.13.3 — the version that shipped v0.1.14 and built the
-          # whole matrix incl. free-threaded 3.13 (3.13t). Newer maturin sets
-          # FREE_THREADED_MINIMUM_PYTHON_MINOR=14 and drops 3.13t (upstream
-          # deprecated it for 3.14t), so `latest`/default fails 3.13t-linux with
-          # "Free-threaded Python interpreter is only supported on 3.14 and
-          # later". Revisit (unpin) if/when we move to 3.14t-only wheels.
-          maturin-version: v1.13.3
+          maturin-version: v1.16.0
           target: ${{ matrix.target }}
           manylinux: auto
           command: build
@@ -59,25 +57,12 @@ jobs:
           # activates CUDA when it is. (macOS/Windows stay CPU-only: no NVIDIA.)
           # No --sdist: not self-contained (bindgen/vendored deps); wheels build
           # directly like the macOS/Windows jobs.
-          args: --release --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml --features cuda
+          args: --locked --release --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml --features cuda
+      - name: Install cross binutils
+        if: matrix.target == 'aarch64'
+        run: sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu
       - name: Verify SIMD paths are present in the built wheel
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          set -e
-          WHEEL=$(ls dist/*-manylinux*.whl 2>/dev/null | head -n1)
-          [ -n "$WHEEL" ] || { echo "no manylinux wheel found"; exit 1; }
-          mkdir -p /tmp/wheel-check && unzip -q -o "$WHEEL" -d /tmp/wheel-check
-          SO=$(find /tmp/wheel-check -name 'kornia_rs*.so' | head -n1)
-          [ -n "$SO" ] || { echo "no .so found in wheel"; exit 1; }
-          if [ "$MATRIX_TARGET" = "x86_64" ]; then
-            objdump -d --no-show-raw-insn "$SO" | grep -E 'vpand[^l]|vpcmpeq|vpaddb|vpsubusb' | head -n3 || \
-              { echo "::error::no AVX2 instructions found in $SO"; exit 1; }
-          else
-            aarch64-linux-gnu-objdump -d --no-show-raw-insn "$SO" 2>/dev/null | grep -E '\bcnt v|\bvld3|\baddv ' | head -n3 || \
-              { echo "::error::no NEON instructions found in $SO"; exit 1; }
-          fi
-          echo "SIMD presence confirmed in $WHEEL for target $MATRIX_TARGET"
+        run: bash kornia-py/scripts/verify_simd_kernels.sh dist/*-manylinux*.whl
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -85,71 +70,18 @@ jobs:
           path: dist
 
   macos:
-    runs-on: ${{ matrix.runs-on }}
+    runs-on: macos-15
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          # Python 3.8/3.9/3.10 migrated from macos-13 to macos-15: macos-13
-          # runner pool is effectively unschedulable for these EOL Python versions
-          # in 2026. setup-python@v6 still serves 3.8+ via tool cache on macos-15.
-          - runs-on: macos-15
-            python-version: "3.8"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.8"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.9"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.9"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.10"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.10"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.11"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.11"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.12"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.12"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.13"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.13"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.13t"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.13t"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.14"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.14"
-            target: aarch64
-          - runs-on: macos-15
-            python-version: "3.14t"
-            target: x86_64
-          - runs-on: macos-15
-            python-version: "3.14t"
-            target: aarch64
+        python-version: ["3.15", "3.15t"]
+        target: [x86_64, aarch64]
     steps:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -158,8 +90,8 @@ jobs:
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          maturin-version: v1.15.0
-          args: --release --target ${{ matrix.target }}-apple-darwin --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
+          maturin-version: v1.16.0
+          args: --locked --release --target ${{ matrix.target }}-apple-darwin --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -170,27 +102,27 @@ jobs:
     runs-on: windows-latest
     strategy:
       matrix:
-        python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.13t", "3.14", "3.14t"]
-        target: [x64, x86]
+        python-version: ["3.15", "3.15t"]
+        target: [x64]
     env:
       CMAKE_GENERATOR: Ninja
     steps:
       - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          # x86 python needs to be available for the win32 wheel
-          architecture: ${{ ( matrix.os == 'windows-latest' && matrix.target == 'i686' ) && 'x86' || null }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
       - run: |
           pip install cmake ninja
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          maturin-version: v1.15.0
-          args: --release --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
+          maturin-version: v1.16.0
+          args: --locked --release --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -204,12 +136,14 @@ jobs:
       fail-fast: false
       matrix:
         # CPython first published native Windows ARM64 installers in 3.11.
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.15"]
     env:
       CMAKE_GENERATOR: Ninja
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           architecture: arm64
@@ -224,8 +158,8 @@ jobs:
       - uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          maturin-version: v1.15.0
-          args: --release --target aarch64-pc-windows-msvc --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
+          maturin-version: v1.16.0
+          args: --locked --release --target aarch64-pc-windows-msvc --out dist -i python${{ matrix.python-version }} -m kornia-py/Cargo.toml
       - name: Verify native ARM64 wheel
         shell: pwsh
         run: |
@@ -239,30 +173,130 @@ jobs:
           name: windows-arm64-${{ matrix.python-version }}-wheels
           path: dist
 
-  release:
-    name: Release
-    runs-on: ubuntu-latest
+  smoke:
+    name: smoke (${{ matrix.platform.artifact }}-${{ matrix.python-version }})
     needs: [macos, windows, windows-arm64, linux]
-    # Only publish from main or a v* release tag. Configure required reviewers
-    # / deployment branch rules for the `pypi` environment in repo settings.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.15", "3.15t"]
+        platform:
+          - os: ubuntu-latest
+            artifact: linux-x86_64
+            tag: 'manylinux.*_x86_64'
+            cuda: "1"
+          - os: ubuntu-24.04-arm
+            artifact: linux-aarch64
+            tag: 'manylinux.*_aarch64'
+            cuda: "1"
+          - os: macos-15
+            artifact: macos-aarch64
+            tag: 'macosx_.*_arm64'
+            cuda: "0"
+          - os: windows-latest
+            artifact: windows-x64
+            tag: 'win_amd64'
+            cuda: "0"
+          # windows-arm64 installs and imports its wheel in the build job.
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.platform.artifact }}-${{ matrix.python-version }}-wheels
+          path: wheelhouse
+      - name: Check wheel tags and metadata
+        shell: bash
+        env:
+          PLATFORM_RE: ${{ matrix.platform.tag }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(wheelhouse/*.whl)
+          [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, got: ${wheels[*]}"; exit 1; }
+          whl=${wheels[0]}
+          echo "$whl"
+          abi=${PYTHON_VERSION/./}
+          TAG_RE="-cp${abi%t}-cp${abi}-${PLATFORM_RE}\.whl$"
+          [[ $(basename "$whl") =~ $TAG_RE ]] || { echo "::error::$whl does not match $TAG_RE"; exit 1; }
+          python -m pip install -q twine
+          python -m twine check "$whl"
+          if [ "$RUNNER_OS" = Linux ]; then
+            python -m pip install -q auditwheel
+            auditwheel show "$whl"
+          fi
+      - name: Install in a clean venv and import
+        shell: bash
+        env:
+          EXPECT_CUDA: ${{ matrix.platform.cuda }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          set -euo pipefail
+          # No checkout here, so nothing in the cwd can shadow the installed package.
+          python -m venv .venv
+          if [ "$RUNNER_OS" = Windows ]; then py=.venv/Scripts/python.exe; else py=.venv/bin/python; fi
+          "$py" -m pip install -q numpy
+          "$py" -m pip install --no-index --no-deps wheelhouse/*.whl
+          "$py" - <<'EOF'
+          import os
+          import sys
+          from importlib.metadata import version
+
+          import numpy as np
+          import kornia_rs as K
+
+          if os.environ["PYTHON_VERSION"].endswith("t"):
+              assert not sys._is_gil_enabled(), "import enabled the GIL"
+
+          rgb = np.zeros((4, 6, 3), np.uint8)
+          rgb[..., 0] = 255
+          gray = np.asarray(K.imgproc.gray_from_rgb(rgb))
+          assert gray.shape[:2] == (4, 6) and 70 <= int(gray.max()) <= 82, (gray.shape, gray.max())
+          flat = np.full((8, 8, 3), 100, np.uint8)
+          blur = np.asarray(K.imgproc.gaussian_blur(flat, (3, 3), (1.0, 1.0)))
+          assert (blur == 100).all()
+
+          cuda = getattr(K, "cuda", None)
+          if os.environ["EXPECT_CUDA"] == "1":
+              # --features cuda wheel: must import and answer on a GPU-less runner.
+              assert cuda is not None, "kornia_rs.cuda missing from a cuda wheel"
+              # Graph is registered only with `--features cuda`; is_available()
+              # alone is False on a GPU-less runner either way.
+              assert hasattr(cuda, "Graph"), "cuda wheel built without --features cuda"
+              print("cuda.is_available():", cuda.is_available())
+          assert version("kornia_rs") == "0.2.1"
+          EOF
+
+  release:
+    name: Publish 0.2.1 CPython 3.15 wheels
+    runs-on: ubuntu-latest
+    needs: smoke
+    if: inputs.confirm == 'publish' && github.ref == 'refs/tags/v0.2.1-cp315'
     environment:
       name: pypi
       url: https://pypi.org/project/kornia-rs/
-    # TODO: migrate to PyPI Trusted Publishing (OIDC) once configured on the
-    # PyPI side (https://docs.pypi.org/trusted-publishers/): grant
-    # `permissions: id-token: write` on this job, drop MATURIN_PYPI_TOKEN and
-    # remove the PYPI_PASSWORD secret.
     steps:
-      - run: sudo apt-get update
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          python-version: 3.9
-      - name: Publish to PyPi
+          pattern: '*-wheels'
+      - name: Check all 11 wheels before uploading
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          wheels = list(Path(".").glob("*-wheels/*.whl"))
+          assert len(wheels) == 11, wheels
+          assert len({w.name for w in wheels}) == 11, wheels
+          assert all(w.name.startswith("kornia_rs-0.2.1-cp315-") for w in wheels), wheels
+          assert sum("-cp315t-" in w.name for w in wheels) == 5, wheels
+          PY
+      - name: Publish to PyPI
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_PASSWORD }}
         uses: messense/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: upload
-          args: --skip-existing *-wheels/*
+          maturin-version: v1.16.0
+          args: --skip-existing *-wheels/kornia_rs-0.2.1-cp315-*.whl

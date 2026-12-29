@@ -452,7 +452,10 @@ To add them back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.s
 
 ### Publishing the Python wheel
 
-Trigger the `Python Release` workflow (`.github/workflows/python_release.yml`) from the Actions tab. It builds wheels for Linux / macOS / Windows × Python 3.8–3.14t and uploads to PyPI using the `PYPI_PASSWORD` secret.
+On this maintenance branch, `Python Release` builds and tests the missing 0.2.1
+wheels for Python 3.15 and 3.15t. Run it with the confirmation field empty to
+validate. Only the `v0.2.1-cp315` tag can publish, with explicit confirmation.
+Earlier Python versions use the wheels from the original `v0.2.1` tag.
 
 ## Python bindings (`kornia-py`)
 
