@@ -63,6 +63,9 @@ impl PlyPropertyTrait for XYZRgbNormalsProperty {
     }
 }
 
+/// Degree 0 spherical-harmonics basis constant, `1 / (2 * sqrt(pi))`.
+pub(crate) const SH_C0: f32 = 0.282_094_8;
+
 /// Header of the OpenSplat PLY file format.
 /// REF: <https://github.com/pierotofy/OpenSplat>
 #[repr(C, packed)]
@@ -80,11 +83,11 @@ pub struct OpenSplatProperty {
     pub ny: f32,
     /// normal z coordinate
     pub nz: f32,
-    /// red color
+    /// constant (degree 0) spherical-harmonics coefficient of the red color
     pub f_dc_0: f32,
-    /// green color
+    /// constant (degree 0) spherical-harmonics coefficient of the green color
     pub f_dc_1: f32,
-    /// blue color
+    /// constant (degree 0) spherical-harmonics coefficient of the blue color
     pub f_dc_2: f32,
     /// rest 0
     pub f_rest_0: f32,
@@ -199,17 +202,19 @@ impl PlyPropertyTrait for OpenSplatProperty {
         [self.x as f64, self.y as f64, self.z as f64]
     }
 
+    /// Evaluates the constant spherical-harmonics term, `0.5 + SH_C0 * f_dc`,
+    /// and scales it to `u8`. Values outside `[0, 1]` saturate and NaN maps to 0.
     fn to_color(&self) -> [u8; 3] {
-        [
-            (self.f_dc_0 * 255.0) as u8,
-            (self.f_dc_1 * 255.0) as u8,
-            (self.f_dc_2 * 255.0) as u8,
-        ]
+        [self.f_dc_0, self.f_dc_1, self.f_dc_2].map(color_from_sh_dc)
     }
 
     fn to_normal(&self) -> [f64; 3] {
         [self.nx as f64, self.ny as f64, self.nz as f64]
     }
+}
+
+fn color_from_sh_dc(f_dc: f32) -> u8 {
+    ((0.5 + SH_C0 * f_dc) * 255.0).round() as u8
 }
 
 /// Enum to represent the PLY property.
@@ -268,5 +273,28 @@ impl PlyPropertyTrait for PlyProperty {
             PlyProperty::OpenSplat(property) => property.to_normal(),
             PlyProperty::XYZRgbNormals(property) => property.to_normal(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_from_sh_dc_maps_zero_to_mid_gray() {
+        assert_eq!(color_from_sh_dc(0.0), 128);
+    }
+
+    #[test]
+    fn color_from_sh_dc_reaches_white_and_black() {
+        assert_eq!(color_from_sh_dc(0.5 / SH_C0), 255);
+        assert_eq!(color_from_sh_dc(-0.5 / SH_C0), 0);
+    }
+
+    #[test]
+    fn color_from_sh_dc_saturates_and_maps_nan_to_zero() {
+        assert_eq!(color_from_sh_dc(10.0), 255);
+        assert_eq!(color_from_sh_dc(-10.0), 0);
+        assert_eq!(color_from_sh_dc(f32::NAN), 0);
     }
 }

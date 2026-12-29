@@ -1,0 +1,1 @@
+`read_ply_binary` with `PlyType::OpenSplat` now decodes colors from the `f_dc_*` spherical-harmonics coefficients (`0.5 + C0 * f_dc`, with `C0 = 1 / (2 * sqrt(pi))`, rounded to `u8`) instead of scaling the raw coefficients, so the colors it returns change for every OpenSplat file. A zero coefficient now reads as mid-gray (128) where it used to read as black.
