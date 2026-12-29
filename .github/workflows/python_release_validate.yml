@@ -47,44 +47,45 @@ jobs:
       retention-days: 3
 
   smoke:
-    name: smoke (${{ matrix.artifact }})
+    name: smoke (${{ matrix.platform.artifact }}-${{ matrix.python-version }})
     needs: wheels
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        # The py3.12 wheel per platform, in both subsets: `full` builds the
-        # whole release matrix but does not install or test the other wheels.
-        include:
+        # Keep the minimal build at 3.12. Exercise both 3.15 ABIs in full builds.
+        python-version: ${{ fromJSON((inputs.subset == 'full' || contains(github.event.pull_request.labels.*.name, 'ci:wheels-full')) && '["3.12", "3.15", "3.15t"]' || '["3.12"]') }}
+        platform:
           - os: ubuntu-latest
-            artifact: linux-x86_64-3.12-wheels
-            tag: 'cp312-.*manylinux.*_x86_64\.whl$'
+            artifact: linux-x86_64
+            tag: 'manylinux.*_x86_64'
             cuda: "1"
           - os: ubuntu-24.04-arm
-            artifact: linux-aarch64-3.12-wheels
-            tag: 'cp312-.*manylinux.*_aarch64\.whl$'
+            artifact: linux-aarch64
+            tag: 'manylinux.*_aarch64'
             cuda: "1"
           - os: macos-15
-            artifact: macos-aarch64-3.12-wheels
-            tag: 'cp312-.*macosx_.*_arm64\.whl$'
+            artifact: macos-aarch64
+            tag: 'macosx_.*_arm64'
             cuda: "0"
           - os: windows-latest
-            artifact: windows-x64-3.12-wheels
-            tag: 'cp312-.*win_amd64\.whl$'
+            artifact: windows-x64
+            tag: 'win_amd64'
             cuda: "0"
           # windows-arm64 installs and imports its wheel in the build job.
     steps:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.artifact }}
+          name: ${{ matrix.platform.artifact }}-${{ matrix.python-version }}-wheels
           path: wheelhouse
       - name: Check wheel tags and metadata
         shell: bash
         env:
-          TAG_RE: ${{ matrix.tag }}
+          PLATFORM_RE: ${{ matrix.platform.tag }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -92,6 +93,8 @@ jobs:
           [ "${#wheels[@]}" -eq 1 ] || { echo "::error::expected 1 wheel, got: ${wheels[*]}"; exit 1; }
           whl=${wheels[0]}
           echo "$whl"
+          abi=${PYTHON_VERSION/./}
+          TAG_RE="-cp${abi%t}-cp${abi}-${PLATFORM_RE}\.whl$"
           [[ $(basename "$whl") =~ $TAG_RE ]] || { echo "::error::$whl does not match $TAG_RE"; exit 1; }
           python -m pip install -q twine
           python -m twine check "$whl"
@@ -102,7 +105,8 @@ jobs:
       - name: Install in a clean venv and import
         shell: bash
         env:
-          EXPECT_CUDA: ${{ matrix.cuda }}
+          EXPECT_CUDA: ${{ matrix.platform.cuda }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
           set -euo pipefail
           # No checkout here, so nothing in the cwd can shadow the installed package.
@@ -112,10 +116,14 @@ jobs:
           "$py" -m pip install --no-index --no-deps wheelhouse/*.whl
           "$py" - <<'EOF'
           import os
+          import sys
           from importlib.metadata import version
 
           import numpy as np
           import kornia_rs as K
+
+          if os.environ["PYTHON_VERSION"].endswith("t"):
+              assert not sys._is_gil_enabled(), "import enabled the GIL"
 
           rgb = np.zeros((4, 6, 3), np.uint8)
           rgb[..., 0] = 255
