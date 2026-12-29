@@ -69,6 +69,8 @@ pub mod median;
 pub(crate) mod depth;
 /// Flip kernels (byte-exact vs the CPU path).
 pub(crate) mod flip;
+/// Brute-force matcher for binary descriptors (the same matches as the CPU path).
+pub mod hamming;
 /// Label-boundary erosion kernels (identical to the CPU
 /// `morphology::erode_label_boundaries`).
 pub(crate) mod label_boundaries;

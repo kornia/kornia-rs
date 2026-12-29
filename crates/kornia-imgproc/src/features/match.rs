@@ -510,18 +510,27 @@ pub fn match_descriptors<const N: usize>(
         (fwd, reverse)
     };
 
-    // Build matches applying all filters in one pass.
+    let is_mutual = |i: usize, j: usize| rev_best_i.as_ref().is_none_or(|rev| rev[j] == i);
+    select_matches(fwd, is_mutual, max_distance, max_ratio)
+}
+
+/// Apply the filters of [`match_descriptors`] in one pass over the nearest row, its
+/// distance and the second-nearest distance of each query. Also ends the CUDA matcher.
+pub(crate) fn select_matches(
+    nearest: impl IntoIterator<Item = (usize, u32, u32)>,
+    is_mutual: impl Fn(usize, usize) -> bool,
+    max_distance: Option<u32>,
+    max_ratio: Option<f32>,
+) -> Vec<(usize, usize)> {
     let mut matches = Vec::new();
-    for (i, &(j, best_dist, second_dist)) in fwd.iter().enumerate() {
+    for (i, (j, best_dist, second_dist)) in nearest.into_iter().enumerate() {
         if let Some(max_dist) = max_distance
             && (best_dist == u32::MAX || best_dist > max_dist)
         {
             continue;
         }
 
-        if let Some(ref rev) = rev_best_i
-            && rev[j] != i
-        {
+        if !is_mutual(i, j) {
             continue;
         }
 
