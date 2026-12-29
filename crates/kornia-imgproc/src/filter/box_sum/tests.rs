@@ -17,9 +17,14 @@ fn pattern(n: usize) -> Vec<u8> {
 /// Counts how often the window around `centre` reads each of `len` samples.
 fn reads(centre: usize, len: usize, kernel: usize) -> Vec<u64> {
     let mut counts = vec![0; len];
-    for i in 0..kernel {
-        counts[(centre + i).saturating_sub(kernel / 2).min(len - 1)] += 1;
-    }
+    // Each in-bounds sample contributes once. Count the replicated taps
+    // beyond each edge in bulk, even when both edges are the same pixel.
+    let radius = kernel / 2;
+    let first = centre.saturating_sub(radius);
+    let last = (centre + radius).min(len - 1);
+    counts[first..=last].fill(1);
+    counts[0] += radius.saturating_sub(centre) as u64;
+    counts[len - 1] += radius.saturating_sub(len - 1 - centre) as u64;
     counts
 }
 

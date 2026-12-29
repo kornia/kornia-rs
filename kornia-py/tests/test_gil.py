@@ -93,17 +93,20 @@ def test_native_work_releases_the_gil(tmp_path):
     rng = np.random.default_rng(0)
     # The fast calls get the bigger image: a busy machine can pause any thread for 20 ms.
     # No TIFF: it is a plain copy, and as long as the copy between Rust and Python after it.
-    large = rng.integers(0, 16, (3000, 4000, 3), np.uint8)
-    array = large[:1500, :2000].copy()
-    large_img, img = Image(large), Image(array)
+    full = rng.integers(0, 16, (3000, 4000, 3), np.uint8)
+    large = full[:1500, :2000].copy()
+    array = large[:750, :1000].copy()
+    full_img, large_img, img = Image(full), Image(large), Image(array)
     jpeg, webp = bytes(large_img.encode("jpeg")), bytes(img.encode("webp"))
     png = bytes(img.encode("png", compress_level=1))
+    # Draw the full depth image to keep the subsequent point clouds and scans identical.
     depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
+    depth = depth[:1500, :2000].copy()
     rvl = bytes(K.io.encode_image_rvl(depth))
     pts = rng.random((10_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
-    small, out = array[:500].copy(), str(tmp_path / "out")
-    mask = np.ones(large.shape[:2], dtype=np.uint8)
+    small, out = array[:250].copy(), str(tmp_path / "out")
+    mask = np.ones(full.shape[:2], dtype=np.uint8)
     distance_input = mask[:1000, :1500].astype(np.float32)
     # Two distinct times: deskew holds the GIL only while it asks for the poses.
     n = 2_000_000
@@ -145,7 +148,7 @@ def test_native_work_releases_the_gil(tmp_path):
         "write_image_jpegturbo": lambda: K.io.write_image_jpegturbo(f"{out}.jpeg", large, 90),
         "write_image_png_u8": lambda: K.io.write_image_png_u8(f"{out}.png", small, "rgb"),
         "write_image_rvl": lambda: K.io.write_image_rvl(f"{out}.rvl", depth),
-        "normalize": lambda: large_img.normalize((0.5, 0.5, 0.5), (0.2, 0.2, 0.2)),
+        "normalize": lambda: full_img.normalize((0.5, 0.5, 0.5), (0.2, 0.2, 0.2)),
         "icp": lambda: K.k3d.icp_vanilla(pts, pts + 0.01, np.eye(3), np.zeros(3), criteria),
     }
     # Up to 3 tries, because a busy machine can delay the sleeping thread.
