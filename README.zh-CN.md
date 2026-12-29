@@ -106,7 +106,6 @@ kornia-image = "0.1"
 kornia-imgproc = "0.1"
 kornia-3d = "0.1"
 kornia-apriltag = "0.1"
-kornia-vlm = "0.1"
 kornia-bow = "0.1"
 kornia-algebra = "0.1"
 ```
