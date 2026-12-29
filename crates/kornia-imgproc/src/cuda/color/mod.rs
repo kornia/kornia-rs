@@ -194,8 +194,8 @@ impl From<kornia_tensor::CudaError> for CudaColorError {
 
 // ── Kernel cache helpers ─────────────────────────────────────────────────────
 
-/// A once-compiled kernel cache cell. Compilation failure is deterministic, so
-/// the error string is cached too and returned on every subsequent call
+/// A kernel cache cell, compiled once per device. Any failure is kept too, and
+/// its error string is returned on every subsequent call on that device
 /// (instead of panicking like the resize path — with 40+ color kernels a
 /// library-level panic on first use is not acceptable).
 pub(crate) type KernelCell = KernelCache<CudaKernel>;
