@@ -155,6 +155,8 @@ pub(crate) mod test_fixtures;
 /// contours
 pub mod contours;
 
+pub mod approx_poly_dp;
+
 /// CUDA-accelerated image processing kernels (native NVRTC path).
 ///
 /// Enabled by the `cuda` feature.
