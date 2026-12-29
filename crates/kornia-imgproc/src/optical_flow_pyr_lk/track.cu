@@ -1,8 +1,9 @@
-// NVRTC twin of lk_track_f32. Same lane order and no contraction.
+/// Sum a warp in the same lane order as the Rust kernel to match its rounding.
 __device__ float sum(float v) {
     for (int mask=16; mask; mask>>=1) v += __shfl_xor_sync(~0u, v, mask);
     return v;
 }
+/// Track one point per warp at one pyramid level, with FMA contraction disabled.
 extern "C" __global__ void lk_track_f32(const float *prev, const float *next,
     const float *gx, const float *gy, float *points, int w, int h, unsigned mode,
     float scale, float factor, unsigned long long limit, float eps2, float threshold) {

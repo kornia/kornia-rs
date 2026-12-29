@@ -1958,9 +1958,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 /// bit for bit. A tracker builds each frame's pyramid once: the `next`
 /// pyramid of one call becomes the `prev` pyramid of the following call
 /// after [`LkPyramid::compute_gradients`].
-///
-/// CUDA uploads points and guesses, then waits for host results. Its fixed
-/// reduction order can round differently from CPU SIMD near stopping thresholds.
+/// CUDA uploads points and guesses, then waits for results. Rounding can change the iteration count.
 ///
 /// # Arguments
 ///

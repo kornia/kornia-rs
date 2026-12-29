@@ -457,6 +457,7 @@ fn stats(v: &mut [f64]) -> (f64, f64, f64) {
     (min, med, (max - min) / min * 100.0)
 }
 
+/// Compare CPU and CUDA image operations, including 1,000 f32 LK tracks at 1080p.
 fn main() {
     let ctx = CudaContext::new(0).expect("CUDA device 0");
     let stream = ctx.new_stream().expect("owned stream");
