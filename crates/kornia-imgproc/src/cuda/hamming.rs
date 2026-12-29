@@ -180,11 +180,12 @@ impl HammingMatcher {
         if cross_check {
             launch(on, descriptors2, descriptors1, reverse)?;
         }
-        // One download, which blocks because `host` is pageable: both keys of each query, and the
-        // first key of each row of the other set.
+        // One download: both keys of each query, and the first key of each row of the other set.
+        // A copy to pageable memory may be asynchronous, so wait for it.
         let host = &mut self.host[..2 * n1 + if cross_check { n2 } else { 0 }];
         self.stream
             .memcpy_dtoh(&self.nearest.slice(..host.len()), host)?;
+        self.stream.synchronize()?;
         let (first, rest) = host.split_at(n1);
         let (second, reverse) = rest.split_at(n1);
         let index = |key: u32| key as usize % MAX_CAPACITY;

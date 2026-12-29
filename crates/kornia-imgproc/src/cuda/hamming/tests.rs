@@ -54,13 +54,14 @@ fn check(
         }
     }
     let mut keys = [nearest_two(a, b), nearest_two(b, a)].concat();
+    assert!(keys.len() <= unused.len(), "{what}: buffer too small");
     keys.resize(unused.len(), UNUSED);
     let written = matcher.stream.clone_dtoh(&matcher.nearest).unwrap();
     assert!(written == keys, "{what}");
 }
 
-/// Every number of descriptors around the 32 lanes, ties, the largest distance and rows whose
-/// index needs more than 16 bits.
+/// Every number of descriptors around the 32 lanes, ties, the largest distance, rows whose index
+/// needs more than 16 bits, and two sets that fill the matcher's buffer.
 fn check_bit_exact(kernel: &'static CudaKernel) {
     const MANY: usize = 70_000;
     let mut matcher = HammingMatcher::new(&default_stream(), MANY).unwrap();
@@ -85,6 +86,10 @@ fn check_bit_exact(kernel: &'static CudaKernel) {
         keys(&many[MANY - 4..], &many);
         keys(&many, &many[MANY - 4..]);
     }
+    let mut full = HammingMatcher::new(&default_stream(), 33).unwrap();
+    full.kernel = kernel;
+    let a = descriptors(33, usize::MAX, 1);
+    check(&mut full, (&a, &a), &[None], &[None]);
 }
 
 #[test]
@@ -134,10 +139,17 @@ fn matcher_refuses_what_the_kernel_cannot_take() {
     let foreign = run(two(), foreign.as_view());
     assert!(matches!(foreign, (Err(OtherContext), Err(OtherContext))));
 
-    let ptr = sets.device_ptr(&stream).0 + 8;
-    // SAFETY: two rows from byte 8 on are inside the three rows of `sets`, which outlives the
-    // alias, and `ManuallyDrop` keeps the alias from freeing them.
-    let shifted = ManuallyDrop::new(unsafe { stream.upgrade_device_ptr::<[u8; 32]>(ptr, 2) });
-    let shifted = run(two(), shifted.as_view());
-    assert!(matches!(shifted, (Err(Misaligned(a)), Err(Misaligned(b))) if a == ptr && b == ptr));
+    let start = sets.device_ptr(&stream).0;
+    let alias = |offset| {
+        // SAFETY: two rows from byte 8 or 16 on are inside the three rows of `sets`, which outlives
+        // the alias, and `ManuallyDrop` keeps the alias from freeing them.
+        let rows = unsafe { stream.upgrade_device_ptr::<[u8; 32]>(start + offset, 2) };
+        ManuallyDrop::new(rows)
+    };
+    // 16 bytes are enough.
+    let half = run(two(), alias(16).as_view());
+    assert!(matches!(half, (Ok(a), Ok(b)) if a == [(0, 0)] && b == [(0, 0)]));
+    let shifted = run(two(), alias(8).as_view());
+    let at = start + 8;
+    assert!(matches!(shifted, (Err(Misaligned(a)), Err(Misaligned(b))) if a == at && b == at));
 }
