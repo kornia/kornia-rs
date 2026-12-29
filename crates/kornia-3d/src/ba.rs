@@ -246,6 +246,9 @@ pub struct BaParams {
     ///   solution (for example from RANSAC). Observations at or beyond the cutoff
     ///   contribute only a constant cost. If all are rejected and there are no
     ///   other constraints, the initial estimate can be returned unchanged.
+    ///   In Schur, camera-centre and up-vector priors always use the reprojection
+    ///   cutoff, even when [`Self::depth_robust_scale_sq`] is set. Tukey ignores
+    ///   either prior when its whitened residual norm reaches or exceeds that cutoff.
     pub robust: RobustKernelKind,
     /// Squared scale parameter for [`Self::robust`]. The square root is
     /// the linear scale fed to `HuberLoss::new`/`CauchyLoss::new`. Default
@@ -263,7 +266,11 @@ pub struct BaParams {
     /// hundreds-of-σ reprojection outlier: it survives with a few percent of its intended weight,
     /// which silently disables metric anchoring while still injecting a biased gradient.
     ///
-    /// # Picking a value — it depends on how the CALLER scaled its sigmas
+    /// With `Tukey`, set this field whenever you use depth measurements or motion
+    /// priors. Otherwise Schur gives them zero weight at or beyond the reprojection
+    /// cutoff. For example, a cutoff of 0.004 rejects even a 1σ residual.
+    ///
+    /// # Picking a Huber value — it depends on how the CALLER scaled its sigmas
     ///
     /// The knee is in whatever units the caller's `depth_sigma` and prior sigmas leave the
     /// residuals in, and there are two conventions in use:
