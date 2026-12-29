@@ -1,6 +1,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 
-use kornia_3d::linalg;
+use kornia_3d::{linalg, pose::Pose3d};
+use kornia_algebra::{QuatF64, Vec3F64};
+use std::hint::black_box;
 
 // transform_points3d_col using faer with cols point by point
 fn transform_points3d_col(
@@ -172,5 +174,22 @@ fn bench_matmul33(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_transform_points3d, bench_matmul33);
+fn bench_pose_quat_translation(c: &mut Criterion) {
+    let q = QuatF64::from_xyzw(0.3, -0.5, 0.2, 0.8);
+    let t = Vec3F64::new(1.0, -2.0, 3.0);
+    let pose = Pose3d::from_quat_translation(q, t);
+    c.bench_function("pose3d/from_quat_translation", |b| {
+        b.iter(|| Pose3d::from_quat_translation(black_box(q), black_box(t)))
+    });
+    c.bench_function("pose3d/to_quat_translation", |b| {
+        b.iter(|| black_box(&pose).to_quat_translation())
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_transform_points3d,
+    bench_matmul33,
+    bench_pose_quat_translation
+);
 criterion_main!(benches);
