@@ -275,18 +275,19 @@ fn attention_in_f64(
             let (query, key) = (unit(k_head * k_dim), unit(key_dim + k_head * k_dim));
             let decay = (-a_log[head].exp() * (a[t][head] + dt_bias[head]).exp().ln_1p()).exp();
             let rate = sigmoid(b[t][head]);
-            let mut reads = Vec::new();
-            for v in 0..v_dim {
-                let value = mixed(2 * key_dim + head * v_dim + v);
-                let old: f64 = (0..k_dim).map(|k| decay * state[k][v] * key[k]).sum();
-                let new = (1.0 - rate) * old + rate * value;
-                let mut read = 0.0;
-                for k in 0..k_dim {
-                    state[k][v] = decay * state[k][v] + key[k] * (new - old);
-                    read += state[k][v] * query[k] / (k_dim as f64).sqrt();
-                }
-                reads.push(read);
-            }
+            let reads: Vec<f64> = (0..v_dim)
+                .map(|v| {
+                    let value = mixed(2 * key_dim + head * v_dim + v);
+                    let old: f64 = (0..k_dim).map(|k| decay * state[k][v] * key[k]).sum();
+                    let new = (1.0 - rate) * old + rate * value;
+                    let mut read = 0.0;
+                    for k in 0..k_dim {
+                        state[k][v] = decay * state[k][v] + key[k] * (new - old);
+                        read += state[k][v] * query[k] / (k_dim as f64).sqrt();
+                    }
+                    read
+                })
+                .collect();
             let mean = reads.iter().map(|x| x * x).sum::<f64>() / v_dim as f64;
             let scale = (mean + f64::from(cfg.rms_norm_eps as f32)).sqrt();
             for (v, read) in reads.iter().enumerate() {
