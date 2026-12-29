@@ -266,7 +266,15 @@ jobs:
               # Graph is registered only with `--features cuda`; is_available()
               # alone is False on a GPU-less runner either way.
               assert hasattr(cuda, "Graph"), "cuda wheel built without --features cuda"
-              print("cuda.is_available():", cuda.is_available())
+              # These hosted Linux runners have no NVIDIA driver.
+              assert cuda.is_available() is False
+              assert cuda.is_available() is False, "repeat probe must be safe"
+              try:
+                  cuda.mem_get_info()
+              except RuntimeError:
+                  pass
+              else:
+                  raise AssertionError("driverless memory query unexpectedly succeeded")
           assert version("kornia_rs") == "0.2.1"
           EOF
 
