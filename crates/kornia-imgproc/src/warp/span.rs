@@ -57,27 +57,57 @@ pub(crate) fn constrain_span(a: f32, b: f32, ge: bool, eps: f32, lo: &mut i64, h
 
 /// Valid destination-column span for one row of an (inverse-mapped) affine
 /// warp: the `x` for which `0 <= d*x + s0 < upper` holds on both axes,
-/// clamped to `[0, dst_w)`. Returns an empty span as `(0, 0)`.
+/// treating steps below `eps` as zero. Returns an empty span as `(0, 0)`.
 pub(crate) fn affine_valid_span(
     axes: [(f32, f32, f32); 2], // (d, s0, upper) per axis
     dst_w: usize,
     eps: f32,
 ) -> (usize, usize) {
-    let (mut lo, mut hi) = (0i64, dst_w as i64);
+    let (mut lo, mut hi) = (0, dst_w);
     for (d, s0, upper) in axes {
-        constrain_span(d, s0, true, eps, &mut lo, &mut hi); // d*x + s0 >= 0
-        constrain_span(d, s0 - upper, false, eps, &mut lo, &mut hi); // d*x + s0 - upper < 0
+        if !(d.is_finite() && s0.is_finite() && upper > 0.0) {
+            return (0, 0);
+        }
+        if d.abs() < eps || d == 0.0 {
+            if !(0.0..upper).contains(&s0) {
+                return (0, 0);
+            }
+            continue;
+        }
+
+        // Each rounded coordinate is monotone. Correct each crossing before
+        // intersecting: the two quotients can round to the same column.
+        let increasing = d > 0.0;
+        let boundary = |bound: f32| {
+            let before = |x: usize| (d * x as f32 + s0 < bound) == increasing;
+            let q = (bound - s0) / d;
+            let mut x = if increasing {
+                (q.ceil() as usize).min(dst_w)
+            } else {
+                // First column strictly past q. The cast saturates at both ends.
+                let floor = (q as usize).min(dst_w);
+                floor + usize::from(q >= 0.0 && floor < dst_w)
+            };
+            while x > 0 && !before(x - 1) {
+                x -= 1;
+            }
+            while x < dst_w && before(x) {
+                x += 1;
+            }
+            x
+        };
+        let (start, end) = if increasing {
+            (0.0, upper)
+        } else {
+            (upper, 0.0)
+        };
+        lo = lo.max(boundary(start));
+        hi = hi.min(boundary(end));
         if lo >= hi {
             return (0, 0);
         }
     }
-    let lo = lo.clamp(0, dst_w as i64);
-    let hi = hi.clamp(0, dst_w as i64);
-    if lo >= hi {
-        (0, 0)
-    } else {
-        (lo as usize, hi as usize)
-    }
+    (lo, hi)
 }
 
 #[cfg(test)]
@@ -135,5 +165,75 @@ mod tests {
     fn flip_keeps_edge_column() {
         let (lo, hi) = affine_valid_span([(-1.0, 3.0, 4.0), (0.0, 0.5, 2.0)], 4, 1e-6);
         assert_eq!((lo, hi), (0, 4), "flip must keep the src-x==0 column");
+    }
+
+    #[test]
+    fn affine_extreme_boundaries() {
+        let span = |d, s0, upper, width| {
+            affine_valid_span([(d, s0, upper), (0.0, 0.0, 1.0)], width, 1e-12)
+        };
+        for d in [1.0, -1.0] {
+            assert_eq!(span(d, 1e30, 1.0, 3), (0, 0));
+            assert_eq!(span(d, -1e30, 1.0, 3), (0, 0));
+            for scale in [2.0_f32.powi(24), 2.0_f32.powi(53), 1e30] {
+                assert_eq!(span(d * scale, -d * scale, 1.0, 3), (1, 2));
+            }
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(span(1.0, v, 1.0, 3), (0, 0));
+            assert_eq!(span(v, 0.0, 1.0, 3), (0, 0));
+        }
+        assert_eq!(span(-1.0, -0.0, 1.0, 3), (0, 1));
+        // The quotient underflows to -0.0, but column zero is already outside.
+        assert_eq!(span(-1e30, -1e-30, 1.0, 3), (0, 0));
+        assert_eq!(span(1.0, 0.0, 1.0, 0), (0, 0));
+        for upper in [0.0, -1.0, f32::NAN] {
+            assert_eq!(span(1.0, 0.0, upper, 3), (0, 0));
+        }
+        assert_eq!(span(-4.371139e-8, 1024.0, 1024.0, 1024), (699, 1024));
+        // Every column still rounds to the excluded upper edge.
+        assert_eq!(span(-4.4e-8, 4096.0, 4096.0, 1920), (0, 0));
+    }
+
+    #[test]
+    fn affine_span_matches_each_column() {
+        use rand::{rngs::SmallRng, RngExt, SeedableRng};
+
+        let mut rng = SmallRng::seed_from_u64(2104);
+        for _ in 0..24_000 {
+            let width = rng.random_range(1..=1920);
+            let mut axis = || {
+                let upper = rng.random_range(1..=4096) as f32;
+                let d = match rng.random_range(0..8) {
+                    0 => 0.0,
+                    1 => 4.371139e-8,
+                    2 => 10.0_f32.powi(rng.random_range(-13..=-6)),
+                    3 => 2.0_f32.powi(rng.random_range(24..=100)),
+                    _ => rng.random_range(0.1..10.0),
+                } * if rng.random() { 1.0 } else { -1.0 };
+                // Put a crossing on an integer or within an ulp of it.
+                let edge = if rng.random() { upper } else { 0.0 };
+                let offset = edge - d * rng.random_range(0..=width) as f32;
+                let s0 = match rng.random_range(0..5) {
+                    0 => offset.next_up(),
+                    1 => offset.next_down(),
+                    2 => rng.random_range(-4096.0..4096.0),
+                    _ => offset,
+                };
+                (d, s0, upper)
+            };
+            let axes = [axis(), axis()];
+            for eps in [1e-6, 1e-12] {
+                let (lo, hi) = affine_valid_span(axes, width, eps);
+                assert!(hi <= width && (lo < hi || (lo, hi) == (0, 0)));
+                for x in 0..width {
+                    let valid = axes.iter().all(|&(d, s0, upper)| {
+                        let s = if d.abs() < eps { s0 } else { d * x as f32 + s0 };
+                        s >= 0.0 && s < upper
+                    });
+                    assert_eq!((lo..hi).contains(&x), valid, "{axes:?} {eps} {width} {x}");
+                }
+            }
+        }
     }
 }

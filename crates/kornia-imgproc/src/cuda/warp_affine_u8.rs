@@ -3,14 +3,12 @@
 //! # Exactness strategy
 //!
 //! The CPU u8 path (`warp/affine.rs`) is integer fixed-point per row: a
-//! per-row f32 anchor `sx_q_lo = ((sx0 + dsx*x_lo) * 65536) as i32` at the
+//! per-row f32 anchor `sx_q_lo = ((sx0 + dsx*x_lo) * 65536) as i64` at the
 //! valid span's left edge, then Q16 integer increments per column and a Q10
 //! bilinear sampler. The span `[x_lo, x_hi)` is PART of the arithmetic (the
-//! anchor is evaluated at `x_lo`), so a per-pixel f32 validity predicate
-//! cannot reproduce the CPU bytes. Instead the kernel mirrors the CPU row
-//! prologue exactly — one thread per block-row runs the `warp::span`
-//! constraint math (same f32 expressions, `--fmad=false`) into shared
-//! memory, and every thread derives its coordinate as
+//! anchor is evaluated at `x_lo`). One thread per block-row searches for
+//! the CPU's f32 crossings under `--fmad=false` and shares the span and
+//! anchor. Every thread derives its coordinate as
 //! `sx_q = sx_q_lo + (x - x_lo) * dsx_q` in 64-bit arithmetic, identical to
 //! the CPU's i64 accumulation (i32 overflowed for coordinates >= 32768 px).
 //!
@@ -49,24 +47,29 @@ fn affine_u8_src(channels: usize) -> String {
     format!(
         r#"
 #define C {channels}
-// Mirror of warp::span::constrain_span (f32; compiled with --fmad=false so
-// -b/a, ceilf, floorf round exactly like the CPU expressions).
-__device__ __forceinline__ void constrain_span(
-    float a, float b, bool ge, float eps, long long* lo, long long* hi
+// First column on the far side of bound. A tiny slope can round to the
+// same value for a whole row, so bound the work repeated by every block.
+__device__ __forceinline__ unsigned int boundary(
+    float d, float s0, float bound, unsigned int hi
 ) {{
-    if (fabsf(a) < eps || a == 0.0f) {{
-        bool feasible = ge ? (b >= 0.0f) : (b < 0.0f);
-        if (!feasible) {{ *hi = *lo; }}
+    unsigned int lo = 0;
+    while (lo < hi) {{
+        unsigned int mid = lo + ((hi - lo) >> 1);
+        if ((d * (float)mid + s0 < bound) == (d > 0.0f)) lo = mid + 1;
+        else hi = mid;
+    }}
+    return lo;
+}}
+
+__device__ __forceinline__ void intersect_axis(
+    float d, float s0, float upper, unsigned int width, unsigned int* lo, unsigned int* hi
+) {{
+    if (fabsf(d) < 1e-12f) {{
+        if (!(s0 >= 0.0f && s0 < upper)) *hi = 0;
         return;
     }}
-    float k = -b / a;
-    if (ge) {{
-        if (a > 0.0f) {{ long long v = (long long)ceilf(k);      if (v > *lo) *lo = v; }}
-        else          {{ long long v = (long long)floorf(k) + 1; if (v < *hi) *hi = v; }}
-    }} else {{
-        if (a > 0.0f) {{ long long v = (long long)ceilf(k);      if (v < *hi) *hi = v; }}
-        else          {{ long long v = (long long)floorf(k) + 1; if (v > *lo) *lo = v; }}
-    }}
+    *lo = max(*lo, boundary(d, s0, d > 0.0f ? 0.0f : upper, width));
+    *hi = min(*hi, boundary(d, s0, d > 0.0f ? upper : 0.0f, width));
 }}
 
 extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
@@ -79,8 +82,8 @@ extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
 ) {{
     // Row prologue: one thread per block-row mirrors the CPU span + Q16
     // anchor computation; blockDim.y <= 8 (see make_config).
-    __shared__ int s_xlo[8];
-    __shared__ int s_xhi[8];
+    __shared__ unsigned int s_xlo[8];
+    __shared__ unsigned int s_xhi[8];
     __shared__ long long s_sxq[8];
     __shared__ long long s_syq[8];
 
@@ -93,40 +96,33 @@ extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
         float sy0 = m4 * y_f + m5;
 
         // affine_valid_span(axes, dst_w, 1e-12): 0 <= d*x + s0 < upper.
-        long long lo = 0, hi = (long long)dst_w;
-        constrain_span(m0, sx0, true, 1e-12f, &lo, &hi);
-        constrain_span(m0, sx0 - (float)src_w, false, 1e-12f, &lo, &hi);
-        if (lo < hi) {{
-            constrain_span(m3, sy0, true, 1e-12f, &lo, &hi);
-            constrain_span(m3, sy0 - (float)src_h, false, 1e-12f, &lo, &hi);
-        }}
-        long long lo_c = min(max(lo, 0ll), (long long)dst_w);
-        long long hi_c = min(max(hi, 0ll), (long long)dst_w);
-        int xlo = (lo >= hi || lo_c >= hi_c) ? 0 : (int)lo_c;
-        int xhi = (lo >= hi || lo_c >= hi_c) ? 0 : (int)hi_c;
+        unsigned int xlo = 0, xhi = dst_w;
+        intersect_axis(m0, sx0, (float)src_w, dst_w, &xlo, &xhi);
+        if (xlo < xhi) intersect_axis(m3, sy0, (float)src_h, dst_w, &xlo, &xhi);
+        if (xlo >= xhi) xlo = xhi = 0;
         s_xlo[threadIdx.y] = xlo;
         s_xhi[threadIdx.y] = xhi;
         // Q16 anchors at x_lo — same f32 expression + truncating cast as CPU.
-        s_sxq[threadIdx.y] = (long long)((sx0 + m0 * (float)xlo) * 65536.0f);
-        s_syq[threadIdx.y] = (long long)((sy0 + m3 * (float)xlo) * 65536.0f);
+        s_sxq[threadIdx.y] = xhi ? (long long)((sx0 + m0 * (float)xlo) * 65536.0f) : 0;
+        s_syq[threadIdx.y] = xhi ? (long long)((sy0 + m3 * (float)xlo) * 65536.0f) : 0;
     }}
     __syncthreads();
 
     if (x >= dst_w || y >= dst_h) return;
 
     size_t d = ((size_t)y * dst_w + x) * C;
-    int xlo = s_xlo[threadIdx.y];
-    int xhi = s_xhi[threadIdx.y];
+    unsigned int xlo = s_xlo[threadIdx.y];
+    unsigned int xhi = s_xhi[threadIdx.y];
     // An empty source has nothing to sample: zero-fill instead of letting the
     // `src_w - 1` / `src_h - 1` tap clamps below go negative.
-    if (src_w <= 0 || src_h <= 0 || (int)x < xlo || (int)x >= xhi) {{
+    if (src_w <= 0 || src_h <= 0 || x < xlo || x >= xhi) {{
         #pragma unroll
     for (unsigned int ch = 0; ch < C; ++ch) dst[d + ch] = 0;
         return;
     }}
 
     // 64-bit Q16 coordinate, identical to the CPU's i64 accumulation.
-    long long rel = (long long)(x - (unsigned int)xlo);
+    long long rel = (long long)(x - xlo);
     long long sx_q = s_sxq[threadIdx.y] + rel * (long long)dsx_q;
     long long sy_q = s_syq[threadIdx.y] + rel * (long long)dsy_q;
 
