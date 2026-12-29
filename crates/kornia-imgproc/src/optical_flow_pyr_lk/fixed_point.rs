@@ -9,6 +9,7 @@
 
 use super::{PyrLKParams, PyrLKResult, TermCriteria, PYR_LK_MAX_LEVEL};
 use crate::parallel::prelude::*;
+use crate::parallel::{current_num_threads, par_row_chunks_mut};
 use crate::pyramid::{pyrdown_c1_u8_strided, reflect_101};
 use kornia_image::{Image, ImageSize};
 use thiserror::Error;
@@ -467,9 +468,37 @@ fn downsample_into(src: &Plane<u8>, dst: &mut Plane<u8>) {
     );
 }
 
-/// OpenCV's `calcSharrDeriv`: unscaled 3x3 Scharr on a reflect-101 padded
-/// level, as separate x and y planes whose padding stays zero.
+/// Computes unscaled 3×3 Scharr derivatives on a reflect-101 padded level.
+/// Each output plane keeps its zero border. Large levels can use up to three row bands.
 fn scharr_deriv_i16(image: &Plane<u8>, ix: &mut Plane<i16>, iy: &mut Plane<i16>) {
+    // Limit fan-out because the next pyramid level runs serially after the join.
+    const MAX_BANDS: usize = 3;
+    const MIN_PIXELS: usize = 1728 * 972;
+    let stride = image.stride;
+    let top = image.pad * stride;
+    let rows = top..top + image.height * stride;
+    let dx = &mut ix.data[rows.clone()];
+    let dy = &mut iy.data[rows];
+
+    // Wider levels use heap scratch. Keep a single buffer for those levels.
+    if image.width > DERIV_ROWS_STACK_WIDTH || image.width * image.height < MIN_PIXELS {
+        return scharr_band(image, 0, dx, dy);
+    }
+    let bands = current_num_threads().min(MAX_BANDS);
+    if bands == 1 {
+        return scharr_band(image, 0, dx, dy);
+    }
+    let height = image.height.div_ceil(bands);
+    par_row_chunks_mut(dx, stride, height)
+        .zip(par_row_chunks_mut(dy, stride, height))
+        .enumerate()
+        .for_each(|(band, (x, y))| scharr_band(image, band * height, x, y));
+}
+
+/// Writes the rows starting at `first` into disjoint bands of both derivative planes.
+/// Each call owns its smooth and difference buffers and reads neighboring rows
+/// across band boundaries from the full padded image.
+fn scharr_band(image: &Plane<u8>, first: usize, ix: &mut [i16], iy: &mut [i16]) {
     let w = image.width;
     // The row buffers are taken here, outside the AVX2 function, so the row
     // loops inline into it without crossing a closure.
@@ -480,39 +509,47 @@ fn scharr_deriv_i16(image: &Plane<u8>, ix: &mut Plane<i16>, iy: &mut Plane<i16>)
             #[cfg(target_arch = "x86_64")]
             if crate::simd::cpu_features().has_avx2 {
                 // SAFETY: AVX2 is present.
-                unsafe { scharr_deriv_i16_avx2(image, ix, iy, smooth, diff) };
+                unsafe { scharr_deriv_i16_avx2(image, first, ix, iy, smooth, diff) };
                 return;
             }
-            scharr_deriv_i16_rows(image, ix, iy, smooth, diff);
+            scharr_deriv_i16_rows(image, first, ix, iy, smooth, diff);
         },
     );
 }
 
-/// The portable row loops compiled for AVX2.
+/// Runs the portable row loops with AVX2 enabled.
+///
+/// # Safety
+///
+/// The caller must verify that the CPU supports AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn scharr_deriv_i16_avx2(
     image: &Plane<u8>,
-    ix: &mut Plane<i16>,
-    iy: &mut Plane<i16>,
+    first: usize,
+    ix: &mut [i16],
+    iy: &mut [i16],
     smooth: &mut [i16],
     diff: &mut [i16],
 ) {
-    scharr_deriv_i16_rows(image, ix, iy, smooth, diff);
+    scharr_deriv_i16_rows(image, first, ix, iy, smooth, diff);
 }
 
 /// `smooth` and `diff` hold `w + 2` vertical results of one row.
 #[inline(always)]
 fn scharr_deriv_i16_rows(
     image: &Plane<u8>,
-    ix: &mut Plane<i16>,
-    iy: &mut Plane<i16>,
+    first: usize,
+    ix: &mut [i16],
+    iy: &mut [i16],
     smooth: &mut [i16],
     diff: &mut [i16],
 ) {
     let w = image.width;
-    for y in 0..image.height as isize {
-        let start = image.index(-1, y);
+    let x_rows = ix.chunks_exact_mut(image.stride);
+    let y_rows = iy.chunks_exact_mut(image.stride);
+    for (offset, (dx, dy)) in x_rows.zip(y_rows).enumerate() {
+        let start = image.index(-1, (first + offset) as isize);
         let above = &image.data[start - image.stride..][..w + 2];
         let center = &image.data[start..][..w + 2];
         let below = &image.data[start + image.stride..][..w + 2];
@@ -527,10 +564,9 @@ fn scharr_deriv_i16_rows(
             *s = (a + b) * 3 + c * 10;
             *d = b - a;
         }
-        let o = ix.index(0, y);
-        let rows = ix.data[o..o + w]
+        let rows = dx[image.pad..][..w]
             .iter_mut()
-            .zip(&mut iy.data[o..o + w])
+            .zip(&mut dy[image.pad..][..w])
             .zip(smooth.windows(3))
             .zip(diff.windows(3));
         for (((gx, gy), s), d) in rows {
@@ -1516,17 +1552,34 @@ mod tests {
         }
     }
 
+    /// Checks both padded planes against serial rows across uneven band boundaries.
     #[test]
     fn scharr_deriv_isa_paths_agree() {
-        // An odd width, so the vector loops end in a tail.
-        let p = LkPyramidU8::new(&textured(131, 50, 0), 21, 0, false).unwrap();
+        // Exercise the vector tail and an uneven last band with both pool sizes.
+        let p = LkPyramidU8::new(&textured(1729, 973, 0), 21, 0, false).unwrap();
         let img = &p.levels[0].image;
         let new = || Plane::<i16>::new(img.width, img.height, img.pad);
-        let (mut ax, mut ay, mut bx, mut by) = (new(), new(), new(), new());
-        scharr_deriv_i16(img, &mut ax, &mut ay);
+        let (mut bx, mut by) = (new(), new());
         let (mut smooth, mut diff) = (vec![0; img.width + 2], vec![0; img.width + 2]);
-        scharr_deriv_i16_rows(img, &mut bx, &mut by, &mut smooth, &mut diff);
-        assert_eq!((ax.data, ay.data), (bx.data, by.data));
+        let rows = img.pad * img.stride..(img.pad + img.height) * img.stride;
+        scharr_deriv_i16_rows(
+            img,
+            0,
+            &mut bx.data[rows.clone()],
+            &mut by.data[rows],
+            &mut smooth,
+            &mut diff,
+        );
+        for workers in [2, 3] {
+            let (mut ax, mut ay) = (new(), new());
+            crate::parallel::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| scharr_deriv_i16(img, &mut ax, &mut ay));
+            assert_eq!(ax.data, bx.data);
+            assert_eq!(ay.data, by.data);
+        }
     }
 
     /// Image bytes and optional (Ix, Iy) of one level.
