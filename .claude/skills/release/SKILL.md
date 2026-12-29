@@ -33,7 +33,8 @@ Before publishing wheels, confirm the GPU story:
 - Workspace version: single source in root `Cargo.toml` (`version = "..."`, all
   crates inherit via `version.workspace = true`).
 - Publish script: `scripts/release_rust.sh` — topological, idempotent, skips
-  already-published versions. Excludes `kornia`, `kornia-vlm`, `kornia-apriltag`.
+  already-published versions. Check `PUBLISH_ORDER` for the release set.
+  Verify the umbrella package on crates.io and docs.rs separately from its dependencies.
 - CI publish: `.github/workflows/rust_release.yml` (`workflow_dispatch`, guarded
   by typing `publish`) and `.github/workflows/python_release.yml` (wheels).
 - Tag convention: `vX.Y.Z`, pre-releases `vX.Y.Z-rc.N`.

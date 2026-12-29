@@ -18,8 +18,6 @@
 # from where a previous run failed without re-publishing.
 #
 # Crates intentionally not published from this script:
-#   - kornia            (umbrella — re-enable once we decide how to gate
-#                        optional/feature-heavy deps)
 #   - kornia-vlm        (pulls in candle, tokio, hf-hub — heavy)
 #   - kornia-apriltag   (large git submodule of test images)
 # Add them back to PUBLISH_ORDER below once those constraints are sorted.
@@ -53,6 +51,7 @@ done
 # Tier 2 (-> image, tensor):       kornia-io
 # Tier 3 (-> algebra/image/tensor/io): kornia-imgproc
 # Tier 4 (-> everything above):    kornia-3d
+# Tier 5 (-> 3d and below):        kornia-calib, kornia
 PUBLISH_ORDER=(
   kornia-algebra
   kornia-bow
@@ -63,6 +62,7 @@ PUBLISH_ORDER=(
   kornia-imgproc
   kornia-3d
   kornia-calib
+  kornia
 )
 
 # Tier-0 leaves (no kornia-* deps) — can be `cargo publish --dry-run`'d

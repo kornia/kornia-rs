@@ -438,13 +438,13 @@ CARGO_REGISTRY_TOKEN=cio_xxx ./scripts/release_rust.sh --execute
 1. Generate a token at <https://crates.io/settings/tokens> with `publish-update` scope.
 2. Add it as a repo secret named `CARGO_REGISTRY_TOKEN` (Settings → Secrets and variables → Actions).
 
-#### Crates currently published
+#### Rust release order
 
-`kornia-algebra`, `kornia-bow`, `kornia-tensor`, `kornia-tensor-ops`, `kornia-image`, `kornia-io`, `kornia-imgproc`, `kornia-3d` — in that order.
+See `PUBLISH_ORDER` in `scripts/release_rust.sh`. Publish the umbrella crate last
+so its dependencies are available when Cargo verifies the package.
 
 #### Crates intentionally skipped
 
-- `kornia` — the umbrella crate; needs decisions on optional/feature gating before re-enabling.
 - `kornia-vlm` — pulls in `candle`, `tokio`, `hf-hub`; heavy publish surface.
 - `kornia-apriltag` — has a large git submodule of test images that `cargo publish` verification trips on.
 

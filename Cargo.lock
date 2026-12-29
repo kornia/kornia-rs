@@ -7754,7 +7754,6 @@ dependencies = [
  "kornia-io",
  "kornia-tensor",
  "kornia-tensor-ops",
- "kornia-vlm",
 ]
 
 [[package]]
