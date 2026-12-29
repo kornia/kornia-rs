@@ -75,7 +75,8 @@ impl PoseVelocity {
 /// * [`PnPError::MismatchedArrayLengths`] if the slices differ in length.
 /// * [`PnPError::InvalidInput`] if the start pose, `t_ref` or `noise` is not finite, or
 ///   `noise` is not positive.
-/// * [`PnPError::InsufficientCorrespondences`] if fewer than 3 matches can be used.
+/// * [`PnPError::InsufficientCorrespondences`] if fewer than 3 matches can be used,
+///   at the start or at the returned `f32` pose.
 /// * [`PnPError::RefinementFailed`] if the damped system cannot yield a finite step.
 ///
 /// # Example
@@ -163,13 +164,13 @@ pub fn refine_pose_velocity(
     let problem = Problem {
         still: count as f64 * (STILL / (noise * depth)).powi(2),
         weight: 1.0 / noise,
-        matches: matches.map(|m| Match {
+        matches: matches.clone().map(|m| Match {
             tau: m.tau / longest,
             ..m
         }),
     };
     let params = LMRefineParams::new().with_cost_tolerance(1e-5);
-    let (state, iterations, converged) = minimize(
+    let ((pose, way), iterations, converged) = minimize(
         (start, Vec3F64::ZERO),
         |state| Some(problem.cost(state)),
         |state| problem.normal_equations(state),
@@ -180,21 +181,26 @@ pub fn refine_pose_velocity(
         &params,
         true,
     )?;
-    enough(problem.residuals(&state).filter(|r| r.weight > 0.0).count())?;
 
-    let (pose, way) = state;
     let rotation = pose.r.matrix().as_mat3af32();
+    let translation = pose.t.as_vec3af32();
+    let velocity = way / longest;
+    // Check the pose the caller gets, not the f64 state. Far from the map origin,
+    // rounding the translation to f32 can erase the depth of every point.
+    let (r, t) = (Mat3F64::from(rotation), Vec3F64::from(translation));
+    let usable = |m: &Match| m.residual(r * m.world + t, velocity, problem.weight).weight > 0.0;
+    enough(matches.filter(usable).count())?;
     Ok(PoseVelocity {
         pose: PnPResult {
             rotation,
-            translation: pose.t.as_vec3af32(),
+            translation,
             rvec: SO3F32::from_matrix(&rotation).log(),
             reproj_rmse: None,
             num_iterations: Some(iterations),
             converged: Some(converged),
         },
         t_ref,
-        velocity: way / longest,
+        velocity,
     })
 }
 
@@ -227,6 +233,33 @@ struct Residual {
     tau: f64,
 }
 
+impl Match {
+    /// Residual, times `scale`, of the point at `at_ref` in the reference camera when
+    /// the camera moves by `way` per unit of `tau`.
+    fn residual(&self, at_ref: Vec3F64, way: Vec3F64, scale: f64) -> Residual {
+        let lost = (LOST * scale).powi(2);
+        let seen = at_ref - way * self.tau;
+        let error = [
+            (seen.x / seen.z - self.image[0]) * scale,
+            (seen.y / seen.z - self.image[1]) * scale,
+        ];
+        let e = error[0] * error[0] + error[1] * error[1];
+        let (e, weight) = if seen.z > 0.0 && e < lost {
+            (e, CauchyKernel.weight(e, 1.0))
+        } else {
+            (lost, 0.0)
+        };
+        Residual {
+            error,
+            cost: 0.5 * CauchyKernel.rho(e, 1.0),
+            weight,
+            at_ref,
+            seen,
+            tau: self.tau,
+        }
+    }
+}
+
 struct Problem<I> {
     matches: I,
     weight: f64,
@@ -236,29 +269,8 @@ struct Problem<I> {
 
 impl<I: Iterator<Item = Match> + Clone> Problem<I> {
     fn residuals<'a>(&'a self, (pose, way): &'a State) -> impl Iterator<Item = Residual> + 'a {
-        let lost = (LOST * self.weight).powi(2);
-        self.matches.clone().map(move |m| {
-            let at_ref = *pose * m.world;
-            let seen = at_ref - *way * m.tau;
-            let error = [
-                (seen.x / seen.z - m.image[0]) * self.weight,
-                (seen.y / seen.z - m.image[1]) * self.weight,
-            ];
-            let e = error[0] * error[0] + error[1] * error[1];
-            let (e, weight) = if seen.z > 0.0 && e < lost {
-                (e, CauchyKernel.weight(e, 1.0))
-            } else {
-                (lost, 0.0)
-            };
-            Residual {
-                error,
-                cost: 0.5 * CauchyKernel.rho(e, 1.0),
-                weight,
-                at_ref,
-                seen,
-                tau: m.tau,
-            }
-        })
+        let matches = self.matches.clone();
+        matches.map(move |m| m.residual(*pose * m.world, *way, self.weight))
     }
 
     fn cost(&self, state: &State) -> f64 {
