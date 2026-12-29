@@ -94,18 +94,30 @@ def test_native_work_releases_the_gil(tmp_path):
     # The fast calls get the bigger image: a busy machine can pause any thread for 20 ms.
     # No TIFF: it is a plain copy, and as long as the copy between Rust and Python after it.
     full = rng.integers(0, 16, (3000, 4000, 3), np.uint8)
+    depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
+
+    # PNG decoding is one of the shortest calls. Keep the original sizes on fast
+    # builds. Measure CPU time so a scheduling pause cannot select smaller inputs.
     large = full[:1500, :2000].copy()
     array = large[:750, :1000].copy()
-    full_img, large_img, img = Image(full), Image(large), Image(array)
-    jpeg, webp = bytes(large_img.encode("jpeg")), bytes(img.encode("webp"))
+    img = Image(array)
     png = bytes(img.encode("png", compress_level=1))
-    # Draw the full depth image to keep the subsequent point clouds and scans identical.
-    depth = rng.integers(0, 65536, (3000, 4000, 1), np.uint16)
-    depth = depth[:1500, :2000].copy()
+    start = time.thread_time()
+    Image.decode(png)
+    if time.thread_time() - start < 0.020:
+        large, array = full, large
+        img = Image(array)
+        png = bytes(img.encode("png", compress_level=1))
+    else:
+        depth = depth[:1500, :2000].copy()
+
+    full_img = Image(full)
+    large_img = full_img if large is full else Image(large)
+    jpeg, webp = bytes(large_img.encode("jpeg")), bytes(img.encode("webp"))
     rvl = bytes(K.io.encode_image_rvl(depth))
     pts = rng.random((10_000, 3))
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
-    small, out = array[:250].copy(), str(tmp_path / "out")
+    small, out = array[: array.shape[0] // 3].copy(), str(tmp_path / "out")
     mask = np.ones(full.shape[:2], dtype=np.uint8)
     distance_input = mask[:1000, :1500].astype(np.float32)
     # Two distinct times: deskew holds the GIL only while it asks for the poses.

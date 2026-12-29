@@ -16,6 +16,7 @@ fn pattern(n: usize) -> Vec<u8> {
 
 /// Counts how often the window around `centre` reads each of `len` samples.
 fn reads(centre: usize, len: usize, kernel: usize) -> Vec<u64> {
+    assert_eq!(kernel % 2, 1, "the window must have a centre tap");
     let mut counts = vec![0; len];
     // Each in-bounds sample contributes once. Count the replicated taps
     // beyond each edge in bulk, even when both edges are the same pixel.
