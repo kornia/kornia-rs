@@ -71,7 +71,7 @@ PUBLISH_ORDER=(
 
 # Publishable (`publish` not false) but deliberately skipped, with the reason.
 declare -A NOT_PUBLISHED=(
-  [kornia]="umbrella; depends on kornia-vlm, which is publish = false"
+  [kornia]="umbrella; ready to publish, waits for scripts/check_skills.py and scripts/semver_checks.py to support it"
 )
 
 # Tier-0 leaves (no kornia-* deps) — can be `cargo publish --dry-run`'d
