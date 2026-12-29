@@ -28,7 +28,8 @@ use crate::camera::PinholeCamera;
 use crate::pose::Pose3d;
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
-    Mat3AF32, Mat3F64, Mat6F64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64, SO3F32, SO3F64,
+    Mat3AF32, Mat3F64, Mat6F64, SMatF64, SVecF64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64,
+    SO3F32, SO3F64,
 };
 
 const LAMBDA_FACTOR: f64 = 10.0;
@@ -245,73 +246,29 @@ impl<O: Observations + ?Sized> Problem<'_, O> {
         (h, g)
     }
 
-    /// Damped LM from `pose` with [`refine_pose_lm_analytic`]'s schedule and
-    /// tolerances. Returns the final pose, the iterations run and whether a
-    /// tolerance ended the solve.
+    /// [`minimize`] from `start` with this problem's cost and normal equations, as
+    /// [`refine_pose_lm_analytic`] runs it. Returns the final pose, the iterations run
+    /// and whether a tolerance ended the solve.
     fn solve(
         &self,
-        mut pose: Pose,
+        start: Pose,
         params: &LMRefineParams,
         monotone: bool,
     ) -> Result<(Pose, usize, bool), PnPError> {
-        let mut cost = self.cost(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
-        let mut lambda = params.initial_lambda as f64;
-        let mut converged = false;
-        let mut iterations = 0;
-        // A rejected step changes only the damping. Reuse the linearization until the pose moves.
-        let mut equations = None;
-        for _ in 0..params.max_iterations {
-            iterations += 1;
-            let (h, g) = equations.get_or_insert_with(|| self.normal_equations(&pose));
-            if g.norm() < params.gradient_tolerance as f64 {
-                converged = true;
-                break;
-            }
-            let delta = damped_step(h, g, lambda).ok_or_else(|| {
-                PnPError::RefinementFailed(
-                    "damped normal equations are not positive definite or the step is not finite"
-                        .to_string(),
-                )
-            })?;
-            if delta.norm() < f64::from(params.step_tolerance) {
-                converged = true;
-                break;
-            }
-            let candidate = pose.right_update(&delta);
-            let new_cost = self.cost(&candidate).unwrap_or(f64::INFINITY);
-            let relative_change = if cost > 0.0 {
-                (cost - new_cost).abs() / cost
-            } else {
-                (cost - new_cost).abs()
-            };
-            if relative_change < params.cost_tolerance as f64 {
-                // `monotone` keeps this last step only downhill, as the generic
-                // solver does, so a converged pose never costs more than its start.
-                if new_cost.is_finite() && (!monotone || new_cost <= cost) {
-                    pose = candidate;
-                }
-                converged = true;
-                break;
-            }
-            if new_cost < cost {
-                pose = candidate;
-                equations = None;
-                cost = new_cost;
-                lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
-            } else {
-                lambda *= LAMBDA_FACTOR;
-                if lambda > LAMBDA_MAX {
-                    break;
-                }
-            }
-        }
-        Ok((pose, iterations, converged))
+        minimize(
+            start,
+            |pose| self.cost(pose),
+            |pose| self.normal_equations(pose),
+            Pose::right_update,
+            params,
+            monotone,
+        )
     }
 }
 
 /// Rows `d(u)/d(p_c)` and `d(v)/d(p_c)` of a pinhole projection at the camera-frame
 /// point `point_cam` (`z > 0`), in pixels per metre.
-pub(super) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
+pub(crate) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
     let iz = 1.0 / point_cam.z;
     [
         Vec3F64::new(fx * iz, 0.0, -fx * point_cam.x * iz * iz),
@@ -323,7 +280,7 @@ pub(super) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [V
 /// order of `SE3F64::retract`), of the world-to-camera pose with rotation `rotation_cw`,
 /// at world point `point_world`. `point_rows` are the derivatives of the pixel with respect
 /// to the camera-frame point.
-pub(super) fn pose_jacobian_rows(
+pub(crate) fn pose_jacobian_rows(
     rotation_cw: &Mat3F64,
     point_world: Vec3F64,
     point_rows: [Vec3F64; 2],
@@ -338,8 +295,13 @@ pub(super) fn pose_jacobian_rows(
 
 /// The damped Gauss-Newton step `-(H + lambda I)^-1 g`; `None` when the damped
 /// system is not positive definite or the step is not finite.
-fn damped_step(h: &Mat6F64, g: &Vec6F64, lambda: f64) -> Option<Vec6F64> {
-    let step = (h + Mat6F64::identity() * lambda).cholesky()?.solve(&(-g));
+fn damped_step<const N: usize>(
+    h: &SMatF64<N, N>,
+    g: &SVecF64<N>,
+    lambda: f64,
+) -> Option<SVecF64<N>> {
+    let damping = SMatF64::<N, N>::identity() * lambda;
+    let step = (h + damping).cholesky()?.solve(&(-g));
     step.iter().all(|v| v.is_finite()).then_some(step)
 }
 
@@ -500,6 +462,72 @@ pub fn refine_pose_lm_analytic(
         num_iterations: Some(iterations),
         converged: Some(converged),
     })
+}
+
+/// The LM loop of [`refine_pose_lm_analytic`] for `N` unknowns: a pose and what is solved
+/// with it. The kernel of `params` belongs to `cost_at` and `equations_at`.
+///
+/// Returns the solution, the iterations run and whether a tolerance ended the solve.
+pub(crate) fn minimize<const N: usize, S: Copy>(
+    mut pose: S,
+    cost_at: impl Fn(&S) -> Option<f64>,
+    equations_at: impl Fn(&S) -> (SMatF64<N, N>, SVecF64<N>),
+    update: impl Fn(&S, &SVecF64<N>) -> S,
+    params: &LMRefineParams,
+    monotone: bool,
+) -> Result<(S, usize, bool), PnPError> {
+    let mut cost = cost_at(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
+    let mut lambda = params.initial_lambda as f64;
+    let mut converged = false;
+    let mut iterations = 0;
+    // A rejected step changes only the damping. Reuse the linearization until the pose moves.
+    let mut equations = None;
+    for _ in 0..params.max_iterations {
+        iterations += 1;
+        let (h, g) = equations.get_or_insert_with(|| equations_at(&pose));
+        if g.norm() < params.gradient_tolerance as f64 {
+            converged = true;
+            break;
+        }
+        let delta = damped_step(h, g, lambda).ok_or_else(|| {
+            PnPError::RefinementFailed(
+                "damped normal equations are not positive definite or the step is not finite"
+                    .to_string(),
+            )
+        })?;
+        if delta.norm() < f64::from(params.step_tolerance) {
+            converged = true;
+            break;
+        }
+        let candidate = update(&pose, &delta);
+        let new_cost = cost_at(&candidate).unwrap_or(f64::INFINITY);
+        let relative_change = if cost > 0.0 {
+            (cost - new_cost).abs() / cost
+        } else {
+            (cost - new_cost).abs()
+        };
+        if relative_change < params.cost_tolerance as f64 {
+            // `monotone` keeps this last step only downhill, as the generic
+            // solver does, so a converged pose never costs more than its start.
+            if new_cost.is_finite() && (!monotone || new_cost <= cost) {
+                pose = candidate;
+            }
+            converged = true;
+            break;
+        }
+        if new_cost < cost {
+            pose = candidate;
+            equations = None;
+            cost = new_cost;
+            lambda = (lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
+        } else {
+            lambda *= LAMBDA_FACTOR;
+            if lambda > LAMBDA_MAX {
+                break;
+            }
+        }
+    }
+    Ok((pose, iterations, converged))
 }
 
 /// One 2D-3D match seen by one camera of a rig.

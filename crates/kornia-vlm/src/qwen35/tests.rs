@@ -6,6 +6,7 @@ use hf_hub::{HFClientSync, HFError};
 use safetensors::{Dtype, SafeTensorError};
 use serde_json::{json, Value};
 
+use super::ops::{DecoderError, TextRope};
 use super::tokenizer::json;
 use super::weights::{Qwen35Weights, WeightsError};
 use super::*;
@@ -320,9 +321,10 @@ fn validate_rejects_each_zero_dimension() -> TestResult {
 }
 
 #[test]
-fn validate_rejects_non_finite_floats() -> TestResult {
+fn validate_rejects_floats_outside_the_f32_range() -> TestResult {
     let config = Qwen35Config::from_json_str(CONFIG_0_8B)?;
-    for value in [f64::INFINITY, f64::NAN] {
+    // The last two are positive and finite, but infinite and zero as f32.
+    for value in [f64::INFINITY, f64::NAN, 1e39, 1e-46] {
         let mut theta = config.clone();
         theta.text_config.rope_parameters.rope_theta = value;
         let mut eps = config.clone();
@@ -349,6 +351,42 @@ fn validate_requires_a_rotated_pair() -> TestResult {
     rope.partial_rotary_factor = 2.0 / head_dim;
     rope.mrope_section = [1, 0, 0];
     config.validate()?;
+    Ok(())
+}
+
+#[test]
+fn head_dim_is_bounded() -> TestResult {
+    let valid = Qwen35Config::from_json_str(CONFIG_0_8B)?;
+    assert_eq!(
+        valid.text_config.rope_parameters.partial_rotary_factor,
+        0.25
+    );
+    // The sections always cover the rotated quarter, so that only the bound can reject a size.
+    let with_head_dim = |head_dim: usize| {
+        let (pairs, side) = (head_dim / 8, head_dim / 32);
+        let mut config = valid.clone();
+        config.text_config.head_dim = head_dim;
+        config.text_config.rope_parameters.mrope_section = [pairs - 2 * side, side, side];
+        config
+    };
+    let largest = with_head_dim(65536);
+    largest.validate()?;
+    TextRope::new(&largest.text_config)?;
+    // The frequencies of the last one would not fit in the address space.
+    for head_dim in [65537, 1 << 62] {
+        let config = with_head_dim(head_dim);
+        let expected = "head_dim must be at most 65536";
+        let result = config.validate();
+        assert!(
+            matches!(&result, Err(Qwen35Error::InvalidConfig(reason)) if reason == expected),
+            "{head_dim}: {result:?}"
+        );
+        let result = TextRope::new(&config.text_config);
+        assert!(
+            matches!(&result, Err(DecoderError::Config(Qwen35Error::InvalidConfig(reason))) if reason == expected),
+            "{head_dim}: {result:?}"
+        );
+    }
     Ok(())
 }
 
@@ -538,6 +576,33 @@ fn conversion_crosses_chunk_boundaries() -> TestResult {
     let mut full = vec![0.0; floats.len()];
     weights.read_f32_into("full", &mut full)?;
     assert_eq!(full, floats);
+    Ok(())
+}
+
+#[test]
+fn reads_fail_on_a_file_that_shrank_after_indexing() -> TestResult {
+    // Longer than the conversion buffer, so that the first chunk is still complete.
+    let len = 10_000;
+    for (dtype, size) in [("BF16", 2), ("F32", 4)] {
+        let header = json!({"a": tensor(dtype, &[len], 0, len * size)});
+        let dir = single_file(&shard(&header, &vec![0; len * size]))?;
+        let weights = Qwen35Weights::from_dir(dir.path())?;
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.path().join(SINGLE))?;
+        file.set_len(file.metadata()?.len() - 1)?;
+
+        let mut results = vec![weights.read_f32_into("a", &mut vec![0.0; len])];
+        if dtype == "BF16" {
+            results.push(weights.read_bf16_into("a", &mut vec![0; len]));
+        }
+        for result in results {
+            assert!(
+                matches!(result, Err(WeightsError::Io { .. })),
+                "{dtype}: {result:?}"
+            );
+        }
+    }
     Ok(())
 }
 

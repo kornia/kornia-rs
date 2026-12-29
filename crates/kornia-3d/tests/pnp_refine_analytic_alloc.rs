@@ -1,4 +1,5 @@
-//! Heap-allocation guards for the successful EPnP and analytic LM paths (single camera and rig).
+//! Heap-allocation guards for successful EPnP, analytic LM (single camera and rig) and
+//! rolling-shutter fits.
 //!
 //! The global allocator's count is per thread so the harness's other threads
 //! cannot affect it.
@@ -10,6 +11,7 @@ use kornia_3d::pnp::{
 };
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
+use kornia_3d::rolling_shutter::refine_pose_velocity;
 use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec3AF32, Vec3F64, SO3F64};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -146,6 +148,37 @@ fn refine_rig_pose_lm_analytic_does_not_allocate() -> Result<(), PnPError> {
         used, 0,
         "refine_rig_pose_lm_analytic allocated {used} times"
     );
+    Ok(())
+}
+
+#[test]
+fn refine_pose_velocity_does_not_allocate() -> Result<(), PnPError> {
+    let world: [Vec3AF32; 200] = std::array::from_fn(|i| {
+        Vec3AF32::new(
+            (i * 23 % 61) as f32 / 40.0 - 0.75,
+            i as f32 / 200.0 - 0.5,
+            1.5 + (i * 7 % 13) as f32 * 0.5,
+        )
+    });
+    let times = world.map(|p| 0.03 * f64::from(p.y / p.z));
+    let mut image = world.map(|p| Vec2F32::new((p.x - 0.03 * p.y / p.z) / p.z, p.y / p.z));
+    // Exercise both the all-visible and filtered paths.
+    for first_x in [image[0].x, f32::NAN] {
+        image[0].x = first_x;
+        let before = allocs();
+        let fit = refine_pose_velocity(
+            &world,
+            &image,
+            &times,
+            0.0,
+            &Mat3AF32::IDENTITY,
+            &Vec3AF32::ZERO,
+            0.5 / 800.0,
+        )?;
+        let used = allocs() - before;
+        assert_eq!(used, 0);
+        assert!((fit.velocity.x - 1.0).abs() < 0.1);
+    }
     Ok(())
 }
 

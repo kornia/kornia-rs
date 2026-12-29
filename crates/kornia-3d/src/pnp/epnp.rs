@@ -466,7 +466,7 @@ fn select_control_points(points_world: &[Vec3AF32]) -> [Vec3AF32; 4] {
 
 /// Whether the points are flat (see [`EPNP_MIN_THICKNESS`]). False when a point is not finite.
 pub(super) fn is_flat(points_world: &[Vec3AF32]) -> bool {
-    let (_, covariance) = centroid_and_covariance(points_world);
+    let (_, covariance) = centroid_and_covariance::<Mat3AF32>(points_world);
     let limit = EPNP_MIN_THICKNESS.powi(2);
     // With eigenvalues a >= b >= c, c / a = det / a²b >= 27/4 det / (a + b + c)³. That settles
     // most thick points without the eigenvalues.

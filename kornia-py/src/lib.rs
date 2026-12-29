@@ -28,6 +28,7 @@ mod depth;
 #[cfg(feature = "cuda")]
 mod device;
 mod dispatch;
+mod distance_transform;
 mod dlpack;
 mod enhance;
 mod feature_match;
@@ -371,13 +372,14 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", get_version())?;
 
-    let algebra_mod = PyModule::new(py, "algebra")?;
+    let algebra_mod = PyModule::new(py, "kornia_rs.algebra")?;
     algebra_mod.add_class::<algebra::PyVec3F32>()?;
     algebra_mod.add_class::<algebra::PyVec3F64>()?;
     algebra_mod.add_class::<algebra::PyMat3F32>()?;
     algebra_mod.add_class::<algebra::PyMat3F64>()?;
     algebra_mod.add_class::<algebra::PyQuatF32>()?;
     algebra_mod.add_class::<algebra::PyQuatF64>()?;
+    algebra_mod.add_class::<algebra::PySO3F64>()?;
     algebra_mod.add_class::<algebra::PySE3F64>()?;
     m.add_submodule(&algebra_mod)?;
 
@@ -411,7 +413,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyICPResult>()?;
 
     // Image submodule
-    let image_mod = PyModule::new(py, "image")?;
+    let image_mod = PyModule::new(py, "kornia_rs.image")?;
     image_mod.add_class::<PyImageSize>()?;
     image_mod.add_class::<PyPixelFormat>()?;
     image_mod.add_class::<PyImageLayout>()?;
@@ -429,7 +431,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // or `kornia_io::functional::read_image_any_rgb8` for a single generic RGB8
     // path. See https://github.com/kornia/kornia-rs/issues/637.
     // ---------------------------------------------------------------------------
-    let io_mod = PyModule::new(py, "io")?;
+    let io_mod = PyModule::new(py, "kornia_rs.io")?;
 
     // NOTE:
     // Some IO helpers (e.g. decode/enc helpers and TIFF internals)
@@ -489,7 +491,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&io_mod)?;
 
     // Imgproc submodule
-    let imgproc_mod = PyModule::new(py, "imgproc")?;
+    let imgproc_mod = PyModule::new(py, "kornia_rs.imgproc")?;
     imgproc_mod.add_function(wrap_pyfunction!(color::rgb_from_gray, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(color::rgba_from_rgb, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(color::rgb_from_rgba, &imgproc_mod)?)?;
@@ -537,6 +539,10 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imgproc_mod.add_class::<sift::PyKeypoint>()?;
     imgproc_mod.add_function(wrap_pyfunction!(canny::canny, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(contours::find_contours, &imgproc_mod)?)?;
+    imgproc_mod.add_function(wrap_pyfunction!(
+        distance_transform::distance_transform,
+        &imgproc_mod
+    )?)?;
     imgproc_mod.add_function(wrap_pyfunction!(hough::hough_lines, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(
         ccl::connected_components_op,
@@ -569,7 +575,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&imgproc_mod)?;
 
     // Features submodule — feature detectors and descriptors.
-    let features_mod = PyModule::new(py, "features")?;
+    let features_mod = PyModule::new(py, "kornia_rs.features")?;
     features_mod.add_class::<orb::PyOrbFeatures>()?;
     features_mod.add_function(wrap_pyfunction!(
         orb::orb_detect_and_compute,
@@ -586,14 +592,14 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_submodule(&features_mod)?;
 
-    let bow_mod = PyModule::new(py, "bow")?;
+    let bow_mod = PyModule::new(py, "kornia_rs.bow")?;
     bow_mod.add_class::<bow::OrbVocabulary>()?;
     bow_mod.add_class::<bow::BoW>()?;
     bow_mod.add_class::<bow::DirectIndex>()?;
     m.add_submodule(&bow_mod)?;
 
     // Augmentations submodule
-    let aug_mod = PyModule::new(py, "augmentations")?;
+    let aug_mod = PyModule::new(py, "kornia_rs.augmentations")?;
     aug_mod.add_class::<augmentations::PyColorJitter>()?;
     aug_mod.add_class::<augmentations::PyRandomHorizontalFlip>()?;
     aug_mod.add_class::<augmentations::PyRandomVerticalFlip>()?;
@@ -604,7 +610,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&aug_mod)?;
 
     // K3D submodule — 3D geometry: ICP, two-view pose, F/H/E model fits, triangulation.
-    let k3d_mod = PyModule::new(py, "k3d")?;
+    let k3d_mod = PyModule::new(py, "kornia_rs.k3d")?;
     k3d_mod.add_function(wrap_pyfunction!(icp::icp_vanilla, &k3d_mod)?)?;
     k3d_mod.add_class::<pnp::PnPSolverMethod>()?;
     k3d_mod.add_class::<camera::PyPinholeCamera>()?;
@@ -673,7 +679,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&k3d_mod)?;
 
     // Apriltag submodule
-    let apriltag_mod = PyModule::new(py, "apriltag")?;
+    let apriltag_mod = PyModule::new(py, "kornia_rs.apriltag")?;
     apriltag_mod.add_class::<apriltag::PyDecodeTagsConfig>()?;
     apriltag_mod.add_class::<apriltag::PyFitQuadConfig>()?;
     apriltag_mod.add_class::<apriltag::PyAprilTagDecoder>()?;
@@ -682,7 +688,7 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     apriltag_mod.add_class::<apriltag::PyTagPose>()?;
     apriltag_mod.add_class::<apriltag::family::PyTagFamilyKind>()?;
 
-    let apriltag_family_mod = PyModule::new(py, "family")?;
+    let apriltag_family_mod = PyModule::new(py, "kornia_rs.apriltag.family")?;
     apriltag_family_mod.add_class::<apriltag::family::PyTagFamily>()?;
     apriltag_family_mod.add_class::<apriltag::family::PyTagFamilyKind>()?;
     apriltag_family_mod.add_class::<apriltag::family::PyQuickDecode>()?;
@@ -695,13 +701,13 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // self-report which SIMD paths the host actually exposes, complementing
     // the build-time `verify_simd_kernels.sh` that proves the assembly is
     // present in the binary.
-    let cpu_mod = PyModule::new(py, "cpu")?;
+    let cpu_mod = PyModule::new(py, "kornia_rs.cpu")?;
     cpu_mod.add_class::<cpu::PyCpuFeatures>()?;
     cpu_mod.add_function(wrap_pyfunction!(cpu::cpu_features, &cpu_mod)?)?;
     m.add_submodule(&cpu_mod)?;
 
     // Pipeline submodule — fused preprocessing kernels.
-    let pipeline_mod = PyModule::new(py, "pipeline")?;
+    let pipeline_mod = PyModule::new(py, "kornia_rs.pipeline")?;
     pipeline_mod.add_function(wrap_pyfunction!(
         pipeline::resize_normalize_to_tensor,
         &pipeline_mod
@@ -714,13 +720,13 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&pipeline_mod)?;
 
     // Segmentation submodule — COCO RLE ↔ mask conversions.
-    let seg_mod = PyModule::new(py, "segmentation")?;
+    let seg_mod = PyModule::new(py, "kornia_rs.segmentation")?;
     seg_mod.add_function(wrap_pyfunction!(segmentation::rle_to_mask, &seg_mod)?)?;
     seg_mod.add_function(wrap_pyfunction!(segmentation::mask_to_rle, &seg_mod)?)?;
     m.add_submodule(&seg_mod)?;
 
     // Depth submodule — depth sampling under segmentation masks.
-    let depth_mod = PyModule::new(py, "depth")?;
+    let depth_mod = PyModule::new(py, "kornia_rs.depth")?;
     depth_mod.add_function(wrap_pyfunction!(depth::sample_depth, &depth_mod)?)?;
     m.add_submodule(&depth_mod)?;
 

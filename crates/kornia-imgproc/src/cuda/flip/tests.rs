@@ -83,9 +83,9 @@ fn check_launch<const C: usize>(
     );
 }
 
-/// Every width up to 300 (all remainders of what a thread writes, 4 pixels or 8
-/// bytes, and of what a block spans, 128 pixels or 256 bytes), every height up to
-/// 9 (all remainders of the 4 rows of a block), one column, one row, many blocks
+/// Every width up to 300 (all remainders of what a thread writes, at most 8
+/// pixels, and of what a block spans, at most 256 pixels), every height up to 9
+/// (all remainders of the 4 rows of a block), one column, one row, many blocks
 /// and HD.
 fn check_sizes<const C: usize>(flip: Flip, which: FlipKernel) {
     for width in 1..=300 {
@@ -107,7 +107,7 @@ fn check_kernel_selection() {
     let stream = default_stream();
     let sm = stream.context().compute_capability().unwrap();
     let has_oxide = !oxide::IS_STUB && sm >= oxide::MIN_SM;
-    let units_per_thread: [[u32; 2]; KERNELS.len()] = [[4, 1], [4, 1], [4, 1], [8, 8]];
+    let units_per_thread: [[u32; 2]; KERNELS.len()] = [[8, 8], [4, 1], [4, 1], [8, 8]];
     for (index, [oxide_units, nvrtc_units]) in units_per_thread.into_iter().enumerate() {
         let (entry, ..) = KERNELS[index];
         let (auto, auto_units) = flip_u8_kernel(&stream, index, FlipKernel::Auto).unwrap();

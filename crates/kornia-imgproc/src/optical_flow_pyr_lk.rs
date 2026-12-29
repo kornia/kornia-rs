@@ -1,5 +1,6 @@
 //! Lucas–Kanade optical flow with pyramids.
-//! With `cuda`, [`LkPyramidU8`] builds device-resident levels from CUDA images.
+//! With `cuda`, [`LkPyramid`] and [`LkPyramidU8`] support device-resident
+//! levels and gradients. Only the u8 tracker accepts CUDA pyramids.
 //!
 //! The f32 tracker defaults to [`BorderMode::Clamp`]. Select [`BorderMode::Reflect101`]
 //! for reflected image samples and zero padding outside the derivative planes.
@@ -13,10 +14,20 @@ use kornia_algebra::simd::F32x4;
 use kornia_image::{Image, ImageError, ImageSize};
 use thiserror::Error;
 
+#[cfg(feature = "cuda")]
+mod device;
+#[cfg(all(test, feature = "cuda"))]
+mod device_tests;
 mod fixed_point;
 mod window;
 pub use fixed_point::{calc_optical_flow_pyr_lk_u8, LkPyramidU8, PyrLkU8Error};
 pub use window::{extract_template, track_template, LkFrame, LkTemplate, LkTrack, LkWindowError};
+
+/// Map CUDA failures from either LK implementation to the image error type.
+#[cfg(feature = "cuda")]
+fn cuda_err(e: impl std::fmt::Display) -> ImageError {
+    ImageError::Cuda(e.to_string())
+}
 
 /// Termination criteria for LK iterations
 #[derive(Debug, Clone)]
@@ -1633,6 +1644,8 @@ fn track_feature(
 /// [`calc_optical_flow_pyr_lk`] on the two images.
 #[derive(Clone)]
 pub struct LkPyramid {
+    #[cfg(feature = "cuda")]
+    device: Option<device::Pyramid>,
     levels: Vec<Image<f32, 1>>,
     grad_x: Vec<Image<f32, 1>>,
     grad_y: Vec<Image<f32, 1>>,
@@ -1642,7 +1655,10 @@ pub struct LkPyramid {
 }
 
 /// Builds the [`LkPyramid`] of `image` with `max_level + 1` levels, without
-/// gradients.
+/// gradients. Device-only CUDA images build all levels on their stream.
+/// Host-accessible images, including unified memory, use the CPU. Finish
+/// pending device work before passing unified memory to the CPU.
+/// Call [`LkPyramid::compute_gradients`] separately on the same pyramid.
 ///
 /// # Arguments
 ///
@@ -1656,9 +1672,8 @@ pub struct LkPyramid {
 /// # Errors
 ///
 /// [`PyrLKError::InvalidMaxLevel`] if `max_level` exceeds
-/// [`PYR_LK_MAX_LEVEL`]; [`PyrLKError::Image`] with
-/// [`ImageError::UnsupportedDevice`] for a device image, or with the error of a
-/// level that fails to build.
+/// [`PYR_LK_MAX_LEVEL`], or [`PyrLKError::Image`] if the image storage is
+/// unsupported or a level fails to build.
 ///
 /// # Example
 ///
@@ -1687,6 +1702,8 @@ pub struct LkPyramid {
 /// ```
 pub fn build_lk_pyramid(image: &Image<f32, 1>, max_level: usize) -> Result<LkPyramid, PyrLKError> {
     let mut pyramid = LkPyramid {
+        #[cfg(feature = "cuda")]
+        device: None,
         levels: Vec::new(),
         grad_x: Vec::new(),
         grad_y: Vec::new(),
@@ -1699,10 +1716,9 @@ pub fn build_lk_pyramid(image: &Image<f32, 1>, max_level: usize) -> Result<LkPyr
 impl LkPyramid {
     /// Rebuilds the pyramid in place for a new image, without gradients.
     ///
-    /// The levels are host memory. When `image` has the size and `max_level`
-    /// of the current pyramid, every level and gradient buffer is reused, so a
-    /// steady-state rebuild does no heap allocation; otherwise the levels are
-    /// reallocated.
+    /// Storage follows [`build_lk_pyramid`]. Rebuilding with the same size,
+    /// `max_level` and stream reuses the buffers unless a CUDA pyramid
+    /// clone still shares them.
     ///
     /// # Arguments
     ///
@@ -1719,6 +1735,17 @@ impl LkPyramid {
     pub fn rebuild(&mut self, image: &Image<f32, 1>, max_level: usize) -> Result<(), PyrLKError> {
         check_max_level(max_level)?;
         if !image.storage.domain().is_host_accessible() {
+            #[cfg(feature = "cuda")]
+            if let crate::cuda::dispatch::Residency::Device(exec) =
+                crate::cuda::dispatch::single_residency(image)?
+            {
+                self.has_gradients = false;
+                exec.run(|stream| device::rebuild(&mut self.device, image, max_level, stream))?;
+                self.levels.clear();
+                self.grad_x.clear();
+                self.grad_y.clear();
+                return Ok(());
+            }
             return Err(ImageError::UnsupportedDevice.into());
         }
         self.has_gradients = false;
@@ -1735,12 +1762,18 @@ impl LkPyramid {
             self.grad_y.clear();
             self.levels = build_pyramid(image, max_level)?;
         }
+        #[cfg(feature = "cuda")]
+        {
+            self.device = None;
+        }
         Ok(())
     }
 
     /// Computes the Scharr gradients of every level, reusing the gradient
     /// buffers of an earlier build of the same geometry. Needed before the
     /// pyramid is passed as `prev` to [`calc_optical_flow_pyr_lk_with_pyramids`].
+    /// On CUDA, both derivatives stay on the device and use the same clamped
+    /// borders and order of operations as [`scharr_spatial_gradient_float`].
     ///
     /// # Returns
     ///
@@ -1751,6 +1784,12 @@ impl LkPyramid {
     /// [`PyrLKError::Image`] if a gradient fails to compute.
     pub fn compute_gradients(&mut self) -> Result<(), PyrLKError> {
         if self.has_gradients {
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &mut self.device {
+            device.compute_gradients(false)?;
+            self.has_gradients = true;
             return Ok(());
         }
         if self.grad_x.len() != self.levels.len() {
@@ -1792,7 +1831,7 @@ impl LkPyramid {
     ///
     /// `max_level + 1`.
     pub fn num_levels(&self) -> usize {
-        self.levels.len()
+        self.levels().len()
     }
 
     /// Size of level 0.
@@ -1801,7 +1840,7 @@ impl LkPyramid {
     ///
     /// The size of the image the pyramid was built from.
     pub fn size(&self) -> ImageSize {
-        self.levels.first().map_or(
+        self.levels().first().map_or(
             ImageSize {
                 width: 0,
                 height: 0,
@@ -1814,16 +1853,22 @@ impl LkPyramid {
     ///
     /// # Returns
     ///
-    /// The levels, level 0 (the image) first.
+    /// The levels, level 0 (the image) first. Copy CUDA levels to the host
+    /// with `to_host_owned()` before accessing their pixels on the CPU.
     pub fn levels(&self) -> &[Image<f32, 1>] {
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &self.device {
+            return device.plan.levels();
+        }
         &self.levels
     }
 }
 
 /// Build Gaussian pyramids and gradients required by sparse LK.
 ///
-/// Equivalent to [`build_lk_pyramid`] on both images plus
+/// For host images, equivalent to [`build_lk_pyramid`] on both images plus
 /// [`LkPyramid::compute_gradients`] on `prev_img`'s pyramid.
+/// The f32 tracker requires host-accessible images.
 pub fn build_lk_precomputed(
     prev_img: &Image<f32, 1>,
     next_img: &Image<f32, 1>,
@@ -1836,6 +1881,11 @@ pub fn build_lk_precomputed(
             next_width: next_img.width(),
             next_height: next_img.height(),
         });
+    }
+    if !prev_img.storage.domain().is_host_accessible()
+        || !next_img.storage.domain().is_host_accessible()
+    {
+        return Err(ImageError::UnsupportedDevice.into());
     }
     let mut prev = build_lk_pyramid(prev_img, max_level)?;
     prev.compute_gradients()?;
@@ -1939,6 +1989,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 /// * [`PyrLKError::InitialFlowMissing`] or
 ///   [`PyrLKError::InitialFlowLengthMismatch`] for a missing or mis-sized
 ///   `next_pts_in` when `params.use_initial_flow` is set.
+/// * [`PyrLKError::Image`] with [`ImageError::UnsupportedDevice`] for device pyramids.
 pub fn calc_optical_flow_pyr_lk_with_pyramids(
     prev: &LkPyramid,
     next: &LkPyramid,
@@ -1947,6 +1998,10 @@ pub fn calc_optical_flow_pyr_lk_with_pyramids(
     params: &PyrLKParams,
 ) -> Result<PyrLKResult, PyrLKError> {
     check_max_level(params.max_level)?;
+    #[cfg(feature = "cuda")]
+    if prev.device.is_some() || next.device.is_some() {
+        return Err(ImageError::UnsupportedDevice.into());
+    }
     // Level `k` of a pyramid depends only on the levels below it, so the
     // first `max_level + 1` levels of a taller pyramid equal a pyramid built
     // with exactly that many. A shorter pyramid keeps its length and is
@@ -2000,6 +2055,13 @@ fn flow_on_levels(
     }
 
     for level in 0..expected_levels {
+        // Callers can also construct PyrLKPrecomputed directly.
+        if [levels.prev, levels.next, levels.grad_x, levels.grad_y]
+            .iter()
+            .any(|planes| !planes[level].storage.domain().is_host_accessible())
+        {
+            return Err(ImageError::UnsupportedDevice.into());
+        }
         let prev_size = levels.prev[level].size();
         let next_size = levels.next[level].size();
         let grad_x_size = levels.grad_x[level].size();
@@ -3455,7 +3517,12 @@ mod max_level_tests {
 mod pyramid_tests {
     use super::*;
 
-    fn texture(w: usize, h: usize, sx: f32, sy: f32) -> Result<Image<f32, 1>, PyrLKError> {
+    pub(super) fn texture(
+        w: usize,
+        h: usize,
+        sx: f32,
+        sy: f32,
+    ) -> Result<Image<f32, 1>, PyrLKError> {
         let data = (0..w * h)
             .map(|i| {
                 let (x, y) = ((i % w) as f32 - sx, (i / w) as f32 - sy);
@@ -3475,7 +3542,10 @@ mod pyramid_tests {
     type Levels3 = (Vec<Image<f32, 1>>, Vec<Image<f32, 1>>, Vec<Image<f32, 1>>);
 
     /// The pyramid build `build_lk_precomputed` had before `LkPyramid`.
-    fn reference_build(img: &Image<f32, 1>, max_level: usize) -> Result<Levels3, PyrLKError> {
+    pub(super) fn reference_build(
+        img: &Image<f32, 1>,
+        max_level: usize,
+    ) -> Result<Levels3, PyrLKError> {
         let mut pyr = vec![img.clone()];
         for l in 1..=max_level {
             let src = &pyr[l - 1];
@@ -3498,14 +3568,14 @@ mod pyramid_tests {
         Ok((pyr, gx, gy))
     }
 
-    fn bits(levels: &[Image<f32, 1>]) -> Vec<Vec<u32>> {
+    pub(super) fn bits(levels: &[Image<f32, 1>]) -> Vec<Vec<u32>> {
         levels
             .iter()
             .map(|l| l.as_slice().iter().map(|v| v.to_bits()).collect())
             .collect()
     }
 
-    fn assert_same_result(a: &PyrLKResult, b: &PyrLKResult) {
+    pub(super) fn assert_same_result(a: &PyrLKResult, b: &PyrLKResult) {
         assert_eq!(a.status, b.status);
         let pb = |p: &[[f32; 2]]| -> Vec<[u32; 2]> {
             p.iter().map(|q| [q[0].to_bits(), q[1].to_bits()]).collect()
@@ -3634,27 +3704,6 @@ mod pyramid_tests {
             assert_eq!(bits(&p.grad_x), bits(&fresh.grad_x));
             assert_eq!(bits(&p.grad_y), bits(&fresh.grad_y));
         }
-        Ok(())
-    }
-
-    /// A device image is rejected instead of panicking.
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn device_image_is_rejected() -> Result<(), PyrLKError> {
-        let ctx =
-            cudarc::driver::CudaContext::new(0).map_err(|e| ImageError::Cuda(e.to_string()))?;
-        let stream = ctx.default_stream();
-        let img = texture(32, 24, 0.0, 0.0)?;
-        let dev = img.to_cuda(&stream)?;
-        assert!(matches!(
-            build_lk_pyramid(&dev, 2),
-            Err(PyrLKError::Image(ImageError::UnsupportedDevice))
-        ));
-        let mut p = build_lk_pyramid(&img, 2)?;
-        assert!(matches!(
-            p.rebuild(&dev, 2),
-            Err(PyrLKError::Image(ImageError::UnsupportedDevice))
-        ));
         Ok(())
     }
 

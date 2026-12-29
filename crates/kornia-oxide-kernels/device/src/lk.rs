@@ -1,6 +1,45 @@
-//! Fixed-point LK pyramid. The preceding level already has its reflected halo.
+//! LK pyramid kernels. Only the fixed-point levels have a reflected halo.
 
 use cuda_device::{kernel, thread};
+
+/// Normalized Scharr derivatives of one packed f32 pyramid level.
+///
+/// # Safety
+/// Each plane spans w * h disjoint elements. Both dimensions are positive.
+#[kernel]
+pub unsafe fn lk_scharr_f32(src: *const f32, dx: *mut f32, dy: *mut f32, w: u32, h: u32) {
+    let x = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let y = thread::blockIdx_y() * thread::blockDim_y() + thread::threadIdx_y();
+    if x >= w || y >= h {
+        return;
+    }
+    let left = x.saturating_sub(1);
+    let right = (x + 1).min(w - 1);
+    // SAFETY: the row and column of each tap are clamped to the image.
+    let at = |u: u32, v: u32| unsafe { *src.add(v as usize * w as usize + u as usize) };
+    // Match normalized_scharr_kernel3 and the nine row-major additions in
+    // scharr_spatial_gradient_float. Grouping terms by row changes rounding.
+    let (a, b) = (0.09375f32, 0.3125f32);
+    let (mut gx, mut gy) = (0.0f32, 0.0f32);
+    let mut row = |v, weight: f32, side: f32, center: f32| {
+        let (l, m, r) = (at(left, v), at(x, v), at(right, v));
+        gx += l * -weight;
+        gx += m * 0.0;
+        gx += r * weight;
+        gy += l * side;
+        gy += m * center;
+        gy += r * side;
+    };
+    row(y.saturating_sub(1), a, -a, -b);
+    row(y, b, 0.0, 0.0);
+    row((y + 1).min(h - 1), a, a, b);
+    let i = y as usize * w as usize + x as usize;
+    // SAFETY: each in-bounds thread owns one element of both outputs.
+    unsafe {
+        *dx.add(i) = gx;
+        *dy.add(i) = gy;
+    }
+}
 
 // Match pyramid::reflect_101 even when the padding spans several periods.
 #[inline(always)]

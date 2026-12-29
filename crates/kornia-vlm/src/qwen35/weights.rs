@@ -51,8 +51,24 @@ pub(crate) enum WeightsError {
         expected: usize,
         got: usize,
     },
-    #[error("cannot read tensor `{name}` of dtype {dtype} as f32")]
-    InvalidDType { name: String, dtype: Dtype },
+    /// The stored shape differs from the one the model needs.
+    #[error("tensor `{name}` has shape {got:?}, expected {expected:?}")]
+    UnexpectedShape {
+        name: String,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    #[error("cannot read tensor `{name}` of dtype {dtype} as {target}")]
+    InvalidDType {
+        name: String,
+        dtype: Dtype,
+        target: &'static str,
+    },
+}
+
+/// Converts the bits of a bf16, which are the upper half of an `f32`.
+pub(super) fn f32_from_bf16(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
 }
 
 /// Attaches `path` to an I/O error.
@@ -244,29 +260,48 @@ impl Qwen35Weights {
     /// [`read_bytes_into`](Self::read_bytes_into), with lengths in elements.
     pub(crate) fn read_f32_into(&self, name: &str, dst: &mut [f32]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
-        let size = match info.dtype {
-            Dtype::BF16 => 2,
-            Dtype::F32 => 4,
-            dtype => {
-                let name = name.to_string();
-                return Err(WeightsError::InvalidDType { name, dtype });
-            }
-        };
-        let mut file = info.open(name, size, dst.len())?;
-        let mut chunk = [0; CHUNK_LEN];
-        for values in dst.chunks_mut(CHUNK_LEN / size) {
-            let bytes = &mut chunk[..values.len() * size];
-            file.read_exact(bytes).map_err(io_error(&info.shard))?;
-            if info.dtype == Dtype::F32 {
-                for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
-                    *value = f32::from_le_bytes(*b);
-                }
-            } else {
-                for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
-                    // bf16 is the upper half of an f32.
-                    *value = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
-                }
-            }
+        match info.dtype {
+            Dtype::BF16 => info.read_as(name, dst, |b| f32_from_bf16(u16::from_le_bytes(b))),
+            Dtype::F32 => info.read_as(name, dst, f32::from_le_bytes),
+            dtype => Err(WeightsError::InvalidDType {
+                name: name.to_string(),
+                dtype,
+                target: "f32",
+            }),
+        }
+    }
+
+    /// Reads a `BF16` tensor into `dst` as raw bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WeightsError::InvalidDType`] for another dtype and otherwise the errors of
+    /// [`read_bytes_into`](Self::read_bytes_into), with lengths in elements.
+    pub(crate) fn read_bf16_into(&self, name: &str, dst: &mut [u16]) -> Result<(), WeightsError> {
+        let info = self.require(name)?;
+        if info.dtype != Dtype::BF16 {
+            return Err(WeightsError::InvalidDType {
+                name: name.to_string(),
+                dtype: info.dtype,
+                target: "bf16",
+            });
+        }
+        info.read_as(name, dst, u16::from_le_bytes)
+    }
+
+    /// Checks that a tensor exists and has exactly the `expected` shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WeightsError::MissingTensor`] or [`WeightsError::UnexpectedShape`].
+    pub(crate) fn require_shape(&self, name: &str, expected: &[usize]) -> Result<(), WeightsError> {
+        let info = self.require(name)?;
+        if info.shape != expected {
+            return Err(WeightsError::UnexpectedShape {
+                name: name.to_string(),
+                expected: expected.to_vec(),
+                got: info.shape.clone(),
+            });
         }
         Ok(())
     }
@@ -292,6 +327,25 @@ impl TensorInfo {
         file.seek(SeekFrom::Start(self.offset))
             .map_err(io_error(&self.shard))?;
         Ok(file)
+    }
+
+    /// Reads the tensor into `dst`, converting each element from its `N` stored bytes.
+    fn read_as<const N: usize, T>(
+        &self,
+        name: &str,
+        dst: &mut [T],
+        convert: impl Fn([u8; N]) -> T,
+    ) -> Result<(), WeightsError> {
+        let mut file = self.open(name, N, dst.len())?;
+        let mut chunk = [0; CHUNK_LEN];
+        for values in dst.chunks_mut(CHUNK_LEN / N) {
+            let bytes = &mut chunk[..values.len() * N];
+            file.read_exact(bytes).map_err(io_error(&self.shard))?;
+            for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
+                *value = convert(*b);
+            }
+        }
+        Ok(())
     }
 }
 

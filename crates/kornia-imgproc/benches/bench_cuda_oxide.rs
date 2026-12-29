@@ -265,14 +265,31 @@ const fn vflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     }
 }
 
-/// `warp_affine_u8` with nearest sampling: a rotation by 30 degrees about the center.
+/// `warp_affine_u8`: a rotation by 30 degrees about the center.
+fn rotate<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+    mode: InterpolationMode,
+) -> Result<(), ImageError> {
+    let center = (src.width() as f32 / 2.0, src.height() as f32 / 2.0);
+    let m = get_rotation_matrix2d(center, 30.0, 1.0);
+    warp_affine_u8(src, dst, &m, mode)
+}
+
+/// [`rotate`] with nearest sampling.
 fn rotate_nearest<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
 ) -> Result<(), ImageError> {
-    let center = (src.width() as f32 / 2.0, src.height() as f32 / 2.0);
-    let m = get_rotation_matrix2d(center, 30.0, 1.0);
-    warp_affine_u8(src, dst, &m, InterpolationMode::Nearest)
+    rotate(src, dst, InterpolationMode::Nearest)
+}
+
+/// [`rotate`] with bilinear sampling.
+fn rotate_bilinear<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+) -> Result<(), ImageError> {
+    rotate(src, dst, InterpolationMode::Bilinear)
 }
 
 /// [`rotate_nearest`] at `size`: `C` bytes written and at most `C` read per pixel.
@@ -284,6 +301,16 @@ const fn warp_nearest<const C: usize>(op: &'static str, size: (usize, usize)) ->
         bytes_per_px: 2 * C,
         cpu: |size, input| cpu_op::<C, C>(size, input, rotate_nearest),
         gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, rotate_nearest),
+    }
+}
+
+/// [`rotate_bilinear`] at `size`. Neighbouring pixels share their taps, so the bytes are
+/// those of [`warp_nearest`].
+const fn warp_bilinear<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
+    Case {
+        cpu: |size, input| cpu_op::<C, C>(size, input, rotate_bilinear),
+        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, rotate_bilinear),
+        ..warp_nearest::<C>(op, size)
     }
 }
 
@@ -333,6 +360,15 @@ const CASES: &[Case] = &[
     warp_nearest::<4>("warp_affine_u8_nearest_c4", (320, 240)),
     warp_nearest::<4>("warp_affine_u8_nearest_c4", (1920, 1080)),
     warp_nearest::<4>("warp_affine_u8_nearest_c4", (3840, 2160)),
+    warp_bilinear::<1>("warp_affine_u8_bilinear_c1", (320, 240)),
+    warp_bilinear::<1>("warp_affine_u8_bilinear_c1", (1920, 1080)),
+    warp_bilinear::<1>("warp_affine_u8_bilinear_c1", (3840, 2160)),
+    warp_bilinear::<3>("warp_affine_u8_bilinear_c3", (320, 240)),
+    warp_bilinear::<3>("warp_affine_u8_bilinear_c3", (1920, 1080)),
+    warp_bilinear::<3>("warp_affine_u8_bilinear_c3", (3840, 2160)),
+    warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (320, 240)),
+    warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (1920, 1080)),
+    warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.

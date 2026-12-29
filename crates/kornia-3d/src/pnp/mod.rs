@@ -36,8 +36,8 @@ mod tests_refine;
 
 pub use ap3p::{AP3PParams, AP3P};
 pub use epnp::{EPnP, EPnPParams};
-use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32};
-use kornia_imgproc::calibration::distortion::PolynomialDistortion;
+use kornia_algebra::{Mat3AF32, Mat3F64, Vec2F32, Vec2F64, Vec3AF32, Vec3F64, SO3F32, SO3F64};
+use kornia_imgproc::calibration::{distortion, distortion::PolynomialDistortion, CameraIntrinsic};
 pub use p3p::P3P;
 pub use ransac::{
     solve_pnp_ransac, solve_pnp_ransac_guided, solve_pnp_ransac_guided_with_rng,
@@ -46,6 +46,7 @@ pub use ransac::{
     solve_pnp_ransac_with_rng, PnPRansacError, PnPRansacResult, RansacParams, Refinement,
 };
 pub use refine::{refine_pose_lm, LMRefineParams};
+pub(crate) use refine_analytic::{minimize, pinhole_point_jacobian, pose_jacobian_rows};
 pub use refine_analytic::{
     refine_pose_lm_analytic, refine_pose_lm_analytic_supports, refine_rig_pose_lm_analytic,
     RigObservation, RigRefineResult,
@@ -133,6 +134,134 @@ pub struct PnPResult {
     pub num_iterations: Option<usize>,
     /// Whether the solver converged (if applicable).
     pub converged: Option<bool>,
+}
+
+/// [`PnPResult`] in `f64`, returned for `f64` input.
+#[derive(Debug, Clone)]
+pub struct PnPResultF64 {
+    /// Estimated world-to-camera rotation matrix.
+    pub rotation: Mat3F64,
+    /// Estimated translation vector.
+    pub translation: Vec3F64,
+    /// Rodrigues axis-angle representation of the rotation.
+    pub rvec: Vec3F64,
+    /// Root-mean-square reprojection error in pixels (if computed).
+    pub reproj_rmse: Option<f64>,
+    /// Number of iterations taken (if applicable).
+    pub num_iterations: Option<usize>,
+    /// Whether the solver converged (if applicable).
+    pub converged: Option<bool>,
+}
+
+mod sealed {
+    use super::*;
+
+    /// What a solver does differently for each precision of its input and result.
+    pub trait Sealed<Vec3, Vec2, Pose>: Copy + Into<Mat3F64> {
+        /// Error message for a result that is not finite in this precision.
+        const OVERFLOW: &'static str;
+        /// Relative spacing of the input coordinates.
+        const EPSILON: f64;
+        /// The undistorted pixel, or `None` when the inversion does not converge.
+        fn undistort(p: Vec2, k: &CameraIntrinsic, d: &PolynomialDistortion) -> Option<Vec2F64>;
+        /// `r` and the translation from `centroid` to `center`, rounded like the result.
+        fn round_pose(r: Mat3F64, center: Vec3F64, centroid: Vec3F64) -> (Mat3F64, Vec3F64) {
+            (r, center - r * centroid)
+        }
+        /// The result for a rounded pose `r`, `t` found in `n` steps, `ok` if the search converged.
+        /// `None` when the pose or its error is not finite.
+        fn finish_sqpnp(r: Mat3F64, t: Vec3F64, rmse: f64, n: usize, ok: bool) -> Option<Pose>;
+    }
+}
+
+/// Camera intrinsics whose type selects the precision of a PnP solver: [`Mat3AF32`] or
+/// [`Mat3F64`]. Sealed. [`sqpnp::solve_sqpnp`] computes in `f64` either way.
+pub trait PnPIntrinsics:
+    sealed::Sealed<Self::Vec3, Self::Vec2, Self::Result> + Copy + Send + Sync + 'static
+{
+    /// 3D world point type.
+    type Vec3: Copy + Into<Vec3F64> + Send + Sync + 'static;
+    /// 2D image point type.
+    type Vec2: Copy + Into<Vec2F64> + Send + Sync + 'static;
+    /// Pose result type.
+    type Result;
+}
+
+impl PnPIntrinsics for Mat3AF32 {
+    type Vec3 = Vec3AF32;
+    type Vec2 = Vec2F32;
+    type Result = PnPResult;
+}
+
+impl PnPIntrinsics for Mat3F64 {
+    type Vec3 = Vec3F64;
+    type Vec2 = Vec2F64;
+    type Result = PnPResultF64;
+}
+
+impl sealed::Sealed<Vec3AF32, Vec2F32, PnPResult> for Mat3AF32 {
+    const OVERFLOW: &'static str = "the pose or its error does not fit in f32";
+    const EPSILON: f64 = f32::EPSILON as f64;
+    fn undistort(p: Vec2F32, k: &CameraIntrinsic, d: &PolynomialDistortion) -> Option<Vec2F64> {
+        ransac::undistort_point_polynomial(p, k, d).map(Vec2F64::from)
+    }
+    /// `t` follows from the rounded rotation: far from the origin the two roundings do not add up.
+    fn round_pose(r: Mat3F64, center: Vec3F64, centroid: Vec3F64) -> (Mat3F64, Vec3F64) {
+        let r = Mat3F64::from(r.as_mat3af32());
+        (r, (center - r * centroid).as_vec3af32().into())
+    }
+    fn finish_sqpnp(r: Mat3F64, t: Vec3F64, rmse: f64, n: usize, ok: bool) -> Option<PnPResult> {
+        let (rotation, translation, rmse) = (r.as_mat3af32(), t.as_vec3af32(), rmse as f32);
+        // An infinite depth alone leaves the error finite: all points project to the principal point.
+        let finite = rmse.is_finite() && ops::vec3_is_finite(translation);
+        finite.then(|| PnPResult {
+            rotation,
+            translation,
+            rvec: SO3F32::from_matrix(&rotation).log(),
+            reproj_rmse: Some(rmse),
+            num_iterations: Some(n),
+            converged: Some(ok),
+        })
+    }
+}
+
+impl sealed::Sealed<Vec3F64, Vec2F64, PnPResultF64> for Mat3F64 {
+    const OVERFLOW: &'static str = "the pose or its error does not fit in f64";
+    const EPSILON: f64 = f64::EPSILON;
+    fn undistort(p: Vec2F64, k: &CameraIntrinsic, d: &PolynomialDistortion) -> Option<Vec2F64> {
+        let (x, y) = ((p.x - k.cx) / k.fx, (p.y - k.cy) / k.fy);
+        if !(k.fx.abs().min(k.fy.abs()) >= 1e-12 && x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        // The reprojection error itself is rounded to a few steps of the largest coordinate.
+        let largest = p.x.abs().max(p.y.abs()).max(k.cx.abs()).max(k.cy.abs());
+        let eps = (8.0 * f64::EPSILON * largest).max(1e-12);
+        let max_iter = 1000;
+        let stop = distortion::TermCriteria { max_iter, eps };
+        let ray = distortion::undistort_normalized_point_iter(x, y, p.x, p.y, k, d, stop);
+        // The iteration also converges past a fold of the lens model. Up to the first fold the
+        // Jacobian, which is symmetric, stays positive definite.
+        const SAMPLES: u32 = 16;
+        let is_before_fold = (1..=SAMPLES).all(|i| {
+            let t = f64::from(i) / f64::from(SAMPLES);
+            let j = crate::camera::polynomial_distortion_jacobian(d, t * ray.x, t * ray.y);
+            j[0][0] > 0.0 && j[0][0] * j[1][1] - j[0][1] * j[1][0] > 0.0
+        });
+        let undistorted = Vec2F64::new(k.fx * ray.x + k.cx, k.fy * ray.y + k.cy);
+        let finite = undistorted.x.is_finite() && undistorted.y.is_finite();
+        (ray.converged && is_before_fold && finite).then_some(undistorted)
+    }
+    fn finish_sqpnp(r: Mat3F64, t: Vec3F64, rmse: f64, n: usize, ok: bool) -> Option<PnPResultF64> {
+        let finite = rmse.is_finite() && t.to_array().iter().all(|c| c.is_finite());
+        (finite && r.is_finite()).then(|| PnPResultF64 {
+            rotation: r,
+            translation: t,
+            rvec: SO3F64::from_matrix(&r).log(),
+            reproj_rmse: Some(rmse),
+            num_iterations: Some(n),
+            converged: Some(ok),
+        })
+    }
 }
 
 /// Trait for PnP solvers.

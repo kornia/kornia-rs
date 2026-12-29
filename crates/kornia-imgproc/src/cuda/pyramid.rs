@@ -390,6 +390,7 @@ extern "C" __global__ void pyrup_u8_c{channels}(
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum PyrKernelKey {
+    LkScharrF32,
     DownF32 { channels: u32 },
     UpHF32 { channels: u32 },
     UpVF32 { channels: u32 },
@@ -398,7 +399,7 @@ enum PyrKernelKey {
     UpU8 { channels: u32 },
 }
 
-type PyrKernelCache = Mutex<HashMap<PyrKernelKey, Arc<CudaKernel>>>;
+type PyrKernelCache = Mutex<HashMap<(usize, PyrKernelKey), Arc<CudaKernel>>>;
 static PYR_KERNELS: OnceLock<PyrKernelCache> = OnceLock::new();
 const PYR_CACHE_CAP: usize = 32;
 
@@ -410,9 +411,11 @@ fn get_or_compile(
     make: impl FnOnce() -> (String, String),
 ) -> Result<Arc<CudaKernel>, CudaPyramidError> {
     let cache = PYR_KERNELS.get_or_init(Default::default);
+    // A loaded CUDA function belongs to the context that compiled it.
+    let key = (ctx.cu_ctx() as usize, key);
     let cached = cache
         .lock()
-        .expect("pyramid kernel cache poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
         .cloned();
     if let Some(hit) = cached {
@@ -421,7 +424,9 @@ fn get_or_compile(
     let (name, src_code) = make();
     let built =
         Arc::new(try_compile_with_l1(ctx, &src_code, &name).map_err(CudaPyramidError::Cuda)?);
-    let mut map = cache.lock().expect("pyramid kernel cache poisoned");
+    let mut map = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if map.len() >= PYR_CACHE_CAP {
         // Evict one entry, not the whole map (stampede guard).
         if let Some(k) = map.keys().next().copied() {
@@ -429,6 +434,42 @@ fn get_or_compile(
         }
     }
     Ok(map.entry(key).or_insert(built).clone())
+}
+
+/// NVRTC twin of the normalized, clamp-border LK gradient in device/src/lk.rs.
+pub(crate) fn lk_scharr_f32_fallback(
+    ctx: &Arc<CudaContext>,
+) -> Result<Arc<CudaKernel>, CudaPyramidError> {
+    const SRC: &str = r#"
+extern "C" __global__ void lk_scharr_f32(const float* src, float* dx, float* dy,
+                                          unsigned w, unsigned h) {
+    unsigned x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const float a = 0.09375f, b = 0.3125f;
+    const float k[3][3] = {{-a, 0, a}, {-b, 0, b}, {-a, 0, a}};
+    float gx = 0, gy = 0;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        int v = min(max((int)y + i - 1, 0), (int)h - 1);
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            int u = min(max((int)x + j - 1, 0), (int)w - 1);
+            float p = src[(size_t)v*w + u];
+            gx += p * k[i][j];
+            gy += p * k[j][i];
+        }
+    }
+    size_t pos = (size_t)y*w + x;
+    dx[pos] = gx;
+    dy[pos] = gy;
+}
+"#;
+    get_or_compile(ctx, PyrKernelKey::LkScharrF32, || {
+        (
+            kornia_oxide_kernels::entry::LK_SCHARR_F32.into(),
+            SRC.into(),
+        )
+    })
 }
 
 // ── Launchers ────────────────────────────────────────────────────────────────

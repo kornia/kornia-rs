@@ -104,6 +104,7 @@ def test_native_work_releases_the_gil(tmp_path):
     criteria = K.k3d.ICPConvergenceCriteria(max_iterations=5, tolerance=0.0)
     small, out = array[:500].copy(), str(tmp_path / "out")
     mask = np.ones(large.shape[:2], dtype=np.uint8)
+    distance_input = mask[:1000, :1500].astype(np.float32)
     # Two distinct times: deskew holds the GIL only while it asks for the poses.
     n = 2_000_000
     scan = K.k3d.Scan(rng.random((n, 3)) * 50, np.arange(n) % 2 / 2)
@@ -127,6 +128,7 @@ def test_native_work_releases_the_gil(tmp_path):
         "LikelihoodGrid2d": lambda: K.k3d.LikelihoodGrid2d(walls, 0.01, 0.03, [0, 0]),
         "rebuild": lambda: blurred.rebuild(walls, [0, 0]),
         "correlative_match": lambda: K.k3d.correlative_match(blurred, scan2d, still),
+        "distance_transform": lambda: K.imgproc.distance_transform(distance_input),
         "find_contours": lambda: K.imgproc.find_contours(mask),
         "decode jpeg": lambda: Image.decode(jpeg),
         "decode png": lambda: Image.decode(png),

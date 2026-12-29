@@ -341,6 +341,110 @@ impl_quat!(
     Mat3F64::from_quat
 );
 
+/// Immutable float64 three-dimensional rotation.
+///
+/// Use `@` with another `SO3F64` to compose rotations or with a `Vec3F64`
+/// to rotate a vector.
+#[pyclass(name = "SO3F64", module = "kornia_rs.algebra", frozen)]
+pub struct PySO3F64(SO3F64);
+
+#[pymethods]
+impl PySO3F64 {
+    /// Returns:
+    ///     The identity rotation.
+    #[staticmethod]
+    fn identity() -> Self {
+        Self(SO3F64::IDENTITY)
+    }
+
+    /// Build a rotation from a 3×3 float64 matrix.
+    ///
+    /// Args:
+    ///     matrix: A (3, 3) float64 rotation matrix. Aligned strided and
+    ///         read-only views are supported.
+    ///
+    /// Raises:
+    ///     TypeError: The array has the wrong dtype or is not two-dimensional.
+    ///     ValueError: The shape or alignment is wrong, or the matrix is not a
+    ///         finite, proper rotation within 1e-6.
+    #[staticmethod]
+    fn from_matrix(matrix: Bound<'_, PyArray2<f64>>) -> PyResult<Self> {
+        let rotation = Mat3F64::from_cols_array(&unpack_mat3_cols(&matrix)?);
+        Ok(Self(
+            SO3F64::try_from_matrix(&rotation, ROTATION_TOLERANCE).map_err(value_err)?,
+        ))
+    }
+
+    /// Args:
+    ///     quaternion: A `QuatF64` that may have norm drift from composition.
+    ///
+    /// Returns:
+    ///     The rotation represented by the quaternion, normalized to unit length.
+    ///
+    /// Raises:
+    ///     ValueError: The quaternion is zero or not finite.
+    #[staticmethod]
+    fn from_quaternion(quaternion: &PyQuatF64) -> PyResult<Self> {
+        let q = quaternion.0;
+        let length = q.length();
+        if !q.is_finite() || !length.is_finite() || length == 0.0 {
+            return Err(PyValueError::new_err(
+                "expected a finite nonzero quaternion",
+            ));
+        }
+        Ok(Self(SO3F64::from_quaternion(q.normalize())))
+    }
+
+    /// Build a rotation from an axis-angle vector in radians.
+    ///
+    /// Raises:
+    ///     ValueError: A component is not finite, or the vector is too large
+    ///         for its length and rotation to remain finite.
+    #[staticmethod]
+    fn exp(vector: &PyVec3F64) -> PyResult<Self> {
+        let values = vector.0.to_array();
+        if !values.iter().all(|value| value.is_finite()) {
+            return Err(PyValueError::new_err("expected a finite axis-angle vector"));
+        }
+        let rotation = SO3F64::exp(vector.0);
+        if !rotation.q.is_finite() || (rotation.q.length() - 1.0).abs() > ROTATION_TOLERANCE {
+            return Err(PyValueError::new_err(
+                "axis-angle vector is too large for a finite rotation",
+            ));
+        }
+        Ok(Self(rotation))
+    }
+
+    /// Returns:
+    ///     The shortest axis-angle vector in radians.
+    fn log(&self) -> PyVec3F64 {
+        PyVec3F64(self.0.log())
+    }
+
+    /// Returns:
+    ///     A new C-contiguous (3, 3) float64 NumPy rotation matrix.
+    fn matrix<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        mat3_cols_to_py(py, self.0.matrix().to_cols_array())
+    }
+
+    /// Returns:
+    ///     The inverse rotation.
+    fn inverse(&self) -> Self {
+        Self(self.0.inverse())
+    }
+
+    /// Compose with another rotation (`a @ b` applies `b` then `a`) or rotate a vector.
+    fn __matmul__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(rotation) = other.cast::<Self>() {
+            return Ok(Py::new(py, Self(self.0 * rotation.get().0))?.into_any());
+        }
+        if let Ok(vector) = other.cast::<PyVec3F64>() {
+            return Ok(Py::new(py, PyVec3F64(self.0 * vector.get().0))?.into_any());
+        }
+        Ok(py.NotImplemented())
+    }
+}
+
 /// Immutable float64 rigid transform: a unit quaternion and a translation.
 ///
 /// to_array and from_array keep every bit. A matrix does not: a pose that goes through matrix and
