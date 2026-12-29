@@ -5,10 +5,10 @@
 //! The kernel is written in Rust (`kornia-oxide-kernels/device/src/hamming.rs`). Where it cannot
 //! be loaded (a GPU older than sm_75, a build without real PTX), its NVRTC twin below runs.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DeviceSlice, DriverError, LaunchConfig,
+    CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DeviceSlice, DriverError,
 };
 use kornia_oxide_kernels::{self as oxide, entry};
 use kornia_tensor::CudaKernel;
@@ -108,7 +108,7 @@ impl From<DriverError> for HammingCudaError {
 /// ```
 pub struct HammingMatcher {
     stream: Arc<CudaStream>,
-    kernel: &'static CudaKernel,
+    kernel: CudaKernel,
     capacity: usize,
     /// The kernel's keys for every query, then for every train descriptor.
     nearest: CudaSlice<u32>,
@@ -117,20 +117,27 @@ pub struct HammingMatcher {
 }
 
 impl HammingMatcher {
-    /// A matcher that runs on `stream`, for sets of at most `capacity` descriptors.
+    /// Load the kernel and allocate the buffers. The NVRTC twin, if needed, is compiled each time.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - The stream that runs the kernel. The matcher keeps a handle to it.
+    /// * `capacity` - The largest number of descriptors in a set, from 1 to 8,388,608.
+    ///
+    /// # Returns
+    ///
+    /// The matcher. It holds 16 bytes on the GPU and 12 on the CPU per descriptor of `capacity`.
     ///
     /// # Errors
     ///
-    /// [`HammingCudaError::Capacity`] if `capacity` is not 1 to 8,388,608, or a CUDA failure.
+    /// [`HammingCudaError::Capacity`] if `capacity` is out of range, or a CUDA failure.
     pub fn new(stream: &Arc<CudaStream>, capacity: usize) -> Result<Self, HammingCudaError> {
         if !(1..=MAX_CAPACITY).contains(&capacity) {
             return Err(HammingCudaError::Capacity(capacity));
         }
         // Any oxide error (old GPU, stub PTX, failed load) means NVRTC.
-        let kernel = match oxide::__private::kernel(stream, entry::HAMMING_NEAREST_TWO) {
-            Ok(kernel) => kernel,
-            Err(_) => nvrtc_kernel(stream)?,
-        };
+        let kernel = oxide::__private::kernel(stream, entry::HAMMING_NEAREST_TWO).cloned();
+        let kernel = kernel.or_else(|_| nvrtc_kernel(stream))?;
         Ok(Self {
             stream: stream.clone(),
             kernel,
@@ -174,7 +181,7 @@ impl HammingMatcher {
         if n1 == 0 || n2 == 0 {
             return Ok(Vec::new());
         }
-        let on = (self.kernel, &self.stream);
+        let on = (&self.kernel, &self.stream);
         let (forward, reverse) = self.nearest.split_at_mut(2 * n1);
         launch(on, descriptors1, descriptors2, forward)?;
         if cross_check {
@@ -189,15 +196,10 @@ impl HammingMatcher {
         let (first, rest) = host.split_at(n1);
         let (second, reverse) = rest.split_at(n1);
         let index = |key: u32| key as usize % MAX_CAPACITY;
-        let nearest = first.iter().zip(second).map(|(&first, &second)| {
-            // Without a second descriptor there is no key: the CPU path has this value too.
-            let second = if second == u32::MAX {
-                second
-            } else {
-                second >> INDEX_BITS
-            };
-            (index(first), first >> INDEX_BITS, second)
-        });
+        // Without a second descriptor there is no key: the CPU path has this value too.
+        let distance = |k: u32| if k == u32::MAX { k } else { k >> INDEX_BITS };
+        let nearest = first.iter().zip(second);
+        let nearest = nearest.map(|(&a, &b)| (index(a), distance(a), distance(b)));
         let is_mutual = |i, j: usize| !cross_check || index(reverse[j]) == i;
         Ok(select_matches(nearest, is_mutual, max_distance, max_ratio))
     }
@@ -219,11 +221,10 @@ impl HammingMatcher {
     }
 }
 
-/// The NVRTC twin of the cuda-oxide kernel.
-fn nvrtc_kernel(stream: &Arc<CudaStream>) -> Result<&'static CudaKernel, HammingCudaError> {
-    static KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+/// Compile the NVRTC twin of the cuda-oxide kernel for the context of `stream`.
+fn nvrtc_kernel(stream: &Arc<CudaStream>) -> Result<CudaKernel, HammingCudaError> {
     let (src, name) = (HAMMING_NEAREST_TWO_SRC, entry::HAMMING_NEAREST_TWO);
-    super::get_kernel_cached(&KERNEL, stream.context(), src, name).map_err(HammingCudaError::Cuda)
+    super::try_compile_with_l1(stream.context(), src, name).map_err(HammingCudaError::Cuda)
 }
 
 /// Write the keys of the two nearest rows of `train` for each row of `query`: all the nearest
@@ -236,11 +237,6 @@ fn launch(
 ) -> Result<(), HammingCudaError> {
     let (queries, trains) = (query.len() as u32, train.len() as u32);
     // One block per query.
-    let config = LaunchConfig {
-        grid_dim: (queries, 1, 1),
-        block_dim: (32, 1, 1),
-        shared_mem_bytes: 0,
-    };
     kernel
         .launch_builder(stream)
         .arg(query)
@@ -248,7 +244,7 @@ fn launch(
         .arg(train)
         .arg(&trains)
         .arg(&mut nearest)
-        .launch_cfg(config)
+        .launch_cfg(super::make_config(32 * queries, 1, Some((32, 1))))
         .map_err(|e| HammingCudaError::Cuda(e.to_string()))
 }
 

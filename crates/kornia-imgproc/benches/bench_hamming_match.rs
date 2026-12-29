@@ -78,7 +78,8 @@ fn bench_hamming_match_cuda(c: &mut Criterion) {
             [("forward", false, None), ("mutual_ratio", true, Some(0.9))]
         {
             group.bench_function(BenchmarkId::new(direction, count), |b| {
-                b.iter(|| matcher.match_descriptors(&queries, &candidates, None, mutual, ratio))
+                let mut run = |(a, b)| matcher.match_descriptors(a, b, None, mutual, ratio);
+                b.iter(|| run(std::hint::black_box((&queries, &candidates))))
             });
         }
     }

@@ -62,10 +62,10 @@ fn check(
 
 /// Every number of descriptors around the 32 lanes, ties, the largest distance, rows whose index
 /// needs more than 16 bits, and two sets that fill the matcher's buffer.
-fn check_bit_exact(kernel: &'static CudaKernel) {
+fn check_bit_exact(kernel: &CudaKernel) {
     const MANY: usize = 70_000;
     let mut matcher = HammingMatcher::new(&default_stream(), MANY).unwrap();
-    matcher.kernel = kernel;
+    matcher.kernel = kernel.clone();
     let caps = [None, Some(0), Some(100), Some(255), Some(256)];
     let ratios = [0.0, 0.1, 0.8, 0.99, 1.0, f32::NAN].map(Some);
     let ratios = [&ratios[..], &[None]].concat();
@@ -87,7 +87,7 @@ fn check_bit_exact(kernel: &'static CudaKernel) {
         keys(&many, &many[MANY - 4..]);
     }
     let mut full = HammingMatcher::new(&default_stream(), 33).unwrap();
-    full.kernel = kernel;
+    full.kernel = kernel.clone();
     let a = descriptors(33, usize::MAX, 1);
     check(&mut full, (&a, &a), &[None], &[None]);
 }
@@ -99,14 +99,37 @@ fn hamming_nearest_two_bit_exact() {
     // Otherwise the comparison would pass without the cuda-oxide kernel.
     let sm = stream.context().compute_capability().unwrap();
     let has_oxide = !oxide::IS_STUB && sm >= oxide::MIN_SM;
-    let nvrtc = nvrtc_kernel(&stream).unwrap();
-    assert_eq!(!std::ptr::eq(kernel, nvrtc), has_oxide);
-    check_bit_exact(kernel);
+    let loaded = oxide::__private::kernel(&stream, entry::HAMMING_NEAREST_TWO);
+    let is_oxide = loaded.is_ok_and(|k| k.cu_function() == kernel.cu_function());
+    assert_eq!(is_oxide, has_oxide);
+    check_bit_exact(&kernel);
 }
 
 #[test]
 fn hamming_nearest_two_nvrtc_fallback_bit_exact() {
-    check_bit_exact(nvrtc_kernel(&default_stream()).unwrap());
+    check_bit_exact(&nvrtc_kernel(&default_stream()).unwrap());
+}
+
+/// A kernel runs only in the context that loaded it, so each matcher needs its own fallback.
+#[test]
+fn matchers_of_two_contexts_work_side_by_side() {
+    let (a, b) = (
+        descriptors(40, usize::MAX, 1),
+        descriptors(50, usize::MAX, 5),
+    );
+    // The default context first: the cuda-oxide kernels stay in the context that asks first.
+    let streams = [default_stream(), separate_context().default_stream()];
+    let mut matchers = streams.map(|stream| HammingMatcher::new(&stream, 50).unwrap());
+    let check_both = |matchers: &mut [HammingMatcher; 2]| {
+        for matcher in matchers {
+            check(matcher, (&a, &b), &[None, Some(100)], &[None, Some(0.99)]);
+        }
+    };
+    check_both(&mut matchers);
+    for matcher in &mut matchers {
+        matcher.kernel = nvrtc_kernel(&matcher.stream).unwrap();
+    }
+    check_both(&mut matchers);
 }
 
 #[test]
