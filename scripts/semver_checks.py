@@ -13,7 +13,8 @@ Scope limits:
   `scripts/release_rust.sh`) trigger checks; root `Cargo.toml` /
   `Cargo.lock`-only edits are not mapped to dependent crates.
 - Optional feature surfaces excluded from `cargo semver-checks` builds:
-  `gstreamer` and `v4l` (`kornia-io`), `opencv_bench` (`kornia-imgproc`), and
+  `gstreamer` and `v4l` (`kornia-io` and `kornia`), their `ci` bundle (`kornia`),
+  `opencv_bench` (`kornia-imgproc`), and
   `ptx` (`kornia-oxide-kernels`). Removal of any non-`default` feature
   (including excluded ones) is still flagged as a SemVer break.
 """
@@ -115,14 +116,16 @@ def discover_crate_features(
         return sorted(f for f in feats if f != "default")
 
     all_current = parse_all((root / "crates" / crate / "Cargo.toml").read_text("utf-8"))
-    checkable_current = [f for f in all_current if f not in EXCLUDED_FEATURES]
+    # The umbrella's CI bundle enables both GStreamer and V4L.
+    excluded = EXCLUDED_FEATURES | {"ci"} if crate == "kornia" else EXCLUDED_FEATURES
+    checkable_current = [f for f in all_current if f not in excluded]
     if baseline_rev is None:
         return checkable_current, [], []
     res = _git(["show", f"{baseline_rev}:crates/{crate}/Cargo.toml"], root, check=False)
     if res.returncode != 0:
         return checkable_current, [], []
     all_base = parse_all(res.stdout)
-    checkable_base_set = {f for f in all_base if f not in EXCLUDED_FEATURES}
+    checkable_base_set = {f for f in all_base if f not in excluded}
     cur_all_set = set(all_current)
     return (
         [f for f in checkable_current if f in checkable_base_set],

@@ -579,16 +579,12 @@ CARGO_REGISTRY_TOKEN=cio_xxx ./scripts/release_rust.sh --execute
 1. Generate a token at <https://crates.io/settings/tokens> with `publish-update` scope.
 2. Add it as a repo secret named `CARGO_REGISTRY_TOKEN` (Settings → Secrets and variables → Actions).
 
-#### Crates currently published
+#### Rust release order
 
-The crates in `PUBLISH_ORDER` in `scripts/release_rust.sh`, in that order.
-
-#### Crates intentionally skipped
-
-- `kornia` — the umbrella crate. Its dependencies are all published; `scripts/check_skills.py` and `scripts/semver_checks.py` need support for it first. It goes last in the order.
-- `kornia-vlm` — pulls in `candle`, `tokio`, `hf-hub`; heavy publish surface.
-
-To add one back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.sh` (and remove `publish = false` from `kornia-vlm`). A published crate must not depend on a skipped one.
+`PUBLISH_ORDER` in `scripts/release_rust.sh` lists the crates in dependency order.
+The umbrella crate `kornia` goes last. Verify its version on both
+[crates.io](https://crates.io/crates/kornia) and [docs.rs](https://docs.rs/kornia).
+The standalone `kornia-vlm` crate has `publish = false` and stays outside the release.
 
 ### Publishing the Python wheel
 

@@ -55,6 +55,7 @@ done
 # Tier 3 (-> algebra/image/tensor/io): kornia-imgproc
 # Tier 4 (-> everything above):    kornia-3d
 # Tier 5 (-> 3d and below):        kornia-calib, kornia-apriltag
+# Tier 6 (umbrella):             kornia
 PUBLISH_ORDER=(
   kornia-algebra
   kornia-bow
@@ -67,12 +68,11 @@ PUBLISH_ORDER=(
   kornia-3d
   kornia-calib
   kornia-apriltag
+  kornia
 )
 
 # Publishable (`publish` not false) but deliberately skipped, with the reason.
-declare -A NOT_PUBLISHED=(
-  [kornia]="umbrella; ready to publish, waits for scripts/check_skills.py and scripts/semver_checks.py to support it"
-)
+declare -A NOT_PUBLISHED=()
 
 # Tier-0 leaves (no kornia-* deps) — can be `cargo publish --dry-run`'d
 # locally for verification because there's nothing to resolve from crates.io.

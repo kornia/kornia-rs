@@ -233,8 +233,9 @@ def publish_claims(text: str, published: set) -> set:
         if re.search(EXCLUDED, unit, re.I) and re.search(r"publish|crates|release", context, re.I):
             for crate in published:
                 short = crate.removeprefix("kornia-")
-                names = [crate] if short in COMMON_SHORT else [crate, short]
-                if any(re.search(rf"\b{re.escape(n)}\b", unit, re.I) for n in names):
+                names = [crate] if short == crate or short in COMMON_SHORT else [crate, short]
+                # A word boundary alone matches the "kornia" prefix of kornia-vlm.
+                if any(re.search(rf"\b{re.escape(n)}\b(?!-)", unit, re.I) for n in names):
                     found.add(crate)
     return found
 
@@ -256,6 +257,8 @@ PUBLISH_PROBES = [
     ("We do not publish kornia-apriltag.", True),
     ("`kornia-apriltag` is not on crates.io.", True),
     ("`kornia-apriltag` is excluded from the release.", True),
+    ("The `kornia` crate is not published.", True),
+    ("kornia is excluded from the release.", True),
     ("The `kornia-vlm` crate is not published.", False),
     ("The `kornia-vlm` crate is not published; it does no image io.", False),
     ("The publish set is `PUBLISH_ORDER` in `scripts/release_rust.sh`. Read it there.", False),

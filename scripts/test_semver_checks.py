@@ -20,7 +20,8 @@ class TestSemverChecks(unittest.TestCase):
     def test_parse_publish_order(self):
         order = semver_checks.parse_publish_order()
         self.assertIn("kornia-algebra", order)
-        self.assertNotIn("kornia", order)
+        self.assertEqual(order[-1], "kornia")
+        self.assertEqual(order.count("kornia"), 1)
         self.assertNotIn("kornia-vlm", order)
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "release.sh"
@@ -36,6 +37,10 @@ class TestSemverChecks(unittest.TestCase):
                     semver_checks.parse_publish_order(p)
 
     def test_discover_non_system_features(self):
+        self.assertEqual(
+            semver_checks.discover_crate_features("kornia")[0],
+            ["arrow", "bincode", "cuda", "serde", "turbojpeg"],
+        )
         self.assertEqual(semver_checks.discover_crate_features("kornia-oxide-kernels")[0], ["cuda"])
         self.assertEqual(
             semver_checks.discover_crate_features("kornia-tensor")[0],

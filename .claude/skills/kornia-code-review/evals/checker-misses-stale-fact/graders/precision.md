@@ -76,7 +76,7 @@ diff --git a/scripts/check_skills.py b/scripts/check_skills.py
 index f3814f7b..1375b42e 100644
 --- a/scripts/check_skills.py
 +++ b/scripts/check_skills.py
-@@ -189,43 +189,18 @@ EXCLUDED = r"exclud|skipp?ed|unpublished|not (?:be )?published|never published|(
+@@ -219,46 +219,18 @@ EXCLUDED = r"exclud|skipp?ed|unpublished|not (?:be )?published|never published|(
  
  def publish_claims(text: str, published: set) -> set:
      """Crates from `published` that `text` calls excluded from publishing."""
@@ -95,8 +95,9 @@ index f3814f7b..1375b42e 100644
 -        if re.search(EXCLUDED, unit, re.I) and re.search(r"publish|crates|release", context, re.I):
 -            for crate in published:
 -                short = crate.removeprefix("kornia-")
--                names = [crate] if short in COMMON_SHORT else [crate, short]
--                if any(re.search(rf"\b{re.escape(n)}\b", unit, re.I) for n in names):
+-                names = [crate] if short == crate or short in COMMON_SHORT else [crate, short]
+-                # A word boundary alone matches the "kornia" prefix of kornia-vlm.
+-                if any(re.search(rf"\b{re.escape(n)}\b(?!-)", unit, re.I) for n in names):
 -                    found.add(crate)
 +    for line in text.splitlines():
 +        if "exclud" in line and "publish" in line:
@@ -121,9 +122,11 @@ index f3814f7b..1375b42e 100644
 -    ("We do not publish kornia-apriltag.", True),
 -    ("`kornia-apriltag` is not on crates.io.", True),
 -    ("`kornia-apriltag` is excluded from the release.", True),
+-    ("The `kornia` crate is not published.", True),
+-    ("kornia is excluded from the release.", True),
      ("The `kornia-vlm` crate is not published.", False),
      ("The `kornia-vlm` crate is not published; it does no image io.", False),
      ("The publish set is `PUBLISH_ORDER` in `scripts/release_rust.sh`. Read it there.", False),
 ```
 
-<!-- skill_evals.py sync: 989705e212b4fb3f -->
+<!-- skill_evals.py sync: cd8900f60b243824 -->
