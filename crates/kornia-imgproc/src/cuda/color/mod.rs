@@ -257,8 +257,22 @@ pub(crate) fn get_kernel_suite<'a>(
 pub(crate) enum PxPerThread {
     /// One pixel per thread.
     One,
-    /// Four pixels per thread (the word-vectorized u8 kernels).
+    /// Four pixels per thread (the word-vectorized u8 kernels). [`launch_map`]
+    /// rejects unaligned buffers.
     Four,
+    /// Four pixels per thread, by a kernel with its own path for unaligned
+    /// buffers, so [`launch_map`] accepts them.
+    FourAnyAlign,
+}
+
+impl PxPerThread {
+    /// Threads needed to cover `npixels`.
+    pub(crate) fn threads(self, npixels: u32) -> u32 {
+        match self {
+            Self::One => npixels,
+            Self::Four | Self::FourAnyAlign => npixels.div_ceil(4),
+        }
+    }
 }
 
 /// Shared elementwise launch tail: length checks, then
@@ -294,21 +308,17 @@ where
     let (src_ptr, _src_sync) = src.device_ptr(stream);
     let (dst_ptr, _dst_sync) = dst.device_ptr_mut(stream);
     if let PxPerThread::Four = px_per_thread {
-        // The four-pixel kernels load and store whole u32 words.
+        // These kernels load and store full quads as u32 words.
         check_aligned("src", src_ptr)?;
         check_aligned("dst", dst_ptr)?;
     }
     let n = npixels as u32;
-    let threads = match px_per_thread {
-        PxPerThread::One => n,
-        PxPerThread::Four => n.div_ceil(4),
-    };
     kernel
         .launch_builder(stream)
         .arg(&src_ptr)
         .arg(&dst_ptr)
         .arg(&n)
-        .launch_1d(threads)?;
+        .launch_1d(px_per_thread.threads(n))?;
     Ok(())
 }
 

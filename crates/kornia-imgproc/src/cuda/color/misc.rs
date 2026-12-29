@@ -316,17 +316,13 @@ fn launch_apply_colormap_u8_with(
     let lut = device_lut(stream, colormap)?;
     let (kernel, px_per_thread) = apply_colormap_u8_kernel(stream, which)?;
     let n = npixels as u32;
-    let threads = match px_per_thread {
-        PxPerThread::One => n,
-        PxPerThread::Four => n.div_ceil(4),
-    };
     kernel
         .launch_builder(stream)
         .arg(src)
         .arg(lut.as_ref())
         .arg(dst)
         .arg(&n)
-        .launch_1d(threads)?;
+        .launch_1d(px_per_thread.threads(n))?;
     Ok(())
 }
 
