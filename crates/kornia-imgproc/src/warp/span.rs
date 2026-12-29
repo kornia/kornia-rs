@@ -81,20 +81,39 @@ pub(crate) fn affine_valid_span(
         let boundary = |bound: f32| {
             let before = |x: usize| (d * x as f32 + s0 < bound) == increasing;
             let q = (bound - s0) / d;
-            let mut x = if increasing {
+            let x = if increasing {
                 (q.ceil() as usize).min(dst_w)
             } else {
                 // First column strictly past q. The cast saturates at both ends.
                 let floor = (q as usize).min(dst_w);
                 floor + usize::from(q >= 0.0 && floor < dst_w)
             };
-            while x > 0 && !before(x - 1) {
-                x -= 1;
+            // Check x and its neighbors first. Rounding can keep a tiny step
+            // on the same edge for many columns, so bisect any remaining range.
+            let (mut lo, mut hi) = if x > 0 && !before(x - 1) {
+                if x == 1 || before(x - 2) {
+                    return x - 1;
+                }
+                (0, x - 2)
+            } else if x < dst_w && before(x) {
+                if x + 1 == dst_w || !before(x + 1) {
+                    return x + 1;
+                }
+                (x + 2, dst_w)
+            } else {
+                return x;
+            };
+            loop {
+                if lo == hi {
+                    return lo;
+                }
+                let mid = lo + ((hi - lo) >> 1);
+                if before(mid) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-            while x < dst_w && before(x) {
-                x += 1;
-            }
-            x
         };
         let (start, end) = if increasing {
             (0.0, upper)
@@ -193,6 +212,11 @@ mod tests {
         assert_eq!(span(-4.371139e-8, 1024.0, 1024.0, 1024), (699, 1024));
         // Every column still rounds to the excluded upper edge.
         assert_eq!(span(-4.4e-8, 4096.0, 4096.0, 1920), (0, 0));
+        for width in [1920, 3840] {
+            assert_eq!(span(-1e-12, 4096.0, 4096.0, width), (0, 0));
+            let axes = [(-1e-12, 4096.0, 4096.0), (0.0, -1.0, 1.0)];
+            assert_eq!(affine_valid_span(axes, width, 1e-12), (0, 0));
+        }
     }
 
     #[test]
