@@ -62,7 +62,8 @@ impl PoseVelocity {
 ///
 /// * `points_world` - World point of each match.
 /// * `derotated` - Its image point on the `z = 1` plane, moved to `t_ref`. Matches that
-///   are not finite, or not ahead of the camera at the start, are left out.
+///   are not finite are left out. So are those that, at the start, are not ahead of the
+///   camera or are at 5 % of the typical depth or less.
 /// * `times` - Its capture time ([`Readout::time_at`](super::Readout::time_at)).
 /// * `t_ref` - Time of the pose. The middle of the readout is best.
 /// * `rotation`, `translation` - Start pose, world to camera, e.g. from
@@ -75,8 +76,8 @@ impl PoseVelocity {
 /// * [`PnPError::MismatchedArrayLengths`] if the slices differ in length.
 /// * [`PnPError::InvalidInput`] if the start pose, `t_ref` or `noise` is not finite, or
 ///   `noise` is not positive.
-/// * [`PnPError::InsufficientCorrespondences`] if fewer than 3 matches can be used,
-///   at the start or at the returned `f32` pose.
+/// * [`PnPError::InsufficientCorrespondences`] if fewer than 3 matches can be used
+///   at the start, after the fit, or at the returned `f32` pose.
 /// * [`PnPError::RefinementFailed`] if the damped system cannot yield a finite step.
 ///
 /// # Example
@@ -170,7 +171,7 @@ pub fn refine_pose_velocity(
         }),
     };
     let params = LMRefineParams::new().with_cost_tolerance(1e-5);
-    let ((pose, way), iterations, converged) = minimize(
+    let (state, iterations, converged) = minimize(
         (start, Vec3F64::ZERO),
         |state| Some(problem.cost(state)),
         |state| problem.normal_equations(state),
@@ -181,12 +182,14 @@ pub fn refine_pose_velocity(
         &params,
         true,
     )?;
+    enough(problem.residuals(&state).filter(|r| r.weight > 0.0).count())?;
 
+    let (pose, way) = state;
     let rotation = pose.r.matrix().as_mat3af32();
     let translation = pose.t.as_vec3af32();
     let velocity = way / longest;
-    // Check the pose the caller gets, not the f64 state. Far from the map origin,
-    // rounding the translation to f32 can erase the depth of every point.
+    // Check again at the pose the caller gets. Far from the map origin, rounding the
+    // translation to f32 can erase the depth of every point.
     let (r, t) = (Mat3F64::from(rotation), Vec3F64::from(translation));
     let usable = |m: &Match| m.residual(r * m.world + t, velocity, problem.weight).weight > 0.0;
     enough(matches.filter(usable).count())?;
