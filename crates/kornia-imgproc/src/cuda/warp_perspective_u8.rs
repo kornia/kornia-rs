@@ -172,7 +172,8 @@ extern "C" __global__ void warp_perspective_u8_bilinear_c{channels}(
     )
 }
 
-type PerCKernelCache = Mutex<HashMap<u32, Arc<CudaKernel>>>;
+/// Keyed by `(device ordinal, channels)`: a kernel runs only in the context that loaded it.
+type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
 static PERSPECTIVE_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 
 /// Launch the u8 bilinear warp-perspective kernel.
@@ -220,10 +221,11 @@ pub fn launch_warp_perspective_u8_bilinear_cuda(
 
     // Per-C specialized kernel (scoped-guard cache lookup).
     let cache = PERSPECTIVE_U8_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), channels);
     let cached = cache
         .lock()
         .expect("warp kernel cache poisoned")
-        .get(&channels)
+        .get(&key)
         .cloned();
     let kernel = if let Some(hit) = cached {
         hit
@@ -235,7 +237,7 @@ pub fn launch_warp_perspective_u8_bilinear_cuda(
         cache
             .lock()
             .expect("warp kernel cache poisoned")
-            .entry(channels)
+            .entry(key)
             .or_insert(built)
             .clone()
     };

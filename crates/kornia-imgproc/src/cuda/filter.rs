@@ -247,7 +247,8 @@ enum SepKernelKey {
     Magnitude,
 }
 
-type SepKernelCache = Mutex<HashMap<SepKernelKey, Arc<CudaKernel>>>;
+/// Keyed by device ordinal too: a kernel runs only in the context that loaded it.
+type SepKernelCache = Mutex<HashMap<(usize, SepKernelKey), Arc<CudaKernel>>>;
 static SEP_FILTER_KERNELS: OnceLock<SepKernelCache> = OnceLock::new();
 const SEP_FILTER_CACHE_CAP: usize = 64;
 
@@ -260,6 +261,7 @@ fn get_or_compile(
     src_code: impl FnOnce() -> String,
 ) -> Result<Arc<CudaKernel>, CudaFilterError> {
     let cache = SEP_FILTER_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), key);
     let cached = cache
         .lock()
         .expect("separable filter kernel cache poisoned")

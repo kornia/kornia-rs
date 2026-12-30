@@ -56,7 +56,8 @@ impl CudaDepthPixel for f32 {
     const PRELUDE: &'static str = F32_PRELUDE;
 }
 
-type KernelMap = Mutex<HashMap<(&'static str, Kind), Arc<CudaKernel>>>;
+/// Keyed by device ordinal too: a kernel runs only in the context that loaded it.
+type KernelMap = Mutex<HashMap<(usize, &'static str, Kind), Arc<CudaKernel>>>;
 static KERNELS: OnceLock<KernelMap> = OnceLock::new();
 
 fn get_kernel<T: CudaDepthPixel>(
@@ -64,7 +65,7 @@ fn get_kernel<T: CudaDepthPixel>(
     kind: Kind,
 ) -> Result<Arc<CudaKernel>, CudaDepthError> {
     let map = KERNELS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (T::TAG, kind);
+    let key = (ctx.ordinal(), T::TAG, kind);
     let lock_err = |_| CudaDepthError::Cuda("kernel cache lock poisoned".into());
     if let Some(k) = map.lock().map_err(lock_err)?.get(&key).cloned() {
         return Ok(k);

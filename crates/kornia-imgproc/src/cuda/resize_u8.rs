@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DeviceRepr};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 use super::resize::CudaResizeError;
 use super::{make_config, try_compile_with_l1};
@@ -439,31 +439,30 @@ extern "C" __global__ void resize_u8_sep_v_c{channels}_k{ktaps}(
     )
 }
 
-static PYRDOWN2X_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static PYRUP2X_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-type PerCKernelCache = Mutex<HashMap<u32, Arc<CudaKernel>>>;
+static PYRDOWN2X_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static PYRUP2X_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+/// Keyed by `(device ordinal, channels)`: a kernel runs only in the context that loaded it.
+type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
 static NEAREST_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 /// Per-channel-count specialized bilinear kernels (C is baked into the
 /// source so the pixel loop fully unrolls).
 static BILINEAR_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 /// C type of the column table of a horizontal kernel; `None` is a vertical one.
 type XsrcType = Option<&'static str>;
-/// Keyed by `(channels, baked taps, column table)`.
-type SepKernelCache = Mutex<HashMap<(u32, u32, XsrcType), Arc<CudaKernel>>>;
+/// Keyed by `(device ordinal, channels, baked taps, column table)`.
+type SepKernelCache = Mutex<HashMap<(usize, u32, u32, XsrcType), Arc<CudaKernel>>>;
 static SEP_KERNELS: OnceLock<SepKernelCache> = OnceLock::new();
 /// Tap counts up to this are baked into specialized kernels; wider
 /// (strongly antialiased) elements use the runtime-loop variant.
 const SEP_MAX_BAKED_TAPS: u32 = 32;
 
-fn get_kernel<'a>(
-    cell: &'a OnceLock<Result<CudaKernel, String>>,
+fn get_kernel(
+    cell: &'static KernelCache<CudaKernel>,
     ctx: &Arc<CudaContext>,
     src: &str,
     name: &str,
-) -> Result<&'a CudaKernel, CudaResizeError> {
-    cell.get_or_init(|| try_compile_with_l1(ctx, src, name))
-        .as_ref()
-        .map_err(|e| CudaResizeError::Cuda(e.clone()))
+) -> Result<&'static CudaKernel, CudaResizeError> {
+    super::get_kernel_cached(cell, ctx, src, name).map_err(|e| CudaResizeError::Cuda(e.to_string()))
 }
 
 fn check_dst_len(dst_len: usize, w: u32, h: u32, channels: u32) -> Result<(), CudaResizeError> {
@@ -584,10 +583,11 @@ pub fn launch_resize_u8_nearest_cuda(
 
     // Per-C specialized kernel (see bilinear for the cache pattern).
     let cache = NEAREST_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), channels);
     let cached = cache
         .lock()
         .expect("nearest kernel cache poisoned")
-        .get(&channels)
+        .get(&key)
         .cloned();
     let kernel = if let Some(hit) = cached {
         hit
@@ -599,7 +599,7 @@ pub fn launch_resize_u8_nearest_cuda(
         cache
             .lock()
             .expect("nearest kernel cache poisoned")
-            .entry(channels)
+            .entry(key)
             .or_insert(built)
             .clone()
     };
@@ -672,10 +672,11 @@ pub fn launch_resize_u8_bilinear_cuda(
     // Per-C specialized kernel (scoped-guard lookup: binding `.get()` in an
     // `if let` scrutinee would hold the lock through the else branch).
     let cache = BILINEAR_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), channels);
     let cached = cache
         .lock()
         .expect("bilinear kernel cache poisoned")
-        .get(&channels)
+        .get(&key)
         .cloned();
     let kernel = if let Some(hit) = cached {
         hit
@@ -687,7 +688,7 @@ pub fn launch_resize_u8_bilinear_cuda(
         cache
             .lock()
             .expect("bilinear kernel cache poisoned")
-            .entry(channels)
+            .entry(key)
             .or_insert(built)
             .clone()
     };
@@ -826,7 +827,7 @@ pub(crate) fn launch_separable<I: XsrcIndex>(
     let sep_kernel = |xsrc_type: XsrcType, k: u32| -> Result<Arc<CudaKernel>, CudaResizeError> {
         let baked = if k <= SEP_MAX_BAKED_TAPS { k } else { 0 };
         let cache = SEP_KERNELS.get_or_init(Default::default);
-        let key = (channels, baked, xsrc_type);
+        let key = (ctx.ordinal(), channels, baked, xsrc_type);
         let cached = cache
             .lock()
             .expect("separable kernel cache poisoned")
