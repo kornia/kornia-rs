@@ -58,7 +58,9 @@ also limits which models may write `risk:high` code.
   requests or unresolved threads, and on `risk:high` the model rule in section 2 met), it may
   approve and enable auto-merge. It acts through that
   maintainer's account and discloses on every post (section 2). It never uses admin merge, never
-  approves a pull request its own maintainer wrote, and never executes code from the pull request.
+  approves a pull request its own maintainer wrote, and runs code from the pull request
+  only in a sandbox (no network, no credentials, writes only to a throwaway directory), to measure
+  a claim or test delicate code on hardware that CI does not have.
   Its approval counts as that maintainer's. The maintainer answers for it in place of the reading in
   section 1, and reverts a merge that turns out wrong.
 - Agent review converges. On one pull request, agents get at most three review rounds that request
