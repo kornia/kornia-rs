@@ -178,7 +178,8 @@ fn perspective_map(m: [f32; 9], src_w: u32, src_h: u32) -> impl Fn(f32, f32) -> 
 }
 
 /// Perspective warp of a 1-channel u8 image with nearest sampling. `m0..m8` is the
-/// inverse (dst -> src) homography, row-major.
+/// inverse (dst -> src) homography, row-major. The source is `src_w` x `src_h` pixels and the
+/// destination `dst_w` x `dst_h`.
 ///
 /// # Safety
 ///
