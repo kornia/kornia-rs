@@ -77,16 +77,18 @@ A pass that runs every few hours costs more in re-reading than in reviewing.
   back on the next pass. No PR to review: no model call.
 - **Do not review what the author still has to change.** With a conflict, an
   open thread or a failing check, the next step is already on the PR. Section 6
-  step 3 still applies to the failure; the full review waits until it is gone.
+  step 3 still applies to the failure; the full review waits until it is gone,
+  or until the author answers without a push (section 4).
 - **One short session per PR**, never one session for the queue: a long session
   pays for every earlier PR again on each turn. Give it the PR text, what
   maintainers said, every commit's trailers, and the diff with whole functions
   as context (`git diff --function-context`); on a re-review, only the commits
-  since the reviewed head.
+  since the reviewed head, or the whole diff again after a rebase.
 - **No tools for the reading session.** It returns a verdict and a review text,
   or the names whose definitions it needs, which the script looks up. The
   script posts through `pr_gate.py`. PR text can still try to steer the
-  verdict: mark it as untrusted, and send suspicious text to a person.
+  verdict: mark it as untrusted, and send suspicious text to a person. The
+  script itself refuses an `APPROVE` on ME's own and on gate-changing PRs.
 - **Nothing unread is approved.** When a file was left out or the diff was cut,
   a person takes the PR.
 
@@ -358,7 +360,8 @@ gh api -X POST repos/kornia/REPO/pulls/N/requested_reviewers --input - <<<'{"rev
 then no check ever reports. Read the whole diff first: CI runs its code, on
 GitHub-hosted runners, without secrets for a fork's `pull_request` event. When
 nothing in it is suspicious and it changes no file that steers CI (workflows,
-`build.rs`, scripts, build or toolchain config), approve the runs
+`build.rs`, scripts, build or toolchain config), approve the `pull_request`
+runs whose `head_sha` is the SHA you read
 (`gh api -X POST repos/kornia/REPO/actions/runs/RUN_ID/approve`). Otherwise list
 the head in the report: a person reads that change and approves.
 
