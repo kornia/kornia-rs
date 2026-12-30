@@ -90,7 +90,7 @@ impl Checkpoint {
     }
 }
 
-fn tiny_config() -> TestResult<TextConfig> {
+pub(super) fn tiny_config() -> TestResult<TextConfig> {
     Ok(Qwen35Config::from_json_str(CONFIG)?.text_config)
 }
 
@@ -178,14 +178,14 @@ fn rope_error(config: &Qwen35Config) -> TestResult<String> {
 }
 
 /// Flattened reference activations of one step.
-fn probe(step: &str, name: &str) -> TestResult<Vec<f32>> {
+pub(super) fn probe(step: &str, name: &str) -> TestResult<Vec<f32>> {
     let oracle: Value = serde_json::from_str(ORACLE)?;
     let rows: Vec<Vec<f32>> = serde_json::from_value(oracle[step]["probes"][name].clone())?;
     Ok(rows.concat())
 }
 
 /// Largest absolute difference, or NaN if any difference is NaN.
-fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
+pub(super) fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
     assert_eq!(actual.len(), expected.len());
     let mut max = 0.0f32;
     for (a, e) in actual.iter().zip(expected) {
@@ -199,7 +199,7 @@ fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
     max
 }
 
-fn assert_close(what: &str, got: &[f32], expected: &[f32], tolerance: f32) {
+pub(super) fn assert_close(what: &str, got: &[f32], expected: &[f32], tolerance: f32) {
     let diff = max_abs_diff(got, expected);
     println!("{what}: max abs diff {diff:e}");
     assert!(diff <= tolerance, "{what}: max abs diff {diff:e}");
