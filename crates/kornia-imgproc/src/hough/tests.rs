@@ -445,6 +445,10 @@ fn segments_strict_votes_and_inclusive_euclidean_length() {
         min_length: 5.0_f32.next_up(),
         ..cfg
     };
+    // A longer image diagonal leaves the length check to the traced candidate.
+    let padded = edge_map(8, 8, |x, y| matches!((x, y), (0, 0) | (3, 4)));
+    assert_eq!(detect(&padded, cfg), out);
+    assert!(detect(&padded, above).is_empty());
     hough_segments(&src, &above, &mut out).unwrap();
     assert!(out.is_empty());
     let diagonal = edge_map(16, 16, |x, y| x + y == 15);
