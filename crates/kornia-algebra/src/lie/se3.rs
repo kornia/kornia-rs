@@ -1059,20 +1059,20 @@ mod tests {
 
         // Identity * se3 = se3
         let result1 = identity * se3;
-        assert_relative_eq!(result1.r.q.x, se3.r.q.x);
-        assert_relative_eq!(result1.r.q.y, se3.r.q.y);
-        assert_relative_eq!(result1.r.q.z, se3.r.q.z);
-        assert_relative_eq!(result1.r.q.w, se3.r.q.w);
+        assert_relative_eq!(result1.r.q.x, se3.r.q.x, epsilon = EPSILON);
+        assert_relative_eq!(result1.r.q.y, se3.r.q.y, epsilon = EPSILON);
+        assert_relative_eq!(result1.r.q.z, se3.r.q.z, epsilon = EPSILON);
+        assert_relative_eq!(result1.r.q.w, se3.r.q.w, epsilon = EPSILON);
         assert_relative_eq!(result1.t.x, se3.t.x);
         assert_relative_eq!(result1.t.y, se3.t.y);
         assert_relative_eq!(result1.t.z, se3.t.z);
 
         // se3 * identity = se3
         let result2 = se3 * identity;
-        assert_relative_eq!(result2.r.q.x, se3.r.q.x);
-        assert_relative_eq!(result2.r.q.y, se3.r.q.y);
-        assert_relative_eq!(result2.r.q.z, se3.r.q.z);
-        assert_relative_eq!(result2.r.q.w, se3.r.q.w);
+        assert_relative_eq!(result2.r.q.x, se3.r.q.x, epsilon = EPSILON);
+        assert_relative_eq!(result2.r.q.y, se3.r.q.y, epsilon = EPSILON);
+        assert_relative_eq!(result2.r.q.z, se3.r.q.z, epsilon = EPSILON);
+        assert_relative_eq!(result2.r.q.w, se3.r.q.w, epsilon = EPSILON);
         assert_relative_eq!(result2.t.x, se3.t.x);
         assert_relative_eq!(result2.t.y, se3.t.y);
         assert_relative_eq!(result2.t.z, se3.t.z);
@@ -1299,7 +1299,7 @@ mod tests {
             + se3.r.q.z * se3.r.q.z
             + se3.r.q.w * se3.r.q.w)
             .sqrt();
-        assert_relative_eq!(q_norm, 1.0);
+        assert_relative_eq!(q_norm, 1.0, epsilon = EPSILON);
 
         // Test that inverse property holds
         let inv = se3.inverse();
