@@ -75,6 +75,53 @@ fn unobservable_velocity_stays_zero() -> Result<(), PnPError> {
 }
 
 #[test]
+fn rounded_pose_must_keep_visible_support() -> Result<(), PnPError> {
+    // A plane at depth 0.25 faces a camera that moves along its axis. The camera sees four
+    // points at T + DT and two of them again at T - DT.
+    const DT: f64 = 1.0 / 64.0;
+    let seen = [
+        (1.0, 0.0, DT),
+        (-1.0, 0.0, DT),
+        (0.0, 1.0, DT),
+        (0.0, -1.0, DT),
+        (1.0, 0.0, -DT),
+        (-1.0, 0.0, -DT),
+    ];
+    let run = |z: f32, speed: f64| {
+        let image = seen.map(|(x, y, dt)| {
+            let scale = (1.0 / 16.0 / (0.25 - speed * dt)) as f32;
+            Vec2F32::new(scale * x, scale * y)
+        });
+        refine_pose_velocity(
+            &seen.map(|(x, y, _)| Vec3AF32::new(x / 16.0, y / 16.0, z)),
+            &image,
+            &seen.map(|(_, _, dt)| T + dt),
+            T,
+            &Mat3AF32::IDENTITY,
+            &Vec3AF32::new(0.0, 0.0, 1.0 - z),
+            1.0 / 64.0,
+        )
+    };
+    // The far map differs only in its origin. There f32 steps by 1, so the returned
+    // translation puts the plane at depth 0. The points seen at T + DT are then behind the
+    // moving camera, but the two seen at T - DT are still in front.
+    for (speed, usable) in [(0.0, 0), (9.6, 2)] {
+        let near = run(0.0, speed)?;
+        assert!((near.pose.translation.z - 0.25).abs() < 0.01, "{near:?}");
+        assert!((near.velocity.z - speed).abs() < 0.5, "{near:?}");
+        let far = run(-16_777_215.0, speed);
+        assert!(
+            matches!(
+                far,
+                Err(PnPError::InsufficientCorrespondences { actual, .. }) if actual == usable
+            ),
+            "speed {speed}: {far:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn little_depth_variation_weakens_forward_velocity() -> Result<(), PnPError> {
     // With a single depth, a change of pitch and centre explains almost all
     // the image motion. Keep the same bearings, times and speed in both scenes.
