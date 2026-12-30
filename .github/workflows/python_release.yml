@@ -3,6 +3,10 @@ name: Python Release
 on:
   workflow_dispatch:
     inputs:
+      smoke_only:
+        description: 'Test existing 0.2.1 Linux and Windows wheels from run 52522953562 without rebuilding or publishing'
+        type: boolean
+        default: false
       confirm:
         description: 'Leave blank to validate. Type "publish" to upload the 0.2.1 CPython 3.15 wheels.'
         type: string
@@ -14,6 +18,7 @@ permissions:
 # Backfill only the missing 0.2.1 wheels. The original tag covers earlier CPython releases.
 jobs:
   linux:
+    if: ${{ !inputs.smoke_only }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -70,6 +75,7 @@ jobs:
           path: dist
 
   macos:
+    if: ${{ !inputs.smoke_only }}
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -99,6 +105,7 @@ jobs:
           path: dist
 
   windows:
+    if: ${{ !inputs.smoke_only }}
     runs-on: windows-latest
     strategy:
       matrix:
@@ -130,6 +137,7 @@ jobs:
           path: dist
 
   windows-arm64:
+    if: ${{ !inputs.smoke_only }}
     name: py${{ matrix.python-version }}-windows-arm64
     runs-on: windows-11-arm
     strategy:
@@ -173,14 +181,17 @@ jobs:
           name: windows-arm64-${{ matrix.python-version }}-wheels
           path: dist
 
-  smoke:
+  smoke-linux:
     name: smoke (${{ matrix.platform.artifact }}-${{ matrix.python-version }})
-    needs: [macos, windows, windows-arm64, linux]
+    needs: linux
+    if: ${{ !cancelled() && (inputs.smoke_only || needs.linux.result == 'success') }}
+    permissions:
+      actions: read
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.15", "3.15t"]
+        python-version: &smoke-versions ["3.15", "3.15t"]
         platform:
           - os: ubuntu-latest
             artifact: linux-x86_64
@@ -190,16 +201,7 @@ jobs:
             artifact: linux-aarch64
             tag: 'manylinux.*_aarch64'
             cuda: "1"
-          - os: macos-15
-            artifact: macos-aarch64
-            tag: 'macosx_.*_arm64'
-            cuda: "0"
-          - os: windows-latest
-            artifact: windows-x64
-            tag: 'win_amd64'
-            cuda: "0"
-          # windows-arm64 installs and imports its wheel in the build job.
-    steps:
+    steps: &smoke-steps
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -207,6 +209,9 @@ jobs:
         with:
           name: ${{ matrix.platform.artifact }}-${{ matrix.python-version }}-wheels
           path: wheelhouse
+          # Only the read-only rerun uses artifacts from the build commit d39b0bef.
+          run-id: ${{ inputs.smoke_only && '52522953562' || github.run_id }}
+          github-token: ${{ inputs.smoke_only && github.token || '' }}
       - name: Check wheel tags and metadata
         shell: bash
         env:
@@ -278,11 +283,47 @@ jobs:
           assert version("kornia_rs") == "0.2.1"
           EOF
 
+  smoke-windows:
+    name: smoke (${{ matrix.platform.artifact }}-${{ matrix.python-version }})
+    needs: windows
+    if: ${{ !cancelled() && (inputs.smoke_only || needs.windows.result == 'success') }}
+    permissions:
+      actions: read
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: *smoke-versions
+        platform:
+          - os: windows-latest
+            artifact: windows-x64
+            tag: 'win_amd64'
+            cuda: "0"
+          # windows-arm64 installs and imports its wheel in the build job.
+    steps: *smoke-steps
+
+  smoke-macos:
+    name: smoke (${{ matrix.platform.artifact }}-${{ matrix.python-version }})
+    needs: macos
+    permissions:
+      actions: read
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: *smoke-versions
+        platform:
+          - os: macos-15
+            artifact: macos-aarch64
+            tag: 'macosx_.*_arm64'
+            cuda: "0"
+    steps: *smoke-steps
+
   release:
     name: Publish 0.2.1 CPython 3.15 wheels
     runs-on: ubuntu-latest
-    needs: smoke
-    if: inputs.confirm == 'publish' && github.ref == 'refs/tags/v0.2.1-cp315'
+    needs: [smoke-linux, smoke-windows, smoke-macos, windows-arm64]
+    if: ${{ !inputs.smoke_only && inputs.confirm == 'publish' && github.ref == 'refs/tags/v0.2.1-cp315' }}
     environment:
       name: pypi
       url: https://pypi.org/project/kornia-rs/

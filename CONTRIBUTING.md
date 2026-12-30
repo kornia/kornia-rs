@@ -455,6 +455,9 @@ To add them back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.s
 On this maintenance branch, `Python Release` builds and tests the missing 0.2.1
 wheels for Python 3.15 and 3.15t. Run it with the confirmation field empty to
 validate. Only the `v0.2.1-cp315` tag can publish, with explicit confirmation.
+Each platform's smoke tests start as soon as its builds pass. Windows ARM64
+tests its wheel during the build. Enable `smoke_only` to recheck the Linux and
+Windows x64 artifacts from run 52522953562 without rebuilding or publishing.
 Earlier Python versions use the wheels from the original `v0.2.1` tag.
 
 ## Python bindings (`kornia-py`)
