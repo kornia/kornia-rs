@@ -6,7 +6,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kornia_oxide_kernels as oxide;
 use kornia_tensor::CudaKernel;
 
-use super::color::{check_len, CudaColorError, KernelCell};
+use super::color::{check_len, kernel_cache_err, CudaColorError, KernelCell};
 use super::get_kernel_cached;
 
 // Mirror enhance::adjust_brightness and the oxide kernel's comparison order.
@@ -31,7 +31,7 @@ fn fallback(ctx: &Arc<CudaContext>) -> Result<&'static CudaKernel, CudaColorErro
         BRIGHTNESS_SRC,
         oxide::entry::ADJUST_BRIGHTNESS_F32,
     )
-    .map_err(CudaColorError::Compile)
+    .map_err(kernel_cache_err)
 }
 
 /// Enqueue brightness adjustment on the first `n` channel values of `src`.

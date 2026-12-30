@@ -29,7 +29,10 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaStream, DevicePtr, DevicePtrMut};
-use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
+use kornia_tensor::{
+    kernel_cache::{KernelCache, KernelCacheError},
+    CudaKernel,
+};
 
 pub mod bayer;
 pub mod cie;
@@ -194,8 +197,8 @@ impl From<kornia_tensor::CudaError> for CudaColorError {
 
 // ── Kernel cache helpers ─────────────────────────────────────────────────────
 
-/// A kernel cache cell, compiled once per device. Any failure is kept too, and
-/// its error string is returned on every subsequent call on that device
+/// A kernel cache cell, compiled once per device. A failed compilation is kept
+/// too, and its error string is returned on every subsequent call on that device
 /// (instead of panicking like the resize path — with 40+ color kernels a
 /// library-level panic on first use is not acceptable).
 pub(crate) type KernelCell = KernelCache<CudaKernel>;
@@ -203,6 +206,17 @@ pub(crate) type KernelCell = KernelCache<CudaKernel>;
 /// A once-compiled multi-entry kernel cache cell (one source, several
 /// `extern "C"` entries loaded via [`CudaKernel::compile_many`]).
 pub(crate) type KernelSuiteCell = KernelCache<Vec<CudaKernel>>;
+
+/// Only a kernel that could not be made is a `Compile` error; a problem with
+/// the device itself is not.
+pub(crate) fn kernel_cache_err(e: KernelCacheError) -> CudaColorError {
+    match e {
+        KernelCacheError::Init(e) => CudaColorError::Compile(e),
+        KernelCacheError::DeviceCount(_) | KernelCacheError::UnknownDevice(_) => {
+            CudaColorError::Cuda(e.to_string())
+        }
+    }
+}
 
 /// Get (compiling on first use) the kernel for `fn_name` from `cell`.
 ///
@@ -223,7 +237,7 @@ pub(crate) fn get_kernel<'a>(
             })
             .map_err(|e| e.to_string())
     })
-    .map_err(CudaColorError::Compile)
+    .map_err(kernel_cache_err)
 }
 
 /// Get (compiling on first use) the kernel suite for `fn_names` from `cell`.
@@ -246,7 +260,7 @@ pub(crate) fn get_kernel_suite<'a>(
                 })
                 .map_err(|e| e.to_string())
         })
-        .map_err(CudaColorError::Compile)?;
+        .map_err(kernel_cache_err)?;
     Ok(&suite[index])
 }
 

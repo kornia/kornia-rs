@@ -8,7 +8,7 @@ use crate::depth::cuda_host::MAX_LAUNCH_HEIGHT;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_oxide_kernels as oxide;
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCacheError, CudaKernel};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -70,7 +70,10 @@ fn kernels(stream: &Arc<CudaStream>, nvrtc: bool) -> Result<[&'static CudaKernel
             CudaKernel::compile_many(ctx, &format!("{REFLECT_101}{SRC}"), &NAMES)
                 .map_err(|e| e.to_string())
         })
-        .map_err(ImageError::Cuda)?;
+        .map_err(|e| match e {
+            KernelCacheError::UnknownDevice(_) => ImageError::UnsupportedDevice,
+            e => cuda_err(e),
+        })?;
     Ok([&ks[0], &ks[1]])
 }
 

@@ -348,7 +348,7 @@ extern "C" __global__ void kernel_reduce_sum(
             .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, UNARY_SRC, "kernel_unary").map_err(|e| e.to_string())
             })
-            .map_err(CudaError::Driver)
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     fn get_binary(
@@ -358,7 +358,7 @@ extern "C" __global__ void kernel_reduce_sum(
             .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, BINARY_SRC, "kernel_binary").map_err(|e| e.to_string())
             })
-            .map_err(CudaError::Driver)
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     fn get_reduce(
@@ -368,7 +368,7 @@ extern "C" __global__ void kernel_reduce_sum(
             .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, REDUCE_SRC, "kernel_reduce_sum").map_err(|e| e.to_string())
             })
-            .map_err(CudaError::Driver)
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     // ── non-owning CudaSlice alias ────────────────────────────────────────────

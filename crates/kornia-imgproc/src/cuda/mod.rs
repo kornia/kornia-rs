@@ -152,7 +152,8 @@ macro_rules! define_cuda_error {
                 src: &str,
                 name: &str,
             ) -> Result<&'static CudaKernel, $name> {
-                $crate::cuda::get_kernel_cached(cell, ctx, src, name).map_err($name::Cuda)
+                $crate::cuda::get_kernel_cached(cell, ctx, src, name)
+                    .map_err(|e| $name::Cuda(e.to_string()))
             }
         }
 
@@ -167,14 +168,14 @@ pub(crate) use define_cuda_error;
 
 /// Shared once-compiled kernel accessor for modules whose kernels have no
 /// shape parameters: compile on the first use on `ctx`'s device, hand out
-/// the cached reference afterwards. The `String` error is mapped into the
+/// the cached reference afterwards. The error is mapped into the
 /// module's error type at the call site.
 pub(crate) fn get_kernel_cached(
     cell: &'static kornia_tensor::kernel_cache::KernelCache<CudaKernel>,
     ctx: &Arc<CudaContext>,
     src: &str,
     name: &str,
-) -> Result<&'static CudaKernel, String> {
+) -> Result<&'static CudaKernel, kornia_tensor::kernel_cache::KernelCacheError> {
     cell.get_or_init(ctx, || try_compile_with_l1(ctx, src, name))
 }
 
@@ -212,54 +213,4 @@ pub(crate) fn check_geometry(
 }
 
 #[cfg(test)]
-mod tests {
-    use cudarc::driver::CudaContext;
-
-    use super::color::{
-        hsv_hls::launch_hsv_from_rgb_f32, misc::launch_sepia_from_rgb_f32, test_utils::pattern_f32,
-    };
-    use super::histogram::launch_apply_lut_u8;
-
-    /// One launcher per kernel cache helper gives on a second device what it
-    /// gave on the first: `get_kernel_cached`, `color::get_kernel` and
-    /// `color::get_kernel_suite`.
-    #[test]
-    fn cached_kernels_are_per_device() {
-        if CudaContext::device_count().unwrap() < 2 {
-            eprintln!("skipped: needs two CUDA devices");
-            return;
-        }
-        const N: usize = 1000;
-        let gray: Vec<u8> = (0..N).map(|i| i as u8).collect();
-        let lut: Vec<u8> = (0..=255).rev().collect();
-        let rgb = pattern_f32(3 * N);
-
-        let run = |ordinal| {
-            let ctx = CudaContext::new(ordinal).unwrap();
-            let stream = ctx.default_stream();
-            let (src, table) = (
-                stream.clone_htod(&gray).unwrap(),
-                stream.clone_htod(&lut).unwrap(),
-            );
-            let mut mapped = stream.alloc_zeros::<u8>(N).unwrap();
-            launch_apply_lut_u8(&ctx, &stream, &src, &mut mapped, &table, N).unwrap();
-
-            let src = stream.clone_htod(&rgb).unwrap();
-            let mut sepia = stream.alloc_zeros::<f32>(3 * N).unwrap();
-            launch_sepia_from_rgb_f32(&stream, &src, &mut sepia, N).unwrap();
-            let mut hsv = stream.alloc_zeros::<f32>(3 * N).unwrap();
-            launch_hsv_from_rgb_f32(&stream, &src, &mut hsv, N).unwrap();
-
-            (
-                stream.clone_dtoh(&mapped).unwrap(),
-                stream.clone_dtoh(&sepia).unwrap(),
-                stream.clone_dtoh(&hsv).unwrap(),
-            )
-        };
-
-        let first = run(0);
-        let expected: Vec<u8> = gray.iter().map(|&v| 255 - v).collect();
-        assert_eq!(first.0, expected);
-        assert_eq!(run(1), first);
-    }
-}
+mod tests;

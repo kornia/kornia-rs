@@ -9,6 +9,20 @@ use cudarc::driver::CudaContext;
 /// The result of the only compilation on one device.
 type Slot<T> = OnceLock<Result<T, String>>;
 
+/// Why a [`KernelCache`] has no kernel for a device.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KernelCacheError {
+    /// The driver could not count the devices. Not kept: the next call tries again.
+    #[error("{0}")]
+    DeviceCount(String),
+    /// The ordinal of the context is not one of the counted devices.
+    #[error("CUDA device {0} not enumerated")]
+    UnknownDevice(usize),
+    /// The kernel could not be made on this device. Kept for the life of the process.
+    #[error("{0}")]
+    Init(String),
+}
+
 /// Compiled kernels (`T` is one kernel or a suite), one entry per device ordinal.
 ///
 /// A CUDA function belongs to the context that loaded it, so a kernel compiled
@@ -34,18 +48,23 @@ impl<T> KernelCache<T> {
 
     /// The entry of `ctx`'s device, made by `init` on the first call there.
     ///
+    /// `init` must load the kernel in `ctx` itself: the cache cannot check it, and
+    /// a kernel of another context fails at launch. The reference borrows the
+    /// cache, so it is `&'static` for a cache in a `static`.
+    ///
     /// Concurrent first calls on one device wait for a single `init`.
     ///
     /// # Errors
     ///
-    /// Returns the error of `init`, again on every later call for that device.
-    /// Also fails if the driver cannot count the devices, which the next call
-    /// tries again.
+    /// - [`KernelCacheError::Init`]: the error of `init`, again on every later
+    ///   call for that device.
+    /// - [`KernelCacheError::DeviceCount`]: the driver cannot count the devices.
+    /// - [`KernelCacheError::UnknownDevice`]: the device of `ctx` is not among them.
     pub fn get_or_init(
         &self,
         ctx: &CudaContext,
         init: impl FnOnce() -> Result<T, String>,
-    ) -> Result<&T, String> {
+    ) -> Result<&T, KernelCacheError> {
         let device_count = || {
             let n = CudaContext::device_count().map_err(|e| e.to_string())?;
             usize::try_from(n).map_err(|e| e.to_string())
@@ -59,21 +78,21 @@ impl<T> KernelCache<T> {
         ordinal: usize,
         device_count: impl FnOnce() -> Result<usize, String>,
         init: impl FnOnce() -> Result<T, String>,
-    ) -> Result<&T, String> {
+    ) -> Result<&T, KernelCacheError> {
         let slots = match self.slots.get() {
             Some(slots) => slots,
             None => {
-                let n = device_count()?;
+                let n = device_count().map_err(KernelCacheError::DeviceCount)?;
                 self.slots
                     .get_or_init(|| (0..n).map(|_| Slot::new()).collect())
             }
         };
         slots
             .get(ordinal)
-            .ok_or_else(|| format!("CUDA device {ordinal} not enumerated"))?
+            .ok_or(KernelCacheError::UnknownDevice(ordinal))?
             .get_or_init(init)
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(|e| KernelCacheError::Init(e.clone()))
     }
 }
 
@@ -113,11 +132,12 @@ mod tests {
     #[test]
     fn failed_init_is_cached_for_its_device_only() {
         let cache = KernelCache::new();
+        let error = Err(KernelCacheError::Init("no compiler".into()));
         let failed = cache.get_or_init_at(0, || Ok(2), || Err("no compiler".into()));
-        assert_eq!(failed, Err("no compiler".to_string()));
+        assert_eq!(failed, error);
 
         let again = cache.get_or_init_at(0, || Ok(2), || Ok(1));
-        assert_eq!(again, Err("no compiler".to_string()));
+        assert_eq!(again, error);
         assert_eq!(cache.get_or_init_at(1, || Ok(2), || Ok(1)), Ok(&1));
     }
 
@@ -125,13 +145,17 @@ mod tests {
     fn failed_device_count_is_retried() {
         let cache = KernelCache::new();
         let failed = cache.get_or_init_at(0, || Err("no driver".into()), || Ok(1));
-        assert_eq!(failed, Err("no driver".to_string()));
+        assert_eq!(
+            failed,
+            Err(KernelCacheError::DeviceCount("no driver".into()))
+        );
         assert_eq!(cache.get_or_init_at(0, || Ok(1), || Ok(1)), Ok(&1));
     }
 
     #[test]
     fn unknown_ordinal_is_an_error() {
         let cache = KernelCache::new();
-        assert!(cache.get_or_init_at(1, || Ok(1), || Ok(1)).is_err());
+        let unknown = cache.get_or_init_at(1, || Ok(1), || Ok(1));
+        assert_eq!(unknown, Err(KernelCacheError::UnknownDevice(1)));
     }
 }

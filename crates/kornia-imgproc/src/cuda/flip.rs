@@ -106,7 +106,7 @@ fn flip_u8_kernel(
     }
     super::get_kernel_cached(&NVRTC[index], stream.context(), src, entry)
         .map(|kernel| (kernel, nvrtc_units))
-        .map_err(ImageError::Cuda)
+        .map_err(|e| ImageError::Cuda(e.to_string()))
 }
 
 /// Rows per block, or more for an image too tall for the grid. With the usual 8,
