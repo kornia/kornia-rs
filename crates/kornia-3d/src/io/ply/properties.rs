@@ -213,6 +213,8 @@ impl PlyPropertyTrait for OpenSplatProperty {
     }
 }
 
+/// Evaluates the constant SH term `0.5 + SH_C0 * f_dc`, scales it to `0..=255`,
+/// rounds and saturates to `u8` (NaN maps to 0).
 fn color_from_sh_dc(f_dc: f32) -> u8 {
     ((0.5 + SH_C0 * f_dc) * 255.0).round() as u8
 }
