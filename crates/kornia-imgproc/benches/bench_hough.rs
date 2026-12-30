@@ -9,7 +9,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::{
     canny::canny,
-    hough::{hough_lines, HoughLinesExecutor},
+    hough::{hough_lines, hough_segments, HoughLinesExecutor, HoughSegmentParams},
 };
 
 const SIZES: [(usize, usize); 3] = [(160, 120), (640, 480), (1920, 1080)];
@@ -55,6 +55,21 @@ fn bench_hough(c: &mut Criterion) {
         let theta = std::f32::consts::PI / 180.0;
         let mut lines = Vec::new();
         let id = format!("{w}x{h}");
+        let params = HoughSegmentParams {
+            rho_step: 1.0,
+            theta_step: theta,
+            threshold,
+            min_length: threshold as f32,
+            max_gap: 2,
+            seed: 42,
+        };
+        let mut segments = Vec::new();
+        group.bench_function(BenchmarkId::new("segments_1t", &id), |b| {
+            b.iter(|| {
+                hough_segments(std::hint::black_box(&edges), &params, &mut segments).unwrap();
+                std::hint::black_box(&segments);
+            })
+        });
         // One pass when rayon has a single thread (e.g. `RAYON_NUM_THREADS=1`).
         let counts = if all > 1 { vec![1, all] } else { vec![1] };
         for threads in counts {

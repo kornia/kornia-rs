@@ -247,6 +247,25 @@ kornia's single-threaded CPU integral is slower than OpenCV's at every size
 measured (tracked in #1770). OpenCV's table also has a leading zero row and
 column, so it writes slightly more.
 
+#### Hough segments (u8 edge map), CPU
+
+Apple M4, macOS 26.6.2, Rust 1.98.1, one thread. Run
+`RAYON_NUM_THREADS=1 cargo bench -p kornia-imgproc --bench bench_hough -- --noplot segments_1t`.
+The detector uses the same synthetic Canny maps as the line benchmark below.
+Distance step 1 px, angle step π/180, threshold and minimum length both
+min(width, height)/4, gap 2 px, seed 42. The output vector is reused.
+Edge detection is outside the timed region.
+
+| Resolution | Criterion estimate (100 samples) |
+|---|---:|
+| 160×120 | 343.43 µs |
+| 640×480 | 1.4398 ms |
+| 1920×1080 | 5.5494 ms |
+
+For the endpoint check and single-thread OpenCV timings, run
+`python crates/kornia-imgproc/benches/bench_hough_baselines.py --segments`.
+The run above had no OpenCV installation. It measures only the Rust detector.
+
 #### Hough lines (u8 edge map), CPU — 2026-12-23
 
 AMD Ryzen 7 7435HS (x86_64, 8 cores / 16 threads), Windows 11, Rust 1.100.1

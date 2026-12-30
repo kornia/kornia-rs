@@ -348,3 +348,233 @@ fn executor_reuse_matches_fresh_calls() -> Result<(), HoughError> {
     }
     Ok(())
 }
+
+const PARAMS: HoughSegmentParams = HoughSegmentParams {
+    rho_step: 1.0,
+    theta_step: FRAC_PI_4,
+    threshold: 4,
+    min_length: 5.0,
+    max_gap: 1,
+    seed: 42,
+};
+
+fn detect(src: &Image<u8, 1>, params: HoughSegmentParams) -> Vec<HoughSegment> {
+    let mut out = Vec::new();
+    hough_segments(src, &params, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn segments_crossing_consumes_the_intersection_and_orders_ties() {
+    let cross = edge_map(21, 21, |x, y| x == 10 || y == 10);
+    let horizontal = HoughSegment {
+        start: [0, 10],
+        end: [20, 10],
+    };
+    let vertical = HoughSegment {
+        start: [10, 0],
+        end: [10, 20],
+    };
+    assert_eq!(detect(&cross, PARAMS), [horizontal, vertical]);
+    let split = detect(
+        &cross,
+        HoughSegmentParams {
+            max_gap: 0,
+            ..PARAMS
+        },
+    );
+    assert_eq!(split.len(), 3);
+    assert!(split[0] == horizontal || split[0] == vertical);
+    assert!(split[1..]
+        .iter()
+        .all(|s| s.start != [10, 10] && s.end != [10, 10]));
+}
+
+#[test]
+fn segments_bridge_exactly_the_allowed_gap() {
+    let src = edge_map(32, 1, |x, _| {
+        !(8..10).contains(&x) && !(22..25).contains(&x)
+    });
+    let cfg = HoughSegmentParams {
+        max_gap: 2,
+        ..PARAMS
+    };
+    assert_eq!(
+        detect(&src, cfg),
+        [
+            HoughSegment {
+                start: [0, 0],
+                end: [21, 0]
+            },
+            HoughSegment {
+                start: [25, 0],
+                end: [31, 0]
+            },
+        ]
+    );
+}
+
+#[test]
+fn segments_strict_votes_and_inclusive_euclidean_length() {
+    let src = edge_map(4, 5, |x, y| x * 4 == y * 3);
+    let cfg = HoughSegmentParams {
+        threshold: 1,
+        max_gap: 3,
+        // The fourth bin has normal (-4/5, 3/5), perpendicular to (3, 4).
+        theta_step: 2.4980915 / 4.0,
+        ..PARAMS
+    };
+    assert_eq!(
+        detect(&src, cfg),
+        [HoughSegment {
+            start: [0, 0],
+            end: [3, 4]
+        }]
+    );
+    assert!(detect(
+        &src,
+        HoughSegmentParams {
+            threshold: 2,
+            ..cfg
+        }
+    )
+    .is_empty());
+    assert!(detect(
+        &src,
+        HoughSegmentParams {
+            min_length: 5.01,
+            ..cfg
+        }
+    )
+    .is_empty());
+    let diagonal = edge_map(16, 16, |x, y| x + y == 15);
+    assert_eq!(
+        detect(&diagonal, PARAMS),
+        [HoughSegment {
+            start: [0, 15],
+            end: [15, 0]
+        }]
+    );
+}
+
+#[test]
+fn segments_seed_replay_across_pools() {
+    let src = edge_map(57, 41, |x, y| {
+        x == 9 || y == 17 || x == y || (x + 3 * y) % 13 == 0
+    });
+    let cfg = HoughSegmentParams {
+        max_gap: 0,
+        theta_step: DEG,
+        ..PARAMS
+    };
+    let run = |threads| {
+        crate::parallel::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| detect(&src, cfg))
+    };
+    let a = run(1);
+    assert!(!a.is_empty());
+    assert_eq!(a, run(4));
+    assert_eq!(a, run(1));
+    assert_ne!(a, detect(&src, HoughSegmentParams { seed: 0, ..cfg }));
+}
+
+#[test]
+fn segments_empty_invalid_and_overflow_clear_output() {
+    let src = edge_map(10, 1, |_, _| true);
+    let mut out = detect(&src, PARAMS);
+    assert_eq!(out.len(), 1);
+    for v in [f32::NAN, f32::INFINITY, -1.0] {
+        let cfg = HoughSegmentParams {
+            min_length: v,
+            ..PARAMS
+        };
+        assert!(matches!(
+            hough_segments(&src, &cfg, &mut out),
+            Err(HoughError::InvalidLength(_))
+        ));
+        assert!(out.is_empty());
+    }
+    for (rho_step, theta_step) in [(0.0, DEG), (1.0, f32::NAN)] {
+        let cfg = HoughSegmentParams {
+            rho_step,
+            theta_step,
+            ..PARAMS
+        };
+        assert!(matches!(
+            hough_segments(&src, &cfg, &mut out),
+            Err(HoughError::InvalidStep { .. })
+        ));
+    }
+    let tiny = HoughSegmentParams {
+        theta_step: f32::MIN_POSITIVE,
+        ..PARAMS
+    };
+    assert!(matches!(
+        hough_segments(&src, &tiny, &mut out),
+        Err(HoughError::AccumulatorTooLarge { .. })
+    ));
+    for (w, h) in [(0, 5), (9, 0), (7, 5)] {
+        assert!(detect(&edge_map(w, h, |_, _| false), PARAMS).is_empty());
+    }
+    let mut malformed = src;
+    for width in [9, (1 << 24) + 2, usize::MAX] {
+        malformed.0.shape[1] = width;
+        assert!(matches!(
+            hough_segments(&malformed, &PARAMS, &mut out),
+            Err(HoughError::Image(_))
+        ));
+    }
+}
+
+#[test]
+fn segments_recover_each_true_endpoint_pair() {
+    let src = edge_map(128, 96, |x, y| {
+        (y == 8 && (8..=100).contains(&x))
+            || (x == 116 && (16..=88).contains(&y))
+            || (x == y && (24..=80).contains(&x))
+    });
+    let cfg = HoughSegmentParams {
+        threshold: 20,
+        min_length: 32.0,
+        theta_step: DEG,
+        ..PARAMS
+    };
+    let found = detect(&src, cfg);
+    let near =
+        |[x, y]: [usize; 2], [u, v]: [usize; 2]| x.abs_diff(u).pow(2) + y.abs_diff(v).pow(2) <= 4;
+    for (start, end) in [
+        ([8, 8], [100, 8]),
+        ([116, 16], [116, 88]),
+        ([24, 24], [80, 80]),
+    ] {
+        assert!(
+            found
+                .iter()
+                .any(|s| near(s.start, start) && near(s.end, end)),
+            "{found:?}"
+        );
+    }
+}
+
+#[test]
+fn segments_zero_length_and_arbitrary_nonzero_intensity() -> Result<(), HoughError> {
+    let src = Image::new([3, 1].into(), vec![0, 17, 0])?;
+    let cfg = HoughSegmentParams {
+        threshold: 0,
+        min_length: 0.0,
+        seed: 0,
+        ..PARAMS
+    };
+    assert_eq!(
+        detect(&src, cfg),
+        [HoughSegment {
+            start: [1, 0],
+            end: [1, 0]
+        }]
+    );
+    assert_eq!(src.as_slice(), &[0, 17, 0]);
+    Ok(())
+}
