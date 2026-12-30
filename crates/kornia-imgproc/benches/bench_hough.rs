@@ -64,11 +64,31 @@ fn bench_hough(c: &mut Criterion) {
             seed: 42,
         };
         let mut segments = Vec::new();
+        let mut detect = || {
+            hough_segments(std::hint::black_box(&edges), &params, &mut segments).unwrap();
+            std::hint::black_box(&segments);
+        };
+        if std::env::var("HOUGH_REPEAT").as_deref() == Ok("1") {
+            assert_eq!(all, 1, "set RAYON_NUM_THREADS=1");
+            const CALLS: u32 = 50;
+            let mut means = [0.0; 3];
+            for mean in &mut means {
+                for _ in 0..10 {
+                    detect();
+                }
+                let start = std::time::Instant::now();
+                for _ in 0..CALLS {
+                    detect();
+                }
+                *mean = start.elapsed().as_secs_f64() * 1e6 / f64::from(CALLS);
+            }
+            println!("{id} ({} segments) µs/call {means:.2?}", segments.len());
+            means.sort_unstable_by(f64::total_cmp);
+            println!("best {:.2} µs, median {:.2} µs", means[0], means[1]);
+            continue;
+        }
         group.bench_function(BenchmarkId::new("segments_1t", &id), |b| {
-            b.iter(|| {
-                hough_segments(std::hint::black_box(&edges), &params, &mut segments).unwrap();
-                std::hint::black_box(&segments);
-            })
+            b.iter(&mut detect)
         });
         // One pass when rayon has a single thread (e.g. `RAYON_NUM_THREADS=1`).
         let counts = if all > 1 { vec![1, all] } else { vec![1] };

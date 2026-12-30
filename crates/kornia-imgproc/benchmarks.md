@@ -249,7 +249,7 @@ column, so it writes slightly more.
 
 #### Hough segments (u8 edge map), CPU
 
-Apple M4, macOS 26.6.2, Rust 1.98.1, one thread. Run
+Original Criterion run on Apple M4, macOS 26.6.2, rustc 1.98.1, one thread.
 `RAYON_NUM_THREADS=1 cargo bench -p kornia-imgproc --bench bench_hough -- --noplot segments_1t`.
 The detector uses the same synthetic Canny maps as the line benchmark below.
 Distance step 1 px, angle step π/180, threshold and minimum length both
@@ -262,9 +262,20 @@ Edge detection is outside the timed region.
 | 640×480 | 1.4398 ms |
 | 1920×1080 | 5.5494 ms |
 
+Repeated timing on Apple M4 (arm64), macOS 26.6.2, rustc 1.98.1, one thread.
+Run `HOUGH_REPEAT=1 RAYON_NUM_THREADS=1 cargo bench --offline --locked -p kornia-imgproc --bench bench_hough -- --noplot`.
+Each round warms up with 10 calls, then times 50 detector calls on the same
+edge map. Times are µs per call. Best and median use the three round means.
+
+| Resolution | Segments | Round 1 | Round 2 | Round 3 | Best | Median |
+|---|---:|---:|---:|---:|---:|---:|
+| 160×120 | 18 | 343.51 | 342.83 | 340.40 | 340.40 | 342.83 |
+| 640×480 | 7 | 1458.03 | 1463.55 | 1449.91 | 1449.91 | 1458.03 |
+| 1920×1080 | 0 | 5607.38 | 5527.52 | 5582.62 | 5527.52 | 5582.62 |
+
 For the endpoint check and single-thread OpenCV timings, run
 `python crates/kornia-imgproc/benches/bench_hough_baselines.py --segments`.
-The run above had no OpenCV installation. It measures only the Rust detector.
+Both tables measure only the Rust detector.
 
 #### Hough lines (u8 edge map), CPU — 2026-12-23
 

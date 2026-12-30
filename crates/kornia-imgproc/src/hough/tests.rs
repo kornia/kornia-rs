@@ -419,13 +419,15 @@ fn segments_strict_votes_and_inclusive_euclidean_length() {
     let src = edge_map(4, 5, |x, y| x * 4 == y * 3);
     let cfg = HoughSegmentParams {
         threshold: 1,
+        min_length: 5.0,
         max_gap: 3,
         // The fourth bin has normal (-4/5, 3/5), perpendicular to (3, 4).
         theta_step: 2.4980915 / 4.0,
         ..PARAMS
     };
+    let mut out = detect(&src, cfg);
     assert_eq!(
-        detect(&src, cfg),
+        out,
         [HoughSegment {
             start: [0, 0],
             end: [3, 4]
@@ -439,14 +441,12 @@ fn segments_strict_votes_and_inclusive_euclidean_length() {
         }
     )
     .is_empty());
-    assert!(detect(
-        &src,
-        HoughSegmentParams {
-            min_length: 5.01,
-            ..cfg
-        }
-    )
-    .is_empty());
+    let above = HoughSegmentParams {
+        min_length: 5.0_f32.next_up(),
+        ..cfg
+    };
+    hough_segments(&src, &above, &mut out).unwrap();
+    assert!(out.is_empty());
     let diagonal = edge_map(16, 16, |x, y| x + y == 15);
     assert_eq!(
         detect(&diagonal, PARAMS),
@@ -497,11 +497,15 @@ fn segments_empty_invalid_and_overflow_clear_output() {
         ));
         assert!(out.is_empty());
     }
+    let impossible = HoughSegmentParams {
+        min_length: f32::MAX,
+        ..PARAMS
+    };
     for (rho_step, theta_step) in [(0.0, DEG), (1.0, f32::NAN)] {
         let cfg = HoughSegmentParams {
             rho_step,
             theta_step,
-            ..PARAMS
+            ..impossible
         };
         assert!(matches!(
             hough_segments(&src, &cfg, &mut out),
@@ -510,7 +514,7 @@ fn segments_empty_invalid_and_overflow_clear_output() {
     }
     let tiny = HoughSegmentParams {
         theta_step: f32::MIN_POSITIVE,
-        ..PARAMS
+        ..impossible
     };
     assert!(matches!(
         hough_segments(&src, &tiny, &mut out),
@@ -523,7 +527,7 @@ fn segments_empty_invalid_and_overflow_clear_output() {
     for width in [9, (1 << 24) + 2, usize::MAX] {
         malformed.0.shape[1] = width;
         assert!(matches!(
-            hough_segments(&malformed, &PARAMS, &mut out),
+            hough_segments(&malformed, &impossible, &mut out),
             Err(HoughError::Image(_))
         ));
     }

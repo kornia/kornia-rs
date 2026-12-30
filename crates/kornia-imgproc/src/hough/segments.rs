@@ -46,8 +46,16 @@ impl HoughSegment {
 /// A crossing can therefore leave a gap in a later segment. Zero minimum
 /// length permits coincident endpoints. The input is unchanged.
 ///
-/// Clears `segments` even on error. Results are longest first, then ordered
-/// by start and end coordinates. Empty images yield no segments.
+/// # Arguments
+///
+/// * `src` - Single-channel edge map. Any nonzero pixel is an edge.
+/// * `params` - Voting grid, vote threshold, minimum length, gap limit and seed.
+/// * `segments` - Output buffer, cleared on entry even if detection fails.
+///
+/// # Returns
+///
+/// `Ok(())` with `segments` ordered longest first, then by start and end
+/// coordinates. Empty images yield no segments.
 ///
 /// # Errors
 ///
@@ -107,7 +115,9 @@ pub fn hough_segments(
         return Err(ImageError::InvalidChannelShape(pixels.len(), len).into());
     }
     let grid = Grid::new(w, h, rho_step, theta_step, 0.0, PI)?;
-    if grid.num_rho == 0 {
+    let min_length_sq = f64::from(min_length).powi(2);
+    let diagonal_sq = ((w - 1) as f64).powi(2) + ((h - 1) as f64).powi(2);
+    if grid.num_rho == 0 || min_length_sq > diagonal_sq {
         return Ok(());
     }
     let mut points = Vec::new();
@@ -122,7 +132,6 @@ pub fn hough_segments(
 
     // 0 = absent or consumed, 1 = unvisited edge, 2 = has votes to retract.
     let mut state: Vec<u8> = pixels.iter().map(|&v| u8::from(v != 0)).collect();
-    let min_length = f64::from(min_length);
     let mut hits = Vec::new();
     while !points.is_empty() {
         let i = draw(&mut seed, points.len());
@@ -178,7 +187,7 @@ pub fn hough_segments(
             start: a.min(b),
             end: a.max(b),
         };
-        if (segment.squared_length() as f64) < min_length * min_length {
+        if (segment.squared_length() as f64) < min_length_sq {
             continue;
         }
         segments.push(segment);
