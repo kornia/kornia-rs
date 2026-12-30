@@ -457,7 +457,7 @@ fn stats(v: &mut [f64]) -> (f64, f64, f64) {
     (min, med, (max - min) / min * 100.0)
 }
 
-/// Compare CPU and CUDA image operations, including 1,000 f32 LK tracks at 1080p.
+/// Compare CPU and CUDA operations. LK uses synchronized wall time for both paths.
 fn main() {
     let ctx = CudaContext::new(0).expect("CUDA device 0");
     let stream = ctx.new_stream().expect("owned stream");
@@ -561,22 +561,27 @@ fn main() {
     }
     if ENTRIES.contains(&"lk_track_f32") {
         use kornia_imgproc::optical_flow_pyr_lk as lk;
+        let track = lk::calc_optical_flow_pyr_lk_with_pyramids;
         let pixel = |i: usize| (((i % 1920 / 16) ^ (i / 1920 / 16)) & 1) as f32;
         let src = Image::new([1920, 1080].into(), (0..1920 * 1080).map(pixel).collect()).unwrap();
         let gpu = src.to_cuda(&stream).unwrap();
-        let track = lk::calc_optical_flow_pyr_lk_with_pyramids;
-        let grid = |i| 100. + i as f32 * 29.;
-        let pts: Vec<_> = (0..1000).map(|i| [grid(i % 50), grid(i / 50)]).collect();
-        println!("\n| 1080p build + Scharr + 1000 tracks | wall ms |\n|---|---:|");
+        let grid = |i| 100. + i as f32 * 17.;
+        let pts: Vec<_> = (0..5000).map(|i| [grid(i % 100), grid(i / 100)]).collect();
+        println!("\n| 1080p LK | points | prepared ms | build + Scharr + track ms |\n|---|---:|---:|---:|");
         for (name, img) in [("cpu", &src), (path("lk_track_f32"), &gpu)] {
-            let run = || {
-                let mut p = lk::build_lk_pyramid(img, 3).unwrap();
+            let build = || {
+                let mut p = lk::build_lk_pyramid(black_box(img), 3).unwrap();
                 p.compute_gradients().unwrap();
-                track(&p, &p, &pts, None, &Default::default()).unwrap()
+                p
             };
-            assert_eq!(run().status, vec![1; 1000]);
-            let ms = time_cpu(&mut || drop(black_box(run())));
-            println!("| lk_track_f32 {name} | {ms:.4} |");
+            let p = build();
+            for n in [100, 1000, 5000] {
+                let run = |p: &_| track(p, p, black_box(&pts[..n]), None, &Default::default());
+                assert_eq!(run(&p).unwrap().status, vec![1; n]);
+                let prepared = time_cpu(&mut || drop(black_box(run(black_box(&p)).unwrap())));
+                let full = time_cpu(&mut || drop(black_box(run(&build()).unwrap())));
+                println!("| lk_track_f32 {name} | {n} | {prepared:.4} | {full:.4} |");
+            }
         }
     }
 }

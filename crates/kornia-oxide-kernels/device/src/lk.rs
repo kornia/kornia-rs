@@ -122,10 +122,8 @@ pub unsafe fn lk_scharr_i16(src: *const u8, dx: *mut i16, dy: *mut i16, w: i32, 
 /// Butterfly order is fixed across GPUs and mirrored by track.cu.
 #[inline(always)]
 fn sum(mut value: f32) -> f32 {
-    let mut mask = 16;
-    while mask > 0 {
-        value += warp::shuffle_xor_f32_sync(u32::MAX, value, mask);
-        mask >>= 1;
+    for bit in (0..5).rev() {
+        value += warp::shuffle_xor_f32_sync(u32::MAX, value, 1 << bit);
     }
     value
 }
@@ -153,17 +151,25 @@ pub unsafe fn lk_track_f32(
     threshold: f32,
 ) {
     let lane = warp::lane_id() as usize;
-    let taps = || (lane..441).step_by(32);
+    // Literal slot indices let the compiler keep this lane's patch in registers.
+    macro_rules! taps {
+        ($k:ident, $slot:ident, $body:block) => {
+            taps!($k, $slot, $body; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+        };
+        ($k:ident, $slot:ident, $body:block; $($i:literal),+) => {
+            $(let $k = lane + 32 * $i;
+              if $k < 441 { const $slot: usize = $i; $body })+
+        };
+    }
     let window = |x: f32, y: f32| {
-        let (i, j) = (x as i32, y as i32);
-        let inside = x >= 10.0 && y >= 10.0 && i < w - 11 && j < h - 11;
+        let inside = x >= 10.0 && y >= 10.0 && (x as i32) < w - 11 && (y as i32) < h - 11;
         let (a, b) = (x - x.floor(), y - y.floor());
         let (tl, tr, bl, br) = ((1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b);
         #[inline(always)]
         move |src: *const f32, axis: u32, k: usize| {
             let (ox, oy) = (k as i32 % 21 - 10, k as i32 / 21 - 10);
             if inside && (mode != 3 || axis == 0) {
-                let base = (j + oy) as usize * w as usize + (i + ox) as usize;
+                let base = (y as i32 + oy) as usize * w as usize + (x as i32 + ox) as usize;
                 // SAFETY: the interior test includes both bilinear neighbors.
                 let at = |d| unsafe { *src.add(base + d) };
                 return at(0) * tl + at(1) * tr + at(w as usize) * bl + at(w as usize + 1) * br;
@@ -172,8 +178,7 @@ pub unsafe fn lk_track_f32(
                 if mode == 3 {
                     return (c.floor() as i32 + d, c - c.floor());
                 }
-                let mut f = c + d as f32;
-                let end = (n - 1) as f32;
+                let (mut f, end) = (c + d as f32, (n - 1) as f32);
                 if mode == 1 && n > 1 {
                     let period = 2.0 * end;
                     let r = f.abs() - (f.abs() / period).floor() * period;
@@ -183,9 +188,8 @@ pub unsafe fn lk_track_f32(
                 let f = if mode == 2 { f } else { f.clamp(0.0, end) };
                 (f as i32, f - f.floor())
             };
-            let (i, a) = coord(x, ox, w);
-            let (j, b) = coord(y, oy, h);
-            let tap = |mut u: i32, mut v: i32| {
+            let ((i, a), (j, b)) = (coord(x, ox, w), coord(y, oy, h));
+            let tap = |u: i32, v: i32| {
                 if mode == 3 && axis != 0 && (u <= 0 || v <= 0 || u >= w - 1 || v >= h - 1) {
                     if u < 0 || v < 0 || u >= w || v >= h {
                         return 0.0;
@@ -203,12 +207,11 @@ pub unsafe fn lk_track_f32(
                     }
                     return g;
                 }
-                if mode == 3 {
-                    u = reflect(u, w);
-                    v = reflect(v, h);
-                } else if u >= w || v >= h {
-                    (u, v) = (i.min(w - 1), j.min(h - 1));
-                }
+                let (u, v) = match mode {
+                    3 => (reflect(u, w), reflect(v, h)),
+                    _ if u >= w || v >= h => (i.min(w - 1), j.min(h - 1)),
+                    _ => (u, v),
+                };
                 // SAFETY: coordinates are in bounds after reflection or replication.
                 unsafe { *src.add(v as usize * w as usize + u as usize) }
             };
@@ -234,44 +237,36 @@ pub unsafe fn lk_track_f32(
         thread::sync_threads();
         let mut error = if scale == 1.0 { -1.0 } else { 0.0 };
         if valid(x, y) {
-            let origin = window(x, y);
-            let mut patch = [core::mem::MaybeUninit::uninit(); 14];
+            let (origin, mut patch) = (window(x, y), [(0.0, 0.0, 0.0); 14]);
             let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-            for k in taps() {
+            taps!(k, SLOT, {
                 let (dx, dy) = (origin(gx, 1, k), origin(gy, 2, k));
-                patch[k / 32].write((origin(prev, 0, k), dx, dy));
-                xx += dx * dx;
-                xy += dx * dy;
-                yy += dy * dy;
-            }
+                patch[SLOT] = (origin(prev, 0, k), dx, dy);
+                (xx, xy, yy) = (xx + dx * dx, xy + dx * dy, yy + dy * dy);
+            });
             let (a, b, c) = (sum(xx), sum(xy), sum(yy));
             let det = a * c - b * b;
             let eigen = (a + c - PtxOps::sqrt((a - c) * (a - c) + 4.0 * b * b)) * 0.5 / 441.0;
             if det.abs() < 1e-7 || eigen < threshold {
                 error = -1.0;
             } else {
-                let inv = 1.0 / det;
-                let mut it = 0;
+                let (inv, mut it) = (1.0 / det, 0);
                 while (it < limit || scale == 1.0) && valid(x + u, y + v) {
-                    let (mut d, mut e) = (0.0, 0.0);
-                    let dest = window(x + u, y + v);
-                    for k in taps() {
-                        // SAFETY: this lane wrote every slot visited by the same taps() above.
-                        let (t, dx, dy) = patch[k / 32].assume_init();
+                    let (dest, mut d, mut e) = (window(x + u, y + v), 0.0, 0.0);
+                    taps!(k, SLOT, {
+                        let (t, dx, dy) = patch[SLOT];
                         let r = dest(next, 0, k) - t;
-                        if it == limit {
-                            d += r.abs();
-                        } else {
-                            d -= dx * r;
-                            e -= dy * r;
+                        match it == limit {
+                            true => d += r.abs(),
+                            false => (d, e) = (d - dx * r, e - dy * r),
                         }
-                    }
+                    });
                     d = sum(d);
                     if it == limit {
                         error = d / 441.0;
                         break;
                     }
-                    e = sum(e);
+                    let e = sum(e);
                     let (du, dv) = (inv * (c * d - b * e), inv * (-b * d + a * e));
                     (u, v) = (u + du, v + dv);
                     let stop = du * du + dv * dv < eps2;
