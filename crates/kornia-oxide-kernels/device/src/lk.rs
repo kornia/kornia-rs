@@ -128,11 +128,18 @@ fn sum(mut value: f32) -> f32 {
     value
 }
 
-/// Track one 21×21 window per warp at a single pyramid level.
-///
+/// Track one 21×21 window per 32-thread block at a single pyramid level.
+/// # Arguments
+/// Packed w×h planes: images `prev`, `next` and previous Scharr gradients `gx`, `gy`. Border `mode` is
+/// 0 Clamp, 1 Mirror, 2 Reject or 3 Reflect101. For each `points` record `[x,y,u,v,error]`,
+/// `scale` maps x,y to this level (2^-level). `factor` scales u,v by `scale` at the top, else 2.
+/// `limit` caps iterations, `eps2` is squared tolerance (<0 disables), `threshold` minimum eigenvalue.
+/// # Returns
+/// Writes displacement u,v in level pixels in place and mean absolute error at level zero.
+/// # Errors
+/// Lost points get error -1 and are skipped thereafter.
 /// # Safety
-/// Four packed w×h planes, disjoint from one five-float record per block.
-/// Dimensions are positive and reflection periods fit i32.
+/// Positive w,h, i32 reflection periods and one writable record per warp disjoint from all planes.
 #[launch_contract(domain = 1, block = (32, 1, 1))]
 #[kernel]
 pub unsafe fn lk_track_f32(
