@@ -10,7 +10,7 @@ mod tests_robust_losses;
 
 pub use core::{Factor, FactorError, FactorResult, LinearizationResult, PriorFactor};
 pub use core::{Problem, ProblemError, Variable, VariableType};
-pub use losses::{CauchyLoss, HuberLoss, IdentityLoss, RobustLoss};
+pub use losses::{CauchyLoss, HuberLoss, IdentityLoss, RobustLoss, TukeyLoss};
 pub use solvers::{
     LevenbergMarquardt, LinearSystemBuilder, OptimizerError, OptimizerResult, OptimizerState,
     TerminationReason, VariableLayout,
