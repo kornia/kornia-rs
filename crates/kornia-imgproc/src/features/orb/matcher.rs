@@ -40,8 +40,10 @@ impl Default for OrbMatchConfig {
 /// `(query_index, candidate_index)` pairs in query order, keeping the earliest
 /// candidate on a distance tie. The strict ratio test rejects zero-distance ties.
 /// When `config.check_orientation` is enabled, orientation differences are binned
-/// into `config.histo_length` bins across 360° and only the top three bins (within
-/// 10% of the largest bin) are retained; matches with non-finite orientations (or
+/// into `config.histo_length` bins across 360° and up to the three largest bins are
+/// retained. The second and third largest bins are dropped when their match count is
+/// below `(max_count as f32 * 0.1) as usize`, i.e. 10% of the largest bin's count
+/// `max_count`, truncated to an integer. Matches with non-finite orientations (or
 /// whose degree difference is non-finite) are dropped because their orientation
 /// cannot be checked.
 ///
