@@ -567,16 +567,16 @@ fn state_reports_a_failed_allocation() -> TestResult {
     // ask for, which no allocator grants, or more.
     let quarter = isize::MAX as usize / 16;
     let root = 1 << (usize::BITS / 2 - 2);
-    for sizes in [
-        [quarter + 1, 1, 1, 1, 2],
-        [2 * quarter + 1, 1, 1, 1, 2],
-        [1, 1, root, 1, 2 * root - 1],
-        [1, 1, 2 * root, 1, 2 * root],
+    for (sizes, buffer) in [
+        ([quarter + 1, 1, 1, 1, 2], "convolution states"),
+        ([2 * quarter + 1, 1, 1, 1, 2], "convolution states"),
+        ([1, 1, root, 1, 2 * root - 1], "recurrent states"),
+        ([1, 1, 2 * root, 1, 2 * root], "recurrent states"),
     ] {
         let err = DeltaNetState::try_new(&config_with_heads(sizes)?).unwrap_err();
         assert!(
             matches!(&err, DecoderError::Config(Qwen35Error::InvalidConfig(reason))
-                if reason.starts_with("cannot allocate state for Dims")),
+                if reason.starts_with("no room for ") && reason.ends_with(buffer)),
             "{sizes:?}: {err:?}"
         );
     }

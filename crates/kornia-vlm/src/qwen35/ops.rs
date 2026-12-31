@@ -20,6 +20,22 @@ pub(crate) enum DecoderError {
     },
 }
 
+impl From<DecoderError> for Qwen35Error {
+    /// Keeps the variants that the public error has too, with their sources.
+    fn from(err: DecoderError) -> Self {
+        match err {
+            DecoderError::Config(err) => err,
+            DecoderError::Weights(WeightsError::Hub(err)) => Self::Hub(err),
+            DecoderError::Weights(WeightsError::Io { path, source }) => Self::Io { path, source },
+            DecoderError::Weights(WeightsError::Json(err)) => Self::Json(err),
+            DecoderError::Weights(err) => Self::Weights(Box::new(err)),
+            DecoderError::InvalidInput(reason) => Self::InvalidInput(reason),
+            // The public variant for the context length promises that no layer has run yet.
+            err => Self::InvalidInput(err.to_string()),
+        }
+    }
+}
+
 /// Checks the length of the slice called `what`.
 pub(super) fn check_len(what: &str, got: usize, expected: usize) -> Result<(), DecoderError> {
     if got == expected {
@@ -28,6 +44,15 @@ pub(super) fn check_len(what: &str, got: usize, expected: usize) -> Result<(), D
     Err(DecoderError::InvalidInput(format!(
         "{what} has length {got}, expected {expected}"
     )))
+}
+
+/// Vector of `len` zeros, or [`Qwen35Error::InvalidConfig`] where `vec!` would abort.
+pub(super) fn try_zeros(what: &str, len: usize) -> Result<Vec<f32>, Qwen35Error> {
+    let mut buffer = Vec::new();
+    let failed = |_| Qwen35Error::InvalidConfig(format!("no room for {len} {what}"));
+    buffer.try_reserve_exact(len).map_err(failed)?;
+    buffer.resize(len, 0.0);
+    Ok(buffer)
 }
 
 /// Row-major matrix that stays in bf16, half the size of `f32`.
@@ -55,6 +80,17 @@ impl Bf16Matrix {
         let mut data = vec![0; rows * cols];
         weights.read_bf16_into(name, &mut data)?;
         Ok(Self { rows, cols, data })
+    }
+
+    /// Writes row `row`, which must exist, to `out`.
+    pub(crate) fn read_row(&self, row: usize, out: &mut [f32]) -> Result<(), DecoderError> {
+        check_len("matrix row", out.len(), self.cols)?;
+        let row = self.data.chunks_exact(self.cols).nth(row);
+        let row = row.ok_or_else(|| DecoderError::InvalidInput("no such matrix row".into()))?;
+        for (out, &w) in out.iter_mut().zip(row) {
+            *out = f32_from_bf16(w);
+        }
+        Ok(())
     }
 
     /// Writes the product of the matrix and `x` to `out`.

@@ -4,7 +4,7 @@
 //! its state do not grow with the number of past tokens.
 
 use super::ops::{add_assign, check_len, load_f32_1d, rms_norm_zero_centered, sigmoid, silu};
-use super::ops::{Bf16Matrix, DecoderError, MlpScratch, MlpWeights};
+use super::ops::{try_zeros, Bf16Matrix, DecoderError, MlpScratch, MlpWeights};
 use super::weights::Qwen35Weights;
 use super::{LayerType, Qwen35Error, TextConfig};
 
@@ -86,17 +86,10 @@ impl DeltaNetState {
         let dims = Dims::new(cfg)?;
         let conv_len = dims.conv_dim() * (dims.conv_kernel - 1);
         let recurrent_len = dims.value_dim() * dims.head_k_dim;
-        // `vec!` would abort if the allocation fails. Nothing is written before both succeed.
-        let (mut conv, mut recurrent) = (Vec::new(), Vec::new());
-        let failed = |_| Qwen35Error::InvalidConfig(format!("cannot allocate state for {dims:?}"));
-        conv.try_reserve_exact(conv_len).map_err(failed)?;
-        recurrent.try_reserve_exact(recurrent_len).map_err(failed)?;
-        conv.resize(conv_len, 0.0);
-        recurrent.resize(recurrent_len, 0.0);
         Ok(Self {
             dims,
-            conv_state: conv,
-            recurrent_state: recurrent,
+            conv_state: try_zeros("convolution states", conv_len)?,
+            recurrent_state: try_zeros("recurrent states", recurrent_len)?,
         })
     }
 
