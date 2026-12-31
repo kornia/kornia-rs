@@ -713,6 +713,40 @@ def test_sim3_matrix_requires_shape_dtype_and_alignment():
             read(np.ndarray((4, 4), np.float32, bytearray(80), offset, strides))
 
 
+def test_sim3_rejects_subnormal_component_scale():
+    # The squared quaternion components round independently at this scale.
+    q = kornia_rs.algebra.QuatF32.from_xyzw(0.5, 0.5, 0.5, 0.5)
+    with pytest.raises(ValueError, match="scale"):
+        _similarity(1e-44, rotation=q)
+
+
+def test_sim3_rejects_subnormal_matrix_scale():
+    matrix = np.eye(4, dtype=np.float32)
+    matrix[:3, :3] *= np.finfo(np.float32).tiny / 2
+    with pytest.raises(ValueError, match="scale"):
+        kornia_rs.algebra.Sim3F32.from_matrix(matrix)
+
+
+def test_sim3_rejects_subnormal_exp_scale():
+    a = kornia_rs.algebra
+    with pytest.raises(ValueError, match="scale"):
+        a.Sim3F32.exp(a.Vec3F32(0, 0, 0), a.Vec3F32(1, 1, 1), -100)
+
+
+def test_sim3_rejects_subnormal_inverse_scale():
+    large = _similarity(2.0**127)
+    with pytest.raises(ValueError, match="scale"):
+        large.inverse()
+
+
+def test_sim3_smallest_normal_scale_preserves_rotation():
+    q = kornia_rs.algebra.QuatF32.from_xyzw(0.5, 0.5, 0.5, 0.5)
+    scale = np.finfo(np.float32).tiny
+    pose = _similarity(scale, rotation=q)
+    assert pose.scale() == scale
+    np.testing.assert_array_equal(pose.matrix()[:3, :3] / scale, _quat_xyzw_to_matrix(q.as_numpy()))
+
+
 def test_sim3_invalid_components_and_out_of_range_results():
     a = kornia_rs.algebra
     zero = a.Vec3F32(0, 0, 0)

@@ -548,10 +548,14 @@ impl TryFrom<Sim3F32> for PySim3F32 {
     /// Check the stored scale and matrix, including any overflow in s R or t.
     fn try_from(pose: Sim3F32) -> PyResult<Self> {
         let scale = pose.scale();
-        if scale > 0.0 && scale.is_finite() && pose.matrix().is_finite() {
+        // RxSO3 recovers rotation by dividing its quaternion by sqrt(scale).
+        // A subnormal squared norm can lose enough precision to distort that rotation.
+        if scale >= f32::MIN_POSITIVE && scale.is_finite() && pose.matrix().is_finite() {
             Ok(Self(pose))
         } else {
-            Err(value_err("non-finite Sim3F32 result or non-positive scale"))
+            Err(value_err(
+                "non-finite Sim3F32 result or stored scale below 2**-126",
+            ))
         }
     }
 }
@@ -595,7 +599,7 @@ impl PySim3F32 {
     }
 
     /// Args:
-    ///     scale: Positive, finite uniform magnification.
+    ///     scale: Uniform magnification stored as a positive, normal float32.
     ///     rotation: A QuatF32, normalized to remove length drift.
     ///     translation: A finite Vec3F32 added after scaling and rotation.
     ///
@@ -603,7 +607,7 @@ impl PySim3F32 {
     ///     The similarity mapping p to scale * rotation(p) + translation.
     ///
     /// Raises:
-    ///     ValueError: Invalid components or a result outside the float32 range.
+    ///     ValueError: Invalid components, overflow or a stored scale below 2**-126.
     #[staticmethod]
     fn from_scale_rotation_translation(
         scale: f32,
@@ -623,7 +627,8 @@ impl PySim3F32 {
     ///
     /// Raises:
     ///     TypeError: Wrong dtype or number of dimensions.
-    ///     ValueError: Invalid shape, alignment, borrow or similarity matrix.
+    ///     ValueError: Invalid shape, alignment, borrow or similarity matrix,
+    ///         or a stored scale below 2**-126.
     #[staticmethod]
     fn from_matrix(matrix: Bound<'_, PyArray2<f32>>) -> PyResult<Self> {
         // The normalized Gram matrix of 100,000 sampled transforms over
@@ -667,7 +672,7 @@ impl PySim3F32 {
     ///     The exponential of these seven tangent coordinates in that order.
     ///
     /// Raises:
-    ///     ValueError: Non-finite coordinates or an invalid float32 result.
+    ///     ValueError: Non-finite input or output, or stored scale below 2**-126.
     #[staticmethod]
     fn exp(upsilon: &PyVec3F32, omega: &PyVec3F32, sigma: f32) -> PyResult<Self> {
         let u = upsilon.0.to_array().into();
@@ -709,7 +714,7 @@ impl PySim3F32 {
     ///     The similarity that maps transformed points back to their input frame.
     ///
     /// Raises:
-    ///     ValueError: The inverse falls outside the finite float32 range.
+    ///     ValueError: Non-finite inverse or stored scale below 2**-126.
     fn inverse(&self) -> PyResult<Self> {
         self.0.inverse().try_into()
     }

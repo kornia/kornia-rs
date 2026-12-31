@@ -196,7 +196,7 @@ class Sim3F32:
         scale: float, rotation: QuatF32, translation: Vec3F32
     ) -> Sim3F32:
         """Args:
-            scale: Positive, finite uniform magnification.
+            scale: Uniform magnification stored as a positive, normal float32.
             rotation: A QuatF32, normalized to remove length drift.
             translation: A finite Vec3F32 added after scaling and rotation.
 
@@ -204,7 +204,7 @@ class Sim3F32:
             The similarity mapping p to scale * rotation(p) + translation.
 
         Raises:
-            ValueError: Invalid components or a result outside the float32 range.
+            ValueError: Invalid components, overflow or a stored scale below 2**-126.
         """
 
     @staticmethod
@@ -219,7 +219,8 @@ class Sim3F32:
 
         Raises:
             TypeError: Wrong dtype or number of dimensions.
-            ValueError: Invalid shape, alignment, borrow or similarity matrix.
+            ValueError: Invalid shape, alignment, borrow or similarity matrix,
+                or a stored scale below 2**-126.
         """
 
     @staticmethod
@@ -233,7 +234,7 @@ class Sim3F32:
             The exponential of these seven tangent coordinates in that order.
 
         Raises:
-            ValueError: Non-finite coordinates or an invalid float32 result.
+            ValueError: Non-finite input or output, or stored scale below 2**-126.
         """
 
     def log(self) -> tuple[Vec3F32, Vec3F32, float]:
@@ -260,7 +261,7 @@ class Sim3F32:
             The similarity that maps transformed points back to their input frame.
 
         Raises:
-            ValueError: The inverse falls outside the finite float32 range.
+            ValueError: Non-finite inverse or stored scale below 2**-126.
         """
 
     @overload
