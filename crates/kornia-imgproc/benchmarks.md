@@ -1062,3 +1062,34 @@ then to fill the sides in parallel.
 RAYON_NUM_THREADS=4 cargo bench -p kornia-imgproc --bench bench_padding -- --warm-up-time 1 --measurement-time 3 --sample-size 30
 python3 crates/kornia-imgproc/examples/bench_opencv_padding.py
 ```
+
+## CPU Lucas–Kanade optical flow
+
+Criterion `hd_subpixel`, 1920×1080 grayscale `u8`, 800 points, 21×21 window,
+`max_level = 3`. Times in ms per image pair include pyramid construction and
+tracking. Fixture generation and conversion to OpenCV inputs are untimed.
+
+| Workers | Kornia `90309644` | Kornia `5f332e8a` | OpenCV 4.13.0 |
+| ---: | ---: | ---: | ---: |
+| 1 | 13.883 | 13.166 | 10.377 |
+| 2 | 12.532 | 11.180 | 7.715 |
+| 12 | 12.910 | 11.798 | 6.415 |
+
+Intel Core i5-12450H, WSL2 Linux x86-64, Rust `opencv` 0.102.0. Median of
+four Criterion point estimates per revision, with the baseline first in
+rounds 1 and 4. The OpenCV column pools its eight estimates per worker count.
+At 12 workers OpenCV ranged from 5.429 to 8.264 ms. At one worker the
+Kornia result changed direction across rounds. The benchmark sets OpenCV's
+thread count from Rayon. Use separate target directories for the two builds.
+
+```bash
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+export OPENCV_OPENCL_RUNTIME=disabled OPENBLAS_NUM_THREADS=1
+for n in 1 2 12; do
+  case $n in 1) mask=0 ;; 2) mask=0,2 ;; 12) mask=0-11 ;; esac
+  RAYON_NUM_THREADS=$n taskset -c "$mask" cargo bench -j2 --locked -p kornia-imgproc \
+    --bench bench_optical_flow --features opencv_bench,opencv/clang-runtime -- \
+    '(u8_end_to_end|opencv_end_to_end|u8_cached|u8_prepare_pair)/hd_subpixel$' \
+    --noplot --warm-up-time 1 --measurement-time 2 --sample-size 20 --nresamples 10000
+done
+```
