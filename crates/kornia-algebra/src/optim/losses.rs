@@ -1,7 +1,5 @@
 //! Robust loss functions for least squares optimization.
-//!
-//! [`TukeyLoss`] rejects residuals at or beyond its cutoff. [`HuberLoss`]
-//! and [`CauchyLoss`] instead reduce the influence of large residuals.
+//! [`TukeyLoss`] rejects outliers that [`HuberLoss`] and [`CauchyLoss`] downweight.
 
 use crate::optim::FactorError;
 
@@ -117,11 +115,8 @@ impl RobustLoss for CauchyLoss {
     }
 }
 
-/// Tukey's biweight loss with cutoff `c` on the residual norm.
-///
-/// Residuals at or beyond `c` have zero weight and cost `c²/3`. Use a good
-/// initial estimate, for example from RANSAC, so some residuals are inside
-/// the cutoff and can drive the optimization.
+/// Tukey's biweight assigns zero weight and cost `c²/3` to residuals with norm ≥ `c`.
+/// Start near the solution (e.g. with RANSAC) so some residuals have positive weight.
 ///
 /// ```
 /// use kornia_algebra::optim::{RobustLoss, TukeyLoss};
@@ -135,12 +130,14 @@ pub struct TukeyLoss {
 }
 
 impl TukeyLoss {
-    /// Create a loss from a cutoff on the residual norm.
+    /// Create a Tukey loss from a cutoff on the residual norm.
     ///
+    /// # Arguments
+    /// `scale` is a positive cutoff in residual units. Its square must be finite and positive.
+    /// # Returns
+    /// A [`TukeyLoss`] with squared cutoff `scale * scale`.
     /// # Errors
-    ///
-    /// Returns [`FactorError::InvalidParameters`] if the cutoff is non-positive
-    /// or its square is zero or non-finite in `f32`.
+    /// [`FactorError::InvalidParameters`] if `scale` ≤ 0 or its `f32` square is zero or non-finite.
     pub fn new(scale: f32) -> Result<Self, FactorError> {
         if scale <= 0.0 {
             return Err(FactorError::InvalidParameters(
@@ -150,11 +147,14 @@ impl TukeyLoss {
         Self::from_scale_sq(scale * scale)
     }
 
-    /// Use an already squared cutoff without rounding it through a square root.
+    /// Create a Tukey loss directly from a squared cutoff.
     ///
+    /// # Arguments
+    /// `scale_sq` is a finite, positive cutoff in squared residual units.
+    /// # Returns
+    /// A [`TukeyLoss`] that stores `scale_sq` without a square-root round trip.
     /// # Errors
-    ///
-    /// Returns [`FactorError::InvalidParameters`] for a non-positive or non-finite square.
+    /// [`FactorError::InvalidParameters`] if `scale_sq` is non-positive or non-finite.
     pub fn from_scale_sq(scale_sq: f32) -> Result<Self, FactorError> {
         if !scale_sq.is_finite() || scale_sq <= 0.0 {
             return Err(FactorError::InvalidParameters(
