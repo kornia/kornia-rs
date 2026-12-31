@@ -4,6 +4,7 @@
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_apriltag::{board::AprilGridBoard, AprilTagDecoder, DecodeTagsConfig};
 use kornia_image::{Image, ImageSize};
+use rayon::prelude::*;
 
 const SIZE: ImageSize = ImageSize {
     width: 360,
@@ -68,7 +69,7 @@ fn photograph(camera: &Mat3F64) -> Image<u8, 1> {
     const SAMPLES: usize = 4;
     let to_board = camera.inverse();
     let mut paper = vec![0.0; SIZE.width * SIZE.height];
-    for (i, white) in paper.iter_mut().enumerate() {
+    paper.par_iter_mut().enumerate().for_each(|(i, white)| {
         for s in 0..SAMPLES * SAMPLES {
             let offset = |k: usize| (k as f64 + 0.5) / SAMPLES as f64;
             let x = (i % SIZE.width) as f64 + offset(s % SAMPLES);
@@ -80,10 +81,11 @@ fn photograph(camera: &Mat3F64) -> Image<u8, 1> {
                 .any(|(dx, dy)| is_black(x + dx * SPREAD, y + dy * SPREAD));
             *white += f64::from(u8::from(!ink)) / (SAMPLES * SAMPLES) as f64;
         }
-    }
+    });
     let at =
         |x: usize, y: usize| paper[y.min(SIZE.height - 1) * SIZE.width + x.min(SIZE.width - 1)];
     let pixels = (0..paper.len())
+        .into_par_iter()
         .map(|i| {
             let (x, y) = (i % SIZE.width, i / SIZE.width);
             let mut white = 0.0;

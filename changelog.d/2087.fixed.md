@@ -1,0 +1,1 @@
+In a process that uses several GPUs, the `kornia-tensor` operations and the CUDA color, Canny, CLAHE and histogram kernels of `kornia-imgproc` now compile once per GPU. Before, a second GPU got the kernel loaded on the first one, which is not valid there.

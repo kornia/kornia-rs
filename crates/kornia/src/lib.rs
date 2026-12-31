@@ -7,6 +7,15 @@ pub use kornia_3d as k3d;
 pub use kornia_3d::registration as icp;
 
 #[doc(inline)]
+pub use kornia_apriltag as apriltag;
+
+#[doc(inline)]
+pub use kornia_bow as bow;
+
+#[doc(inline)]
+pub use kornia_calib as calib;
+
+#[doc(inline)]
 pub use kornia_image as image;
 
 #[doc(inline)]

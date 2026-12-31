@@ -3,14 +3,48 @@
 
 use argh::FromArgs;
 use kornia_tensor::Tensor;
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Instant;
 
 use kornia::image::Image;
 use kornia::io::functional as F;
 
+use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
+
+/// Execution provider the ONNX Runtime session runs on.
+#[derive(Clone, Copy, Debug)]
+enum Device {
+    /// Default CPU execution provider.
+    Cpu,
+    /// CUDA execution provider; session creation fails if it cannot be registered.
+    Cuda,
+}
+
+impl FromStr for Device {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "cpu" => Ok(Self::Cpu),
+            "cuda" => Ok(Self::Cuda),
+            _ => Err(format!("unknown device `{s}`, expected one of: cpu, cuda")),
+        }
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cpu => f.write_str("cpu"),
+            Self::Cuda => f.write_str("cuda"),
+        }
+    }
+}
 
 /// Represents a detected object in an image.
 #[derive(Debug)]
@@ -43,6 +77,18 @@ struct Args {
     /// path to the ORT dylib
     #[argh(option)]
     ort_dylib_path: PathBuf,
+
+    /// execution provider to run on: cpu or cuda
+    #[argh(option, default = "Device::Cpu")]
+    device: Device,
+
+    /// number of timed inference runs
+    #[argh(option, default = "NonZeroUsize::MIN")]
+    num_iterations: NonZeroUsize,
+
+    /// number of untimed inference runs before the timed ones
+    #[argh(option, default = "1")]
+    warmup: usize,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,10 +104,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // read the onnx model
 
-    let mut model = Session::builder()?
+    let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(4)?
-        .commit_from_file(&args.onnx_model_path)?;
+        .with_intra_threads(4)?;
+
+    if let Device::Cuda = args.device {
+        // fail instead of silently falling back to the CPU provider
+        builder =
+            builder.with_execution_providers([ep::CUDA::default().build().error_on_failure()])?;
+    }
+
+    let mut model = builder.commit_from_file(&args.onnx_model_path)?;
+
+    println!("device: {}", args.device);
 
     // cast and scale the image to f32
     let mut image_hwc_f32 = Image::from_size_val(image.size(), 0.0f32)?;
@@ -104,18 +159,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("outputs_name: {outputs_names:?}");
 
-    let time = Instant::now();
+    // warm-up runs absorb the one-off allocation and graph setup cost
+    for _ in 0..args.warmup {
+        model.run(ort::inputs![
+            "input" => &ort_tensor,
+        ])?;
+    }
 
-    // run the model
-    let outputs = model.run(ort::inputs![
-        "input" => ort_tensor,
-    ])?;
+    // time only `model.run` and keep the output of the last run
+    let num_iterations = args.num_iterations.get();
+    let mut latencies_ms = Vec::with_capacity(num_iterations);
+    let mut last_output = None;
+    for i in 0..num_iterations {
+        let time = Instant::now();
+        let outputs = model.run(ort::inputs![
+            "input" => &ort_tensor,
+        ])?;
+        latencies_ms.push(time.elapsed().as_secs_f64() * 1000.0);
 
-    println!("time ms: {:?}", time.elapsed().as_secs_f32() * 1000.0);
+        if i + 1 == num_iterations {
+            let (out_shape, out_ort) = outputs["output"].try_extract_tensor::<f32>()?;
+            last_output = Some((out_shape.to_vec(), out_ort.to_vec()));
+        }
+    }
 
-    // get the outputs
+    print_latency_stats(args.device, args.warmup, &mut latencies_ms);
 
-    let (out_shape, out_ort) = outputs["output"].try_extract_tensor::<f32>()?;
+    let (out_shape, out_ort) = last_output.ok_or("the model was not run")?;
     println!("out_shape: {out_shape:?}");
 
     let out_tensor = Tensor::<f32, 3>::from_shape_vec(
@@ -124,7 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             out_shape[1] as usize,
             out_shape[2] as usize,
         ],
-        out_ort.to_vec(),
+        out_ort,
     )?;
 
     println!("out_tensor: {:?}", out_tensor.shape);
@@ -155,6 +225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut boxes_mins = Vec::new();
     let mut boxes_sizes = Vec::new();
     for detection in detections {
+        println!("{detection:?}");
         boxes_mins.push((detection.x, detection.y));
         boxes_sizes.push((detection.w, detection.h));
     }
@@ -177,4 +248,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     Ok(())
+}
+
+/// Prints mean, min, max and median of the timed runs in milliseconds.
+fn print_latency_stats(device: Device, warmup: usize, latencies_ms: &mut [f64]) {
+    latencies_ms.sort_by(f64::total_cmp);
+    let n = latencies_ms.len();
+    let mean = latencies_ms.iter().sum::<f64>() / n as f64;
+    let median = if n.is_multiple_of(2) {
+        (latencies_ms[n / 2 - 1] + latencies_ms[n / 2]) / 2.0
+    } else {
+        latencies_ms[n / 2]
+    };
+    println!(
+        "latency ms on {device} ({n} runs after {warmup} warm-up): mean {mean:.3}, min {:.3}, max {:.3}, median {median:.3}",
+        latencies_ms[0],
+        latencies_ms[n - 1],
+    );
 }

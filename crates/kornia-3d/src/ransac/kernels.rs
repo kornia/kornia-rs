@@ -255,6 +255,8 @@ impl RobustKernel for RobustKernelKind {
 
 #[cfg(test)]
 mod tests {
+    mod tukey;
+
     use super::*;
 
     /// At zero residual, every kernel weights 1 (or near 1 for asymptotic

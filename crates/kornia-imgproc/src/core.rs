@@ -84,14 +84,6 @@ pub fn std_mean(image: &Image<u8, 3>) -> ([f64; 3], [f64; 3]) {
 ///
 /// The output image after applying the mask.
 ///
-/// # Errors
-///
-/// The function does not change `dst` on error.
-///
-/// * [`ImageError::InvalidImageSize`] if the images differ in size.
-/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
-/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
-///
 /// # Example
 ///
 /// ```
@@ -186,15 +178,20 @@ pub fn bitwise_and<const C: usize>(
 /// Concatenates images from left to right into `dst`.
 ///
 /// Source widths may differ. Images with zero columns are skipped, and columns
-/// to the right of the last image keep their original values.
+/// to the right of the last image keep their original values. An empty list
+/// leaves the destination untouched.
+///
+/// With the `cuda` feature, all images must be on the host or share a CUDA
+/// context. Copies run asynchronously on the source streams. Synchronize the
+/// CUDA context before accessing unified memory from the CPU.
 ///
 /// # Errors
 ///
-/// The function does not change `dst` on error.
-///
-/// * [`ImageError::InvalidImageSize`] if the heights differ or `dst` is too narrow.
-/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
-/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
+/// Returns [`ImageError::InvalidImageSize`] if any source height differs from
+/// the destination height or the combined width exceeds the destination width.
+/// Mixing host and device images returns [`ImageError::MixedResidency`].
+/// Different CUDA devices return [`ImageError::DeviceMismatch`]. Incompatible
+/// contexts on one device, storage errors and driver failures return [`ImageError::Cuda`].
 ///
 /// # Example
 ///
@@ -233,7 +230,7 @@ pub fn hconcat<const C: usize>(
     dst: &mut Image<u8, C>,
 ) -> Result<(), ImageError> {
     // check that all images have the same height
-    let mut count_cols = 0;
+    let mut count_cols = 0usize;
     for img in src.iter() {
         if img.rows() != dst.rows() {
             return Err(ImageError::InvalidImageSize(
@@ -243,7 +240,9 @@ pub fn hconcat<const C: usize>(
                 dst.rows(),
             ));
         }
-        count_cols += img.cols();
+        count_cols = count_cols
+            .checked_add(img.cols())
+            .ok_or(ImageError::CastError)?;
     }
 
     if count_cols > dst.cols() {
@@ -255,11 +254,107 @@ pub fn hconcat<const C: usize>(
         ));
     }
 
-    for img in src.iter().filter(|img| img.cols() * C != 0) {
+    let dst_cols = kornia_tensor::tensor::checked_numel(&[dst.cols(), C])?;
+
+    #[cfg(feature = "cuda")]
+    {
+        use crate::cuda::dispatch::{
+            device_exec_for, device_slices, is_device, single_residency, untyped_device_err,
+            Residency,
+        };
+
+        // Check every source, even a zero-width one, before issuing the first copy.
+        let device = is_device(dst);
+        if src.iter().any(|&img| {
+            is_device(img) != device || (device && img.storage.backend() != dst.storage.backend())
+        }) {
+            return Err(ImageError::MixedResidency);
+        }
+        if !src.is_empty() && matches!(single_residency(dst)?, Residency::Device(_)) {
+            use cudarc::driver::{sys, DevicePtr, DevicePtrMut};
+
+            // Public tensor shapes can differ from the underlying allocation.
+            let check_len = |img: &Image<u8, C>, name: &str| {
+                let required = img.size().checked_len(C)?;
+                let slice = img.as_cudaslice().ok_or_else(|| untyped_device_err(name))?;
+                if slice.len() < required {
+                    return Err(ImageError::InvalidChannelShape(slice.len(), required));
+                }
+                Ok(())
+            };
+            check_len(dst, "destination")?;
+            let target = dst
+                .cuda_stream()
+                .ok_or_else(|| untyped_device_err("destination"))?;
+            for &img in &src {
+                check_len(img, "source")?;
+                let source = img
+                    .cuda_stream()
+                    .ok_or_else(|| untyped_device_err("source"))?;
+                if source.context().ordinal() != target.context().ordinal() {
+                    return Err(ImageError::DeviceMismatch);
+                }
+                // Even on one GPU, events cannot be recorded in a different context.
+                if source.context() != target.context() {
+                    return Err(ImageError::Cuda(
+                        "hconcat requires a shared CUDA context".into(),
+                    ));
+                }
+            }
+
+            let mut offset = 0;
+            for img in src {
+                let width = img.cols() * C;
+                if width == 0 || img.rows() == 0 {
+                    continue;
+                }
+                // Fence each source stream against the destination only when copying.
+                let stream = img
+                    .cuda_stream()
+                    .ok_or_else(|| untyped_device_err("source"))?;
+                let exec = device_exec_for(stream, &dst.0)?;
+                let (input, output) = device_slices!(img, dst);
+                exec.run(|stream| {
+                    stream
+                        .context()
+                        .bind_to_thread()
+                        .map_err(|e| ImageError::Cuda(e.to_string()))?;
+                    let (src_ptr, _read) = input.device_ptr(stream);
+                    let (dst_ptr, _write) = output.device_ptr_mut(stream);
+                    let copy = sys::CUDA_MEMCPY2D {
+                        srcXInBytes: 0,
+                        srcY: 0,
+                        srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        srcHost: std::ptr::null(),
+                        srcDevice: src_ptr,
+                        srcArray: std::ptr::null_mut(),
+                        srcPitch: width,
+                        dstXInBytes: offset,
+                        dstY: 0,
+                        dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        dstHost: std::ptr::null_mut(),
+                        dstDevice: dst_ptr,
+                        dstArray: std::ptr::null_mut(),
+                        dstPitch: dst_cols,
+                        WidthInBytes: width,
+                        Height: img.rows(),
+                    };
+                    // SAFETY: Both disjoint u8 buffers cover rows * pitch, checked
+                    // above. The checked width sum bounds offset + width by dstPitch.
+                    // The shared context is current and both stream guards live
+                    // through enqueue, ordering accesses to the two allocations.
+                    unsafe { sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) }
+                        .result()
+                        .map_err(|e| ImageError::Cuda(e.to_string()))
+                })?;
+                offset += width;
+            }
+            return Ok(());
+        }
+    }
+    for img in &src {
         check_host_pair(img, dst)?;
     }
-
-    let dst_cols = dst.cols() * C;
 
     // Copy each source image into the destination image. 16-row chunks so
     // rayon spawns O(cores) tasks, not O(rows) — concat is pure memcpy so
@@ -456,6 +551,150 @@ mod tests {
             Err(ImageError::InvalidImageSize(..))
         ));
         assert_eq!(dst.as_slice(), &[99, 99]);
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_empty_and_overwide_inputs_leave_destination_intact() -> Result<(), ImageError> {
+        let src = Image::<u8, 1>::from_size_val([2, 2].into(), 7)?;
+        let mut dst = Image::from_size_val([3, 2].into(), 99)?;
+        super::hconcat(vec![], &mut dst)?;
+        assert_eq!(dst.as_slice(), &[99; 6]);
+        assert!(matches!(
+            super::hconcat(vec![&src, &src], &mut dst),
+            Err(ImageError::InvalidImageSize(4, 2, 3, 2))
+        ));
+        assert_eq!(dst.as_slice(), &[99; 6]);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::hconcat;
+    use crate::cuda::color::test_utils::{default_stream, separate_context};
+    use cudarc::driver::CudaContext;
+    use kornia_image::{Image, ImageError};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Compare each byte, including the spare column at the end of every row.
+    fn check_rows<const C: usize>(right_width: usize) -> TestResult {
+        let stream = default_stream();
+        let other = stream.context().new_stream()?;
+        let left = Image::<u8, C>::new([2, 3].into(), (1..).take(6 * C).collect())?;
+        let right = Image::new(
+            [right_width, 3].into(),
+            (31..).take(right_width * 3 * C).collect(),
+        )?;
+        let mut expected = Image::from_size_val([3 + right_width, 3].into(), 99)?;
+        let mut dst = expected.to_cuda(&stream)?;
+        hconcat(vec![&left, &right], &mut expected)?;
+        let a = left.to_cuda(&stream)?;
+        let b = right.to_cuda(&other)?;
+        hconcat(vec![&a, &b], &mut dst)?;
+        assert_eq!(dst.to_host_owned()?.as_slice(), expected.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_rows_bit_exact() -> TestResult {
+        for width in [1, 2, 3] {
+            check_rows::<1>(width)?;
+            check_rows::<3>(width)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_empty_and_zero_width() -> TestResult {
+        let stream = default_stream();
+        let a = Image::<u8, 1>::new([2, 1].into(), vec![11, 12])?.to_cuda(&stream)?;
+        let b = Image::new([1, 1].into(), vec![21])?.to_cuda(&stream)?;
+        let c = Image::new([2, 1].into(), vec![31, 32])?.to_cuda(&stream)?;
+        let empty = Image::zeros_cuda([0, 1].into(), &stream)?;
+        let mut dst = Image::from_size_val([6, 1].into(), 99)?.to_cuda(&stream)?;
+        hconcat(vec![], &mut dst)?;
+        assert_eq!(dst.to_host_owned()?.as_slice(), &[99; 6]);
+        let host_empty = Image::new([0, 1].into(), vec![])?;
+        assert!(matches!(
+            hconcat(vec![&a, &host_empty], &mut dst),
+            Err(ImageError::MixedResidency)
+        ));
+        assert_eq!(dst.to_host_owned()?.as_slice(), &[99; 6]);
+        hconcat(vec![&a, &empty, &b, &c], &mut dst)?;
+        assert_eq!(dst.to_host_owned()?.as_slice(), &[11, 12, 21, 31, 32, 99]);
+        let mut zero = Image::zeros_cuda(empty.size(), &stream)?;
+        hconcat(vec![&empty], &mut zero)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_validates_all_inputs_before_copying() -> TestResult {
+        let stream = default_stream();
+        let host = Image::<u8, 1>::from_size_val([2, 2].into(), 7)?;
+        let src = host.to_cuda(&stream)?;
+        let mut cpu = Image::from_size_val([4, 2].into(), 99)?;
+        let mut dst = cpu.to_cuda(&stream)?;
+        let mut short = Image::zeros_cuda([1, 2].into(), &stream)?;
+        short.0.shape[1] = 2;
+        assert!(matches!(
+            hconcat(vec![&src, &short], &mut dst),
+            Err(ImageError::InvalidChannelShape(2, 4))
+        ));
+        let wrong = Image::zeros_cuda([1, 4].into(), &stream)?;
+        assert!(matches!(
+            hconcat(vec![&src, &wrong], &mut dst),
+            Err(ImageError::InvalidImageSize(1, 4, 4, 2))
+        ));
+        assert!(matches!(
+            hconcat(vec![&src, &src, &src], &mut dst),
+            Err(ImageError::InvalidImageSize(6, 2, 4, 2))
+        ));
+        assert!(matches!(
+            hconcat(vec![&src, &host], &mut dst),
+            Err(ImageError::MixedResidency)
+        ));
+        assert!(matches!(
+            hconcat(vec![&host, &src], &mut cpu),
+            Err(ImageError::MixedResidency)
+        ));
+        assert_eq!(cpu.as_slice(), &[99; 8]);
+        assert_eq!(dst.to_host_owned()?.as_slice(), cpu.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_rejects_another_context_before_copying() -> TestResult {
+        let stream = default_stream();
+        let other = separate_context().default_stream();
+        let a = Image::<u8, 1>::zeros_cuda([1, 1].into(), &stream)?;
+        let b = Image::zeros_cuda(a.size(), &other)?;
+        let mut dst = Image::from_size_val([2, 1].into(), 99)?.to_cuda(&stream)?;
+        assert!(matches!(
+            hconcat(vec![&a, &b], &mut dst),
+            Err(ImageError::Cuda(message)) if message.contains("context")
+        ));
+        assert_eq!(dst.to_host_owned()?.as_slice(), &[99, 99]);
+        Ok(())
+    }
+
+    #[test]
+    fn hconcat_rejects_another_device_when_available() -> TestResult {
+        let stream = default_stream();
+        if CudaContext::device_count()? < 2 {
+            eprintln!("hconcat device mismatch requires two CUDA devices");
+            return Ok(());
+        }
+        let other = CudaContext::new(1)?.default_stream();
+        let a = Image::<u8, 1>::zeros_cuda([1, 1].into(), &stream)?;
+        let b = Image::zeros_cuda(a.size(), &other)?;
+        let mut dst = Image::from_size_val([2, 1].into(), 99)?.to_cuda(&stream)?;
+        assert!(matches!(
+            hconcat(vec![&a, &b], &mut dst),
+            Err(ImageError::DeviceMismatch)
+        ));
+        assert_eq!(dst.to_host_owned()?.as_slice(), &[99, 99]);
         Ok(())
     }
 }

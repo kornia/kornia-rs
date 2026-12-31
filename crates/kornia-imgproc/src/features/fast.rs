@@ -1415,7 +1415,7 @@ mod tests {
 
     /// FAST-n from its definition: a corner has `n` adjacent ring pixels all
     /// brighter or all darker than the center by more than `threshold`.
-    fn reference_response(img: &Image<u8, 1>, x: usize, y: usize, threshold: i32, n: usize) -> f32 {
+    fn reference_responses(img: &Image<u8, 1>, x: usize, y: usize, threshold: i32) -> [f32; 16] {
         const RING: [(isize, isize); 16] = [
             (3, 0),
             (3, 1),
@@ -1439,21 +1439,26 @@ mod tests {
             i32::from(img.as_slice()[i as usize])
         };
         let diff = RING.map(|(dx, dy)| px(dx, dy) - px(0, 0));
-        // Smallest difference along the best arc.
-        let arc_score = (0..16)
-            .flat_map(|start| [1, -1].map(|sign| (start, sign)))
-            .map(|(start, sign)| (0..n).map(|i| sign * diff[(start + i) % 16]).min().unwrap())
-            .max()
-            .unwrap();
-        if arc_score <= threshold {
-            return 0.0;
+        // Extend each arc one pixel at a time. Its running minimum gives the
+        // score for each length without reading the same prefix again.
+        let mut scores = [i32::MIN; 16];
+        for start in 0..16 {
+            for sign in [1, -1] {
+                let mut weakest = i32::MAX;
+                for (i, best) in scores.iter_mut().enumerate() {
+                    weakest = weakest.min(sign * diff[(start + i) % 16]);
+                    *best = (*best).max(weakest);
+                }
+            }
         }
-        let raw = if n == 9 {
-            arc_score
-        } else {
-            diff.iter().map(|d| d.abs()).sum()
-        };
-        raw as f32 * (1.0 / 255.0)
+        let total: i32 = diff.iter().map(|d| d.abs()).sum();
+        std::array::from_fn(|i| {
+            if scores[i] <= threshold {
+                return 0.0;
+            }
+            let raw = if i + 1 == 9 { scores[i] } else { total };
+            raw as f32 * (1.0 / 255.0)
+        })
     }
 
     /// Every arc length gives the reference corners and score bits in every
@@ -1475,14 +1480,18 @@ mod tests {
             let img = Image::<u8, 1>::new([w, h].into(), data)?;
             let threshold = 20.0 / 255.0;
 
-            let mut counts = Vec::new();
-            for n in 1..=16 {
-                let mut want = vec![0f32; w * h];
-                for y in 3..h - 3 {
-                    for x in 3..w - 3 {
-                        want[y * w + x] = reference_response(&img, x, y, 20, n);
+            let mut responses: [Vec<f32>; 16] = std::array::from_fn(|_| vec![0.0; w * h]);
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let scores = reference_responses(&img, x, y, 20);
+                    for (response, score) in responses.iter_mut().zip(scores) {
+                        response[y * w + x] = score;
                     }
                 }
+            }
+            let mut counts = Vec::new();
+            for (i, want) in responses.into_iter().enumerate() {
+                let n = i + 1;
                 let mut detector = FastDetector::new(img.size(), threshold, n, 1)?;
                 assert!(
                     detector.compute_corner_response_u8(&img).as_slice() == want,

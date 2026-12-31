@@ -28,6 +28,7 @@ mod depth;
 #[cfg(feature = "cuda")]
 mod device;
 mod dispatch;
+mod distance_transform;
 mod dlpack;
 mod enhance;
 mod feature_match;
@@ -538,6 +539,10 @@ pub fn kornia_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     imgproc_mod.add_class::<sift::PyKeypoint>()?;
     imgproc_mod.add_function(wrap_pyfunction!(canny::canny, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(contours::find_contours, &imgproc_mod)?)?;
+    imgproc_mod.add_function(wrap_pyfunction!(
+        distance_transform::distance_transform,
+        &imgproc_mod
+    )?)?;
     imgproc_mod.add_function(wrap_pyfunction!(hough::hough_lines, &imgproc_mod)?)?;
     imgproc_mod.add_function(wrap_pyfunction!(
         ccl::connected_components_op,
