@@ -11,6 +11,7 @@ type Slot<T> = OnceLock<Result<T, String>>;
 
 /// Why a [`KernelCache`] has no kernel for a device.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum KernelCacheError {
     /// The driver could not count the devices. Not kept: the next call tries again.
     #[error("{0}")]

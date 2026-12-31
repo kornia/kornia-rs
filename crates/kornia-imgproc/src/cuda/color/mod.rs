@@ -212,9 +212,7 @@ pub(crate) type KernelSuiteCell = KernelCache<Vec<CudaKernel>>;
 pub(crate) fn kernel_cache_err(e: KernelCacheError) -> CudaColorError {
     match e {
         KernelCacheError::Init(e) => CudaColorError::Compile(e),
-        KernelCacheError::DeviceCount(_) | KernelCacheError::UnknownDevice(_) => {
-            CudaColorError::Cuda(e.to_string())
-        }
+        e => CudaColorError::Cuda(e.to_string()),
     }
 }
 
