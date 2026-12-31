@@ -81,6 +81,7 @@ struct Grid {
 }
 
 impl Grid {
+    /// Build the point grid and cache each level-0 template and initial guess.
     fn extract(frame: &LkFrame, [cols, rows]: [usize; 2]) -> Self {
         let size = frame.plane().size();
         // Keep the subpixel offsets and the multiply-then-divide order of the rig grid.
@@ -109,6 +110,7 @@ impl Grid {
         }
     }
 
+    /// Track one cached template into the next frame from its initial guess.
     fn track(&self, next: &LkFrame, index: usize) -> LkTrack {
         track_template(
             black_box(&self.templates[index]),
@@ -126,6 +128,7 @@ fn starts(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// Benchmark the 48-track rig workload, then vary image size and track count.
 fn bench_lk_window(c: &mut Criterion) {
     let [prev_img, next_img] = scene_pair([WIDTH, HEIGHT].into());
     let prev = LkFrame::new(&prev_img, WIN, 0).unwrap();
@@ -253,6 +256,7 @@ fn measure<T>(
     println!("{name}/{path}/{count} best-of-3: {best:.5} ms/frame, median: {median:.5} ms/frame");
 }
 
+/// Compare serial and Rayon tracking across four grids at each resolution.
 fn bench_scaling(c: &mut Criterion, params: &PyrLKParams) {
     for [width, height] in [[WIDTH, HEIGHT], [1920, 1080]] {
         let [a, b] = scene_pair([width, height].into());
@@ -288,6 +292,7 @@ fn bench_scaling(c: &mut Criterion, params: &PyrLKParams) {
 }
 
 #[cfg(feature = "cuda")]
+/// Check CPU parity before timing CUDA tracking with and without next-frame upload.
 fn bench_allocating_cuda(
     c: &mut Criterion,
     previous: &Image<u8, 1>,
