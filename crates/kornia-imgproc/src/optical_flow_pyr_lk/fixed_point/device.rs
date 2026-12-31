@@ -2,13 +2,15 @@
 
 use super::super::cuda_err;
 use super::{PyrLKParams, PyrLKResult, PyrLkU8Error, TermCriteria, WinShape};
-use crate::cuda::{dispatch::untyped_device_err, make_config, pyramid::REFLECT_101};
+use crate::cuda::{
+    color::KernelSuiteCell, dispatch::untyped_device_err, make_config, pyramid::REFLECT_101,
+};
 use crate::depth::cuda_host::MAX_LAUNCH_HEIGHT;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_oxide_kernels as oxide;
-use kornia_tensor::CudaKernel;
-use std::sync::{Arc, OnceLock};
+use kornia_tensor::{kernel_cache::KernelCacheError, CudaKernel};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct Level {
@@ -58,26 +60,17 @@ fn kernels(stream: &Arc<CudaStream>, nvrtc: bool) -> Result<[&'static CudaKernel
     {
         return Ok([level, scharr]);
     }
-    // CUDA functions belong to the device on which they were loaded.
-    use crate::cuda::color::KernelSuiteCell as Slot;
-    static SLOTS: OnceLock<Vec<Slot>> = OnceLock::new();
-    let slots = match SLOTS.get() {
-        Some(slots) => slots,
-        None => {
-            let n = CudaContext::device_count().map_err(cuda_err)?;
-            SLOTS.get_or_init(|| (0..n).map(|_| Slot::new()).collect())
-        }
-    };
+    static NVRTC: KernelSuiteCell = KernelSuiteCell::new();
     let ctx = stream.context();
-    let ks = slots
-        .get(ctx.ordinal())
-        .ok_or(ImageError::UnsupportedDevice)?
-        .get_or_init(|| {
+    let ks = NVRTC
+        .get_or_init(ctx, || {
             CudaKernel::compile_many(ctx, &format!("{REFLECT_101}{SRC}"), &NAMES)
                 .map_err(|e| e.to_string())
         })
-        .as_ref()
-        .map_err(cuda_err)?;
+        .map_err(|e| match e {
+            KernelCacheError::UnknownDevice(_) => ImageError::UnsupportedDevice,
+            e => cuda_err(e),
+        })?;
     Ok([&ks[0], &ks[1]])
 }
 

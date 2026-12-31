@@ -15,10 +15,10 @@
 //!   result is byte-identical regardless of sweep count.
 //! * `canny_finalize`: `dst = (map == 2) ? 255 : 0`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 super::define_cuda_error!(
     /// Error type for the CUDA Canny launchers.
@@ -255,11 +255,11 @@ extern "C" __global__ void canny_finalize(
 }
 "#;
 
-static SOBEL_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static NMS_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static HYST_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static FINAL_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static FILL_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+static SOBEL_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static NMS_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static HYST_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static FINAL_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static FILL_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
 
 /// Full device Canny: gradients + NMS + hysteresis relaunch loop +
 /// finalize. Byte-identical to the CPU `canny` (integer pipeline +
