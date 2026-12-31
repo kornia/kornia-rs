@@ -83,8 +83,8 @@ struct Problem<'a> {
 }
 
 impl Problem<'_> {
-    // The cost and normal equations must round the projection the same way.
-    // Otherwise they can disagree about whether a point is inside Tukey's cutoff.
+    /// Returns the pinhole reprojection residual in pixels.
+    /// Shared rounding keeps cost and normal equations consistent at Tukey's cutoff.
     fn residual(&self, pc: Vec3F64, uv: &Vec2F32) -> [f64; 2] {
         let iz = 1.0 / pc.z;
         [
