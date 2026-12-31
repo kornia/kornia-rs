@@ -14,7 +14,7 @@
 
 *   **Point Cloud I/O:** PLY read/write and PCD read support.
 *   **Geometric Transforms:** Apply rigid body transformations (rotation + translation) to point clouds.
-*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`) and `SE3F64` (`From<SE3F64>`/`to_se3`).
+*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`), `SE3F64` (`From<SE3F64>`/`to_se3`), and quaternion–translation pairs (`from_quat_translation`/`to_quat_translation`).
 *   **Lie Algebra Integration:** Built on `kornia-algebra` for robust SE(3) and SO(3) manipulations.
 *   **Registration:** Algorithms like Iterative Closest Point (ICP) for aligning point clouds.
 *   **Pose-Graph Optimization:** `pgo::pose_graph_optimize` solves SE(3) pose graphs in `f64` (analytic Jacobians, sparse Levenberg–Marquardt) and returns the cost before and after.
