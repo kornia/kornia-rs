@@ -912,7 +912,7 @@ impl OrbDetector {
             };
             let slot = octave - 1;
             if pyramid.get(slot).is_none_or(|level| level.size() != target) {
-                // A new level is in host memory, so the CPU makes it from the previous one.
+                // A new level is in host memory, so the resize must read the previous one there.
                 check_host(if slot == 0 { src } else { &pyramid[slot - 1] })?;
             }
             if slot == pyramid.len() {

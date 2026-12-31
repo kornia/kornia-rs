@@ -1,6 +1,5 @@
 //! An op that returns a `Result` rejects an image that the CPU cannot use.
 //! Add one row to each table for a new op, and one row for each extra operand.
-//! The optical flow tests are in `optical_flow_pyr_lk/device_tests.rs`.
 
 use crate::{
     canny::canny,
@@ -34,7 +33,10 @@ use crate::{
 #[cfg(not(feature = "cuda"))]
 use crate::{
     histogram::compute_histogram,
-    optical_flow_pyr_lk::{LkPyramidU8, PyrLkU8Error},
+    optical_flow_pyr_lk::{
+        build_lk_precomputed, build_lk_pyramid, calc_optical_flow_pyr_lk, LkPyramidU8, PyrLKError,
+        PyrLKParams, PyrLkU8Error,
+    },
 };
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_tensor::{MemoryDomain, Tensor};
@@ -333,6 +335,14 @@ fn rejects_device_image_without_writing() {
     #[cfg(not(feature = "cuda"))]
     assert_errors! { PyrLkU8Error::Image(ImageError::UnsupportedDevice),
         "LkPyramidU8" => LkPyramidU8::new(g, 3, 0, false),
+    }
+    #[cfg(not(feature = "cuda"))]
+    assert_errors! { PyrLKError::Image(ImageError::UnsupportedDevice),
+        "build_lk_pyramid" => build_lk_pyramid(f, 0),
+        "build_lk_precomputed prev" => build_lk_precomputed(f, hf, 0),
+        "build_lk_precomputed next" => build_lk_precomputed(hf, f, 0),
+        "calc_optical_flow_pyr_lk" =>
+            calc_optical_flow_pyr_lk(f, f, &[], None, &PyrLKParams::default()),
     }
     assert_errors! { LkWindowError::Image(ImageError::UnsupportedDevice),
         "LkFrame::new" => LkFrame::new(g, 3, 0),

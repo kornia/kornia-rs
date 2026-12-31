@@ -943,12 +943,10 @@ impl Preprocessor {
         if src.as_cudaslice().is_some() || dst.as_cudaslice().is_some() {
             return Err(PreprocessError::NotHostData);
         }
-        // `dst` is a tensor, so the image checks do not apply. The rules are the same.
-        let has_dst = !dst.storage.is_empty();
-        if check_host(src).is_err() || (has_dst && !dst.storage.domain().is_host_accessible()) {
+        if check_host(src).is_err() || !dst.storage.domain().is_host_accessible() {
             return Err(PreprocessError::NotHostData);
         }
-        if has_dst && dst.storage.is_readonly() {
+        if dst.storage.is_readonly() {
             return Err(ImageError::ReadOnlyDestination.into());
         }
 
