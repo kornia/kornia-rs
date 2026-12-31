@@ -41,7 +41,8 @@ impl RxSO3F32 {
 
     /// Create from scale and quaternion.
     ///
-    /// `rotation` may have any length except zero and is normalized, and
+    /// `rotation` must be a finite, non-zero quaternion whose squared length
+    /// neither underflows nor overflows in `f32`; it is normalized internally.
     /// `scale` must be positive.
     ///
     /// # Example
