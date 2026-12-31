@@ -911,6 +911,10 @@ impl OrbDetector {
                 break;
             };
             let slot = octave - 1;
+            if pyramid.get(slot).is_none_or(|level| level.size() != target) {
+                // A new level is in host memory, so the CPU makes it from the previous one.
+                check_host(if slot == 0 { src } else { &pyramid[slot - 1] })?;
+            }
             if slot == pyramid.len() {
                 pyramid.push(Image::from_size_val(target, 0u8)?);
             } else if pyramid[slot].size() != target {

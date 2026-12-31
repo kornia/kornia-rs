@@ -54,6 +54,7 @@
 mod segments;
 pub use segments::{hough_segments, HoughSegment, HoughSegmentParams};
 
+use crate::color::kernel_common::check_host;
 use crate::connected_components::next_nonzero;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
@@ -290,9 +291,7 @@ impl HoughLinesExecutor {
                 max_theta,
             });
         }
-        if !src.storage.domain().is_host_accessible() {
-            return Err(ImageError::UnsupportedDevice.into());
-        }
+        check_host(src)?;
         let (width, height) = (src.cols(), src.rows());
         if width == 0 || height == 0 {
             return Ok(());

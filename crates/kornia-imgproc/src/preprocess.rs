@@ -54,6 +54,7 @@ use cudarc::driver::CudaStream;
 use kornia_image::{Image, ImageError, ImageSize, InterpolationMode};
 use kornia_tensor::Tensor;
 
+use crate::color::kernel_common::check_host;
 use crate::resize::{
     resize_fast_u8_aa, resize_normalize_to_tensor_u8_to_f32_bilinear,
     resize_normalize_to_tensor_u8_to_f32_nearest, resize_normalize_to_tensor_u8_to_f32_separable,
@@ -942,11 +943,12 @@ impl Preprocessor {
         if src.as_cudaslice().is_some() || dst.as_cudaslice().is_some() {
             return Err(PreprocessError::NotHostData);
         }
-        if !src.storage.domain().is_host_accessible() || !dst.storage.domain().is_host_accessible()
-        {
+        // `dst` is a tensor, so the image checks do not apply. The rules are the same.
+        let has_dst = !dst.storage.is_empty();
+        if check_host(src).is_err() || (has_dst && !dst.storage.domain().is_host_accessible()) {
             return Err(PreprocessError::NotHostData);
         }
-        if dst.storage.is_readonly() {
+        if has_dst && dst.storage.is_readonly() {
             return Err(ImageError::ReadOnlyDestination.into());
         }
 

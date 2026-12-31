@@ -24,7 +24,8 @@
 //!   frame. Use [`Image::is_readonly`](kornia_image::Image::is_readonly) to find this
 //!   before the call.
 //!
-//! An image without pixels does not cause these errors, because there is nothing to access.
+//! The CPU kernels accept an image without pixels in all memory, because there is nothing to
+//! access. The optical flow functions are an exception: they reject it in device memory.
 //! A module with its own error type wraps the `ImageError` or has an equivalent variant.
 //!
 //! A function that does not return a `Result` panics instead, and

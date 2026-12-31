@@ -1,5 +1,6 @@
-//! Every op that returns a `Result` rejects an image that the CPU cannot use.
+//! An op that returns a `Result` rejects an image that the CPU cannot use.
 //! Add one row to each table for a new op, and one row for each extra operand.
+//! The optical flow tests are in `optical_flow_pyr_lk/device_tests.rs`.
 
 use crate::{
     canny::canny,
@@ -17,6 +18,7 @@ use crate::{
     filter::*,
     flip::{horizontal_flip, vertical_flip},
     histogram::equalize_hist,
+    hough::{hough_lines, hough_segments, HoughError, HoughSegmentParams},
     interpolation::*,
     metrics::{huber, l1_loss, mse, psnr},
     morphology::*,
@@ -52,6 +54,14 @@ const CONSTANT: PaddingMode = PaddingMode::Constant;
 const BILINEAR: InterpolationMode = InterpolationMode::Bilinear;
 const AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 const TRIANGLE: [(i64, i64); 3] = [(0, 0), (0, 7), (7, 0)];
+const SEGMENTS: HoughSegmentParams = HoughSegmentParams {
+    rho_step: 1.0,
+    theta_step: 0.1,
+    threshold: 1,
+    min_length: 1.0,
+    max_gap: 1,
+    seed: 1,
+};
 const PERSPECTIVE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// Borrows zero pixels as read-only host memory or as device memory.
@@ -250,6 +260,7 @@ fn rejects_device_image_without_writing() {
     let dst = &mut Image::<u8, 1>::from_size_val(SIZE, 7).unwrap();
     let dst_f = &mut Image::<f32, 1>::from_size_val(SIZE, 7.0).unwrap();
     let wide = &mut Image::<u8, 1>::from_size_val([16, 8].into(), 7).unwrap();
+    let levels = &mut Vec::new();
     let kernel = &Kernel::new(KernelShape::Box { size: 3 });
     let table = &RemapTable::from_maps(hf, hf, SIZE, RemapQuantisation::Q10Trunc).unwrap();
 
@@ -300,7 +311,7 @@ fn rejects_device_image_without_writing() {
         "OrbDetector::detect" => OrbDetector::new().detect(f),
         "OrbDetector::extract" => OrbDetector::new().extract(f, &[], &[], &[]),
         "OrbDetector::build_pyramid_u8_into" =>
-            OrbDetector::new().build_pyramid_u8_into(g, &mut Vec::new()),
+            OrbDetector::new().build_pyramid_u8_into(g, levels),
         "OrbDetector::detect_and_extract_u8" => OrbDetector::new().detect_and_extract_u8(g),
         "OrbDetector::detect_and_extract_u8_into" => OrbDetector::new()
             .detect_and_extract_u8_into(g, &mut OrbScratch::default(), &mut OrbFeatures::default()),
@@ -330,6 +341,10 @@ fn rejects_device_image_without_writing() {
     assert_errors! { ContoursError::Image(ImageError::UnsupportedDevice),
         "find_contours" =>
             find_contours(g, RetrievalMode::List, ContourApproximationMode::None),
+    }
+    assert_errors! { HoughError::Image(ImageError::UnsupportedDevice),
+        "hough_lines" => hough_lines(g, 1.0, 0.1, 1, 0.0, 3.0, &mut Vec::new()),
+        "hough_segments" => hough_segments(g, &SEGMENTS, &mut Vec::new()),
     }
     let preprocessor = PreprocessorBuilder::new().build().unwrap();
     let tensor = &mut Tensor::<f32, 4>::zeros([1, 3, 8, 8]);
@@ -362,6 +377,7 @@ fn rejects_device_image_without_writing() {
     assert!(dst.as_slice().iter().all(|&v| v == 7));
     assert!(dst_f.as_slice().iter().all(|&v| v == 7.0));
     assert!(wide.as_slice().iter().all(|&v| v == 7));
+    assert!(levels.is_empty());
 }
 
 #[test]
@@ -382,4 +398,11 @@ fn accepts_images_that_the_cpu_can_use() {
         ..NO_PADDING
     };
     assert!(spatial_padding(empty, &mut host(SIZE), fill, CONSTANT, [0]).is_ok());
+    assert!(build_pyramid(&borrowed::<f32, 1>([0, 8].into(), device), 0).is_ok());
+    assert!(hough_lines(empty, 1.0, 0.1, 1, 0.0, 3.0, &mut Vec::new()).is_ok());
+    assert!(hough_segments(empty, &SEGMENTS, &mut Vec::new()).is_ok());
+    let tensor = &mut Tensor::<f32, 4>::zeros([1, 3, 8, 8]);
+    let empty = &borrowed::<u8, 3>([0, 0].into(), device);
+    let preprocessor = PreprocessorBuilder::new().build().unwrap();
+    assert!(preprocessor.run(empty, tensor).is_ok());
 }

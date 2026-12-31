@@ -523,13 +523,13 @@ unsafe impl<T: Sync> Sync for TensorStorage<T> {}
 ///
 /// # Panics
 ///
-/// Panics if the storage is non-host-accessible. Device-to-device copy is not yet
-/// implemented; use an explicit transfer API when it becomes available.
+/// Panics if the storage is non-host-accessible and not empty. Device-to-device copy is
+/// not yet implemented; use an explicit transfer API when it becomes available.
 impl<T: Clone> Clone for TensorStorage<T> {
     fn clone(&self) -> Self {
         let domain = self.owner.domain();
         assert!(
-            domain.is_host_accessible(),
+            domain.is_host_accessible() || self.is_empty(),
             "clone called on device storage — device-to-device copy is not yet implemented"
         );
         Self::from_vec(self.as_slice().to_vec(), self.alloc.clone())
@@ -1115,6 +1115,7 @@ mod tests {
             assert!(s.is_readonly());
             assert!(s.as_slice().is_empty());
             assert!(s.as_mut_slice().is_empty());
+            assert!(s.clone().is_empty());
         }
     }
 

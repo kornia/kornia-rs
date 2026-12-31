@@ -1,6 +1,7 @@
 //! Progressive probabilistic Hough transform for finite line segments.
 
 use super::{edge_points, Grid, HoughError};
+use crate::color::kernel_common::check_host;
 use kornia_image::{Image, ImageError};
 use std::f64::consts::PI;
 
@@ -99,9 +100,7 @@ pub fn hough_segments(
     if !min_length.is_finite() || min_length < 0.0 {
         return Err(HoughError::InvalidLength(min_length));
     }
-    if !src.storage.domain().is_host_accessible() {
-        return Err(ImageError::UnsupportedDevice.into());
-    }
+    check_host(src)?;
     let (w, h) = (src.cols(), src.rows());
     if w == 0 || h == 0 {
         return Ok(());
