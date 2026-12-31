@@ -3,6 +3,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::{linalg, pose::Pose3d};
 use kornia_algebra::{QuatF64, Vec3F64};
 use std::hint::black_box;
+use std::time::Instant;
 
 // transform_points3d_col using faer with cols point by point
 fn transform_points3d_col(
@@ -174,15 +175,42 @@ fn bench_matmul33(c: &mut Criterion) {
     });
 }
 
+/// Report the fastest batch separately from Criterion's statistical estimate.
+fn bench_pose_conversion<T>(c: &mut Criterion, name: &str, convert: impl Fn() -> T) {
+    const ROUNDS: usize = 5;
+    const CALLS: usize = 10_000;
+
+    // Only time conversions that ran, respecting filters and --list.
+    let mut ran = false;
+    c.bench_function(name, |b| {
+        ran = true;
+        b.iter(&convert);
+    });
+    if !ran {
+        return;
+    }
+
+    let mut best_ns = f64::INFINITY;
+    for _ in 0..ROUNDS {
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            black_box(convert());
+        }
+        best_ns = best_ns.min(start.elapsed().as_secs_f64() * 1e9 / CALLS as f64);
+    }
+    println!("{name} best of {ROUNDS} rounds of {CALLS} calls: {best_ns:.2} ns/call");
+}
+
+/// Benchmark both directions of the quaternion and translation conversion.
 fn bench_pose_quat_translation(c: &mut Criterion) {
     let q = QuatF64::from_xyzw(0.3, -0.5, 0.2, 0.8);
     let t = Vec3F64::new(1.0, -2.0, 3.0);
-    let pose = Pose3d::from_quat_translation(q, t);
-    c.bench_function("pose3d/from_quat_translation", |b| {
-        b.iter(|| Pose3d::from_quat_translation(black_box(q), black_box(t)))
+    let pose = Pose3d::from_quat_translation(q, t).unwrap();
+    bench_pose_conversion(c, "pose3d/from_quat_translation", || {
+        Pose3d::from_quat_translation(black_box(q), black_box(t))
     });
-    c.bench_function("pose3d/to_quat_translation", |b| {
-        b.iter(|| black_box(&pose).to_quat_translation())
+    bench_pose_conversion(c, "pose3d/to_quat_translation", || {
+        black_box(&pose).to_quat_translation()
     });
 }
 
