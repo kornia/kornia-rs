@@ -121,10 +121,11 @@ fn check_size<T, U, const C1: usize, const C2: usize>(
 
 Call it at the top of every `*_impl` body and in `rgb_from_gray`. One definition eliminates copy-paste across every dtype impl.
 
-A CPU kernel also needs host-accessible images and a writable `dst`. After device dispatch and
-before the first write, call `check_host_args` (size and memory) or `check_host_pair` (memory only)
-from `color/kernel_common.rs`. Call `check_host` for each extra input and `check_host_dst` for each
-extra output. Then add a row for the op to `src/host_check_tests.rs`.
+A CPU kernel also needs host-accessible images and a writable `dst`. Call
+`check_host_pair(src, dst)?` from `color/kernel_common.rs` one time, after device dispatch and
+before the first write. Put the call in the public function, or in the dtype impl if the impl does
+the device dispatch. Call `check_host` for each extra input and `check_host_dst` for each extra
+output. Then add a row for the op to `src/host_check_tests.rs`.
 
 ### Naming convention
 

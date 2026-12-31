@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_host_args, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right RGB→HLS kernel for each pixel type.
 ///
@@ -23,14 +23,14 @@ pub trait RgbFromHls: sealed::Sealed + Sized {
 
 impl HlsFromRgb for f32 {
     fn hls_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::hls_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
 }
 impl RgbFromHls for f32 {
     fn rgb_from_hls_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgb_from_hls_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -38,7 +38,7 @@ impl RgbFromHls for f32 {
 
 impl HlsFromRgb for f64 {
     fn hls_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             let (h, l, sa) = hls_from_rgb_scalar_f64(s[0], s[1], s[2]);
             d[0] = h;
@@ -50,7 +50,7 @@ impl HlsFromRgb for f64 {
 }
 impl RgbFromHls for f64 {
     fn rgb_from_hls_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             let (r, g, b) = rgb_from_hls_scalar_f64(s[0], s[1], s[2]);
             d[0] = r;
@@ -151,6 +151,7 @@ pub fn hls_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: HlsFromRgb,
 {
+    check_host_pair(src, dst)?;
     T::hls_from_rgb_impl(src, dst)
 }
 
@@ -171,6 +172,7 @@ pub fn rgb_from_hls<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: RgbFromHls,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_hls_impl(src, dst)
 }
 

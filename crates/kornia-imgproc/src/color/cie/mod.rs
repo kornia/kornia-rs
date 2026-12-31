@@ -17,7 +17,7 @@ mod kernels;
 mod nonlinear;
 mod transfer;
 
-use crate::color::kernel_common::{check_host_args, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 // ===== trait + impl generation ======================================================
 //
@@ -34,7 +34,7 @@ macro_rules! cie_conv {
 
         impl $trait for f32 {
             fn $method(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-                check_host_args(src, dst)?;
+                check_size(src, dst)?;
                 $f32_kernel(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
                 Ok(())
             }
@@ -42,7 +42,7 @@ macro_rules! cie_conv {
 
         impl $trait for f64 {
             fn $method(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-                check_host_args(src, dst)?;
+                check_size(src, dst)?;
                 parallel::par_iter_rows(src, dst, |s, d| {
                     let (a, b, c) = $f64_oracle(s[0], s[1], s[2]);
                     d[0] = a;
@@ -58,6 +58,7 @@ macro_rules! cie_conv {
         where
             T: $trait,
         {
+            check_host_pair(src, dst)?;
             T::$method(src, dst)
         }
     };

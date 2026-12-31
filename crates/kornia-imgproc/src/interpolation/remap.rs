@@ -1,4 +1,4 @@
-use crate::color::kernel_common::{check_host, check_host_dst, check_host_pair};
+use crate::color::kernel_common::{check_host, check_host_pair};
 use crate::parallel;
 // Rayon's iterator traits; the serial build needs none of the stand-in's.
 #[cfg(feature = "rayon")]
@@ -90,17 +90,14 @@ pub fn remap<const C: usize>(
         }
     }
 
+    check_host_pair(src, dst)?;
+    check_host(map_x)?;
+    check_host(map_y)?;
+
     // Out-of-range (or NaN) source coordinates produce BORDER_CONSTANT = 0,
     // matching `remap_u8` and the CUDA remap kernels. The samplers are only
     // ever called with coordinates inside `[0, w) x [0, h)` — never for an
     // empty `src`, where no coordinate passes the range test.
-    // The sampler reads `src` only if both images have pixels.
-    if !src.storage.is_empty() && !dst.storage.is_empty() {
-        check_host(src)?;
-    }
-    check_host_dst(dst)?;
-    check_host(map_x)?;
-    check_host(map_y)?;
     let src_w_f = src.cols() as f32;
     let src_h_f = src.rows() as f32;
 

@@ -42,7 +42,20 @@ pub fn draw_line<const C: usize>(
         return Ok(());
     }
     check_host_dst(img)?;
+    draw_line_unchecked(img, p0, p1, color, thickness);
+    Ok(())
+}
 
+/// The drawing loop of [`draw_line`]. The caller checks that the CPU can write `img`.
+///
+/// It does not return a `Result`, because that makes the loop slower.
+fn draw_line_unchecked<const C: usize>(
+    img: &mut Image<u8, C>,
+    p0: (i64, i64),
+    p1: (i64, i64),
+    color: [u8; C],
+    thickness: usize,
+) {
     // Walk the line from the smaller x to the larger x, as OpenCV does, so that the
     // result is independent of the order of the endpoints (Bresenham's rounding of the
     // error term is not symmetric).
@@ -119,8 +132,6 @@ pub fn draw_line<const C: usize>(
             y0 += sy;
         }
     }
-
-    Ok(())
 }
 
 /// Draws a polygon on an image inplace.
@@ -142,9 +153,10 @@ pub fn draw_polygon<const C: usize>(
     color: [u8; C],
     thickness: usize,
 ) -> Result<(), ImageError> {
-    if points.len() < 3 {
+    if points.len() < 3 || thickness == 0 {
         return Ok(());
     }
+    check_host_dst(img)?;
 
     let num_points = points.len();
 
@@ -152,7 +164,7 @@ pub fn draw_polygon<const C: usize>(
         let start = points[i];
         // mod to close the polygon
         let end = points[(i + 1) % num_points];
-        draw_line(img, start, end, color, thickness)?;
+        draw_line_unchecked(img, start, end, color, thickness);
     }
 
     Ok(())

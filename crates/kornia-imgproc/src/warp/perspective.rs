@@ -1,6 +1,6 @@
 use super::common::{bilinear_sample_u8, nearest_sample_u8};
 use super::kernels::process_perspective_span;
-use crate::color::kernel_common::{check_host, check_host_dst, check_host_pair};
+use crate::color::kernel_common::check_host_pair;
 use crate::{
     interpolation::{validate_interpolation, InterpolationMode},
     parallel,
@@ -144,11 +144,7 @@ pub fn warp_perspective<const C: usize>(
     // inverse perspective matrix
     // TODO: allow later to skip the inverse calculation if user provides it
     let inv_m = inverse_perspective_matrix(m)?;
-    // The sampler reads `src` only if both images have pixels.
-    if !src.storage.is_empty() && !dst.storage.is_empty() {
-        check_host(src)?;
-    }
-    check_host_dst(dst)?;
+    check_host_pair(src, dst)?;
 
     // apply perspective transformation without pre-allocating coordinate maps
     // One monomorphic pixel loop per mode — see the note in `resize`.

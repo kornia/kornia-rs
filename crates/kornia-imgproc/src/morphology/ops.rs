@@ -1,26 +1,9 @@
 use super::box_u8::{self, Extremum};
 use super::kernels::Kernel;
-use crate::color::kernel_common::{check_host, check_host_dst};
+use crate::color::kernel_common::check_host_pair;
 use crate::padding::{spatial_padding, Padding2D, PaddingMode};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
-
-/// Check the arguments of a CPU pass: the sizes, then `src`, then `dst`.
-fn check_args<T, const C: usize>(src: &Image<T, C>, dst: &Image<T, C>) -> Result<(), ImageError> {
-    if src.size() != dst.size() {
-        return Err(ImageError::InvalidImageSize(
-            dst.width(),
-            dst.height(),
-            src.width(),
-            src.height(),
-        ));
-    }
-    // The padding step does not read an empty `src`.
-    if !src.storage.is_empty() {
-        check_host(src)?;
-    }
-    check_host_dst(dst)
-}
 
 /// Dilate an image using a [`Kernel`].
 ///
@@ -71,7 +54,15 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
-    check_args(src, dst)?;
+    if src.size() != dst.size() {
+        return Err(ImageError::InvalidImageSize(
+            dst.width(),
+            dst.height(),
+            src.width(),
+            src.height(),
+        ));
+    }
+    check_host_pair(src, dst)?;
 
     let width = src.width();
     let height = src.height();
@@ -178,7 +169,15 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
-    check_args(src, dst)?;
+    if src.size() != dst.size() {
+        return Err(ImageError::InvalidImageSize(
+            dst.width(),
+            dst.height(),
+            src.width(),
+            src.height(),
+        ));
+    }
+    check_host_pair(src, dst)?;
 
     let width = src.width();
     let height = src.height();
@@ -290,10 +289,7 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
-    // For an empty `src`, the padding error of the first pass comes first.
-    if !src.storage.is_empty() {
-        check_args(src, dst)?;
-    }
+    check_host_pair(src, dst)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     erode(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     dilate(&temp_img, dst, kernel, padding_mode, constant_value)?;
@@ -348,10 +344,7 @@ pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
-    // For an empty `src`, the padding error of the first pass comes first.
-    if !src.storage.is_empty() {
-        check_args(src, dst)?;
-    }
+    check_host_pair(src, dst)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     dilate(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     erode(&temp_img, dst, kernel, padding_mode, constant_value)?;

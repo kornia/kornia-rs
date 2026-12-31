@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
 
@@ -245,7 +246,7 @@ impl OrbDetector {
     }
 
     fn build_pyramid(&self, img: &Image<f32, 1>) -> Result<Vec<Image<f32, 1>>, ImageError> {
-        crate::color::kernel_common::check_host(img)?;
+        check_host(img)?;
         let img = Image::from_size_slice(img.size(), img.as_slice())?;
 
         let base = img.size();
@@ -644,11 +645,11 @@ impl OrbDetector {
         img: &Image<u8, 1>,
         trace: bool,
     ) -> Result<Vec<ProcessedOctaveU8>, ImageError> {
-        crate::color::kernel_common::check_host(img)?;
         use std::sync::{Arc, OnceLock};
 
         let features_per_level = self.features_per_level();
 
+        check_host(img)?;
         let level0 = Image::from_size_slice(img.size(), img.as_slice())?;
         let mut pyramid_arcs: Vec<Arc<Image<u8, 1>>> = Vec::with_capacity(self.n_scales);
         pyramid_arcs.push(Arc::new(level0));
@@ -910,17 +911,10 @@ impl OrbDetector {
                 break;
             };
             let slot = octave - 1;
-            if pyramid.get(slot).is_none_or(|level| level.size() != target) {
-                // The new level is in host memory. A reused level can be on the device of `src`.
-                if octave == 1 {
-                    crate::color::kernel_common::check_host(src)?;
-                }
-                let level = Image::from_size_val(target, 0u8)?;
-                if slot == pyramid.len() {
-                    pyramid.push(level);
-                } else {
-                    pyramid[slot] = level;
-                }
+            if slot == pyramid.len() {
+                pyramid.push(Image::from_size_val(target, 0u8)?);
+            } else if pyramid[slot].size() != target {
+                pyramid[slot] = Image::from_size_val(target, 0u8)?;
             }
             if octave == 1 {
                 resize_fast_u8(src, &mut pyramid[0], InterpolationMode::Bilinear)?;
@@ -1036,7 +1030,7 @@ impl OrbDetector {
             }
         }
         for level in levels {
-            crate::color::kernel_common::check_host(level)?;
+            check_host(level)?;
         }
         let per_octave = levels
             .par_iter()
@@ -1102,13 +1096,11 @@ impl OrbDetector {
     ) -> Result<(), ImageError> {
         let trace = *super::TRACE;
         let t0 = trace.then(std::time::Instant::now);
-        if self.n_scales != 0 {
-            crate::color::kernel_common::check_host(src)?;
-        }
         out.clear();
         if self.n_scales == 0 {
             return Ok(());
         }
+        check_host(src)?;
         let OrbScratch { levels, octave: ws } = scratch;
         self.features_per_level_into(&mut ws.features_per_level);
 

@@ -88,10 +88,9 @@ impl AdaptiveThresholdMean {
     /// # Errors
     ///
     /// * [`ImageError::InvalidImageSize`] if source and destination sizes differ.
-    /// * [`ImageError::UnsupportedDevice`] if a nonempty image is in device memory.
-    ///   With the `cuda` feature of this crate, also if an empty image is in device
-    ///   memory or if an image is in unified memory.
-    /// * [`ImageError::ReadOnlyDestination`] if `dst` is not empty and is read-only.
+    /// * [`ImageError::UnsupportedDevice`] if an image is in device memory, or, with
+    ///   the `cuda` feature, in unified memory.
+    /// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
     ///
     /// # Example
     ///
@@ -113,10 +112,7 @@ impl AdaptiveThresholdMean {
         if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
             return Err(ImageError::UnsupportedDevice);
         }
-        // The kernel does not read or write empty images.
-        if !dst.storage.is_empty() {
-            check_host_pair(src, dst)?;
-        }
+        check_host_pair(src, dst)?;
 
         // The clamp avoids overflow and changes no comparison with a `u8` mean.
         let offset = self.offset.clamp(-256, 256);

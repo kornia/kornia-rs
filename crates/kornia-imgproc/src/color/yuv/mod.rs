@@ -7,7 +7,9 @@ pub use kernels::{Packed422, Planar420};
 
 // ===== Family A: RGB ↔ YCbCr / YUV (planar 3-channel) ===============================
 
-use crate::color::kernel_common::{check_host, check_host_args, check_host_dst, sealed};
+use crate::color::kernel_common::{
+    check_host, check_host_dst, check_host_pair, check_size, sealed,
+};
 
 /// Compile-time dispatch to the right RGB↔{YCbCr,YUV} kernel for each pixel type.
 ///
@@ -36,7 +38,7 @@ impl YuvFamily for u8 {
         dst: &mut Image<u8, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::ycc_from_rgb_u8(
             src.as_slice(),
             dst.as_slice_mut(),
@@ -50,7 +52,7 @@ impl YuvFamily for u8 {
         dst: &mut Image<u8, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgb_from_ycc_u8(
             src.as_slice(),
             dst.as_slice_mut(),
@@ -67,7 +69,7 @@ impl YuvFamily for f32 {
         dst: &mut Image<f32, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::ycc_from_rgb_f32(
             src.as_slice(),
             dst.as_slice_mut(),
@@ -81,7 +83,7 @@ impl YuvFamily for f32 {
         dst: &mut Image<f32, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgb_from_ycc_f32(
             src.as_slice(),
             dst.as_slice_mut(),
@@ -98,7 +100,7 @@ impl YuvFamily for f64 {
         dst: &mut Image<f64, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         let (yr, yg, yb, kcr, kcb) = (0.299f64, 0.587, 0.114, 0.713, 0.564);
         crate::parallel::par_iter_rows(src, dst, |s, d| {
             let (r, g, b) = (s[0], s[1], s[2]);
@@ -124,7 +126,7 @@ impl YuvFamily for f64 {
         dst: &mut Image<f64, 3>,
         order: ChromaOrder,
     ) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         let (yr, yg, yb, kcr, kcb) = (0.299f64, 0.587, 0.114, 0.713, 0.564);
         crate::parallel::par_iter_rows(src, dst, |s, d| {
             let y = s[0];
@@ -151,6 +153,7 @@ pub fn ycbcr_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(),
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::ycc_from_rgb_impl(src, dst, ChromaOrder::YCrCb)
 }
 
@@ -160,6 +163,7 @@ pub fn rgb_from_ycbcr<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(),
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_ycc_impl(src, dst, ChromaOrder::YCrCb)
 }
 
@@ -170,6 +174,7 @@ pub fn yuv_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::ycc_from_rgb_impl(src, dst, ChromaOrder::YuvCbCr)
 }
 
@@ -179,6 +184,7 @@ pub fn rgb_from_yuv<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_ycc_impl(src, dst, ChromaOrder::YuvCbCr)
 }
 
@@ -380,8 +386,8 @@ pub fn convert_yuyv_to_rgb_u8(
             width * height * 2,
         ));
     }
-    check_host_dst(dst)?;
 
+    check_host_dst(dst)?;
     let rgb_data = dst.as_slice_mut();
     let rgb_row_len = width * 3;
     let yuyv_row_len = width * 2;

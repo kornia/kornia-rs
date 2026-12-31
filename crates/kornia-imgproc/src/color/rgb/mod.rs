@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_host_args, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right channel/alpha kernels for each pixel type.
 ///
@@ -27,17 +27,17 @@ pub trait ChannelOps: sealed::Sealed + Sized + Copy + Send + Sync {
 
 impl ChannelOps for u8 {
     fn bgr_from_rgb_impl(src: &Image<u8, 3>, dst: &mut Image<u8, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::bgr_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
     fn rgba_from_rgb_impl(src: &Image<u8, 3>, dst: &mut Image<u8, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgba_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
     fn bgra_from_rgb_impl(src: &Image<u8, 3>, dst: &mut Image<u8, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::bgra_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -45,17 +45,17 @@ impl ChannelOps for u8 {
 
 impl ChannelOps for f32 {
     fn bgr_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::bgr_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
     fn rgba_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgba_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
     fn bgra_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::bgra_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -63,7 +63,7 @@ impl ChannelOps for f32 {
 
 impl ChannelOps for f64 {
     fn bgr_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             d[0] = s[2];
             d[1] = s[1];
@@ -72,7 +72,7 @@ impl ChannelOps for f64 {
         Ok(())
     }
     fn rgba_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             d[0] = s[0];
             d[1] = s[1];
@@ -82,7 +82,7 @@ impl ChannelOps for f64 {
         Ok(())
     }
     fn bgra_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 4>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             d[0] = s[2];
             d[1] = s[1];
@@ -138,7 +138,7 @@ pub fn rgb_from_rgba(
             dst.rows(),
         ));
     }
-    crate::color::kernel_common::check_host_pair(src, dst)?;
+    check_host_pair(src, dst)?;
 
     if let Some(bg) = background {
         // alpha blend the background with the source image
@@ -199,7 +199,7 @@ pub fn rgb_from_bgra(
             dst.rows(),
         ));
     }
-    crate::color::kernel_common::check_host_pair(src, dst)?;
+    check_host_pair(src, dst)?;
 
     if let Some(bg) = background {
         // alpha blend the background with the source image
@@ -238,6 +238,7 @@ pub fn bgr_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::bgr_from_rgb_impl(src, dst)
 }
 
@@ -273,6 +274,7 @@ pub fn rgba_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 4>) -> Result<(), 
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::rgba_from_rgb_impl(src, dst)
 }
 
@@ -306,6 +308,7 @@ pub fn bgra_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 4>) -> Result<(), 
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::bgra_from_rgb_impl(src, dst)
 }
 

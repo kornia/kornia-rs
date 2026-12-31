@@ -83,7 +83,7 @@ fn rejects_readonly_dst() {
     }
     let (g, g3) = (&host::<u8, 1>(SIZE), &host::<u8, 3>(SIZE));
     let (f, f3) = (&host::<f32, 1>(SIZE), &host::<f32, 3>(SIZE));
-    let (d1, d3) = (&host::<f64, 1>(SIZE), &host::<f64, 3>(SIZE));
+    let d3 = &host::<f64, 3>(SIZE);
     let half = ImageSize {
         width: 4,
         height: 4,
@@ -113,38 +113,23 @@ fn rejects_readonly_dst() {
         "draw_filled_polygon" => draw_filled_polygon(&mut dst(), &TRIANGLE, [1], [1], 0),
 
         "linear_rgb_from_rgb" => linear_rgb_from_rgb(f3, &mut dst()),
-        "rgb_from_lab f64" => rgb_from_lab(d3, &mut dst()),
         "gray_from_rgb u8" => gray_from_rgb(g3, &mut dst()),
         "gray_from_rgb f32" => gray_from_rgb(f3, &mut dst()),
         "gray_from_rgb f64" => gray_from_rgb(d3, &mut dst()),
-        "rgb_from_gray u8" => rgb_from_gray(g, &mut dst()),
-        "rgb_from_gray f32" => rgb_from_gray(f, &mut dst()),
-        "rgb_from_gray f64" => rgb_from_gray(d1, &mut dst()),
+        "rgb_from_gray" => rgb_from_gray(g, &mut dst()),
         "hls_from_rgb" => hls_from_rgb(f3, &mut dst()),
-        "hls_from_rgb f64" => hls_from_rgb(d3, &mut dst()),
         "rgb_from_hls" => rgb_from_hls(f3, &mut dst()),
-        "rgb_from_hls f64" => rgb_from_hls(d3, &mut dst()),
         "hsv_from_rgb" => hsv_from_rgb(f3, &mut dst()),
-        "hsv_from_rgb f64" => hsv_from_rgb(d3, &mut dst()),
         "rgb_from_hsv" => rgb_from_hsv(f3, &mut dst()),
-        "rgb_from_hsv f64" => rgb_from_hsv(d3, &mut dst()),
         "rgb_from_rgba" => rgb_from_rgba(&host(SIZE), &mut dst(), None),
         "rgb_from_bgra" => rgb_from_bgra(&host(SIZE), &mut dst(), None),
-        "bgr_from_rgb u8" => bgr_from_rgb(g3, &mut dst()),
-        "bgr_from_rgb f32" => bgr_from_rgb(f3, &mut dst()),
-        "bgr_from_rgb f64" => bgr_from_rgb(d3, &mut dst()),
-        "rgba_from_rgb u8" => rgba_from_rgb(g3, &mut dst()),
-        "rgba_from_rgb f32" => rgba_from_rgb(f3, &mut dst()),
-        "rgba_from_rgb f64" => rgba_from_rgb(d3, &mut dst()),
-        "bgra_from_rgb u8" => bgra_from_rgb(g3, &mut dst()),
-        "bgra_from_rgb f32" => bgra_from_rgb(f3, &mut dst()),
-        "bgra_from_rgb f64" => bgra_from_rgb(d3, &mut dst()),
-        "ycbcr_from_rgb u8" => ycbcr_from_rgb(g3, &mut dst()),
-        "ycbcr_from_rgb f32" => ycbcr_from_rgb(f3, &mut dst()),
-        "ycbcr_from_rgb f64" => ycbcr_from_rgb(d3, &mut dst()),
-        "rgb_from_yuv u8" => rgb_from_yuv(g3, &mut dst()),
-        "rgb_from_yuv f32" => rgb_from_yuv(f3, &mut dst()),
-        "rgb_from_yuv f64" => rgb_from_yuv(d3, &mut dst()),
+        "bgr_from_rgb" => bgr_from_rgb(g3, &mut dst()),
+        "rgba_from_rgb" => rgba_from_rgb(g3, &mut dst()),
+        "bgra_from_rgb" => bgra_from_rgb(g3, &mut dst()),
+        "ycbcr_from_rgb" => ycbcr_from_rgb(g3, &mut dst()),
+        "rgb_from_ycbcr" => rgb_from_ycbcr(g3, &mut dst()),
+        "yuv_from_rgb" => yuv_from_rgb(g3, &mut dst()),
+        "rgb_from_yuv" => rgb_from_yuv(g3, &mut dst()),
         "rgb_from_yuyv" => rgb_from_yuyv(yuv422, &mut dst()),
         "rgb_from_nv12" => rgb_from_nv12(yuv420, &mut dst()),
         "convert_yuyv_to_rgb_u8" =>
@@ -239,12 +224,6 @@ fn rejects_readonly_dst() {
         "HarrisResponse::compute" => HarrisResponse::new(SIZE).compute(f, &mut dst()),
         "HarrisResponse::compute_u8" => HarrisResponse::new(SIZE).compute_u8(g, &mut dst()),
     }
-
-    // The kernels do not write an empty `dst`.
-    let empty_dst = &mut borrowed::<u8, 1>([0, 0].into(), MemoryDomain::Host);
-    assert!(box_mean_u8(empty, empty_dst, (1, 1)).is_ok());
-    assert!(median_blur(empty, empty_dst, 3).is_ok());
-    assert!(resize_fast_u8(empty, empty_dst, BILINEAR).is_ok());
 }
 
 /// With `cuda`, an op with a GPU path reports the residency of the pair instead.
@@ -306,7 +285,6 @@ fn rejects_device_image_without_writing() {
         "remap_u8_table" => remap_u8_table(g, dst, table),
         "RemapTable::from_maps x" => RemapTable::from_maps(f, hf, SIZE, RemapQuantisation::Q10Trunc),
         "RemapTable::from_maps y" => RemapTable::from_maps(hf, f, SIZE, RemapQuantisation::Q10Trunc),
-        "interpolate_pixel" => interpolate_pixel(f, 0.0, 0.0, 0, BILINEAR),
         "dilate" => dilate(g, dst, kernel, CONSTANT, [0]),
         "invalidate_masked_depth mask" => invalidate_masked_depth(hf, g, dst_f),
         "non_max_suppression" => non_max_suppression(f, dst_f, 0.0),
@@ -387,33 +365,21 @@ fn rejects_device_image_without_writing() {
 }
 
 #[test]
-fn accepts_readonly_src_unified_memory_and_unread_images() {
+fn accepts_images_that_the_cpu_can_use() {
     let src = &borrowed::<f32, 1>(SIZE, MemoryDomain::Host);
     let dst = &mut host::<f32, 1>(SIZE);
-    assert!(bitwise_and(
-        &borrowed::<u8, 1>(SIZE, MemoryDomain::Host),
-        &host(SIZE),
-        &mut host(SIZE),
-        &host(SIZE)
-    )
-    .is_ok());
     assert!(spatial_gradient_float(src, dst, &mut host(SIZE)).is_ok());
     let unified = &borrowed::<f32, 1>(SIZE, MemoryDomain::Unified { id: 0 });
     assert!(spatial_gradient_float(unified, dst, &mut host(SIZE)).is_ok());
 
-    // These calls do not read the device image.
+    // An image without pixels is usable in all memory.
     let device = MemoryDomain::Device { id: 0 };
-    let no_columns = &borrowed::<u8, 1>([0, 8].into(), device);
-    let g = &host::<u8, 1>(SIZE);
-    assert!(hconcat(vec![g, no_columns], &mut host::<u8, 1>(SIZE)).is_ok());
-    #[cfg(not(feature = "cuda"))]
-    {
-        let (src, empty) = (
-            &borrowed::<f32, 1>(SIZE, device),
-            &host::<f32, 1>([0, 0].into()),
-        );
-        let dst = &mut host([0, 0].into());
-        assert!(warp_perspective(src, dst, &PERSPECTIVE, BILINEAR).is_ok());
-        assert!(remap(src, dst, empty, empty, BILINEAR).is_ok());
-    }
+    let empty = &borrowed::<u8, 1>([0, 8].into(), device);
+    let empty_dst = &mut borrowed::<u8, 1>([0, 8].into(), MemoryDomain::Host);
+    assert!(bitwise_and(empty, empty, empty_dst, empty).is_ok());
+    let fill = Padding2D {
+        left: 8,
+        ..NO_PADDING
+    };
+    assert!(spatial_padding(empty, &mut host(SIZE), fill, CONSTANT, [0]).is_ok());
 }

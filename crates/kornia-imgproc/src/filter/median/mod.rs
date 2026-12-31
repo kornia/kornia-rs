@@ -312,10 +312,7 @@ impl MedianBlur for u8 {
         crate::try_device!(src, dst, |stream| cuda_adapters::median_blur_cuda(
             src, dst, ksize, stream
         ));
-        // `median_blur_u8` does not read or write an empty image.
-        if src.cols() != 0 && src.rows() != 0 {
-            check_host_pair(src, dst)?;
-        }
+        check_host_pair(src, dst)?;
         median_blur_u8(src, dst, ksize);
         Ok(())
     }

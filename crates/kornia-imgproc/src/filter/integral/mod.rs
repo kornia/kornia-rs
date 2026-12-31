@@ -63,10 +63,6 @@ pub fn integral_image_f32<const C: usize>(
         Ok(())
     });
 
-    // Without a row element there is nothing to read or write.
-    if src.cols() * C == 0 {
-        return Ok(());
-    }
     check_host_pair(src, dst)?;
     kernels::integral_image_two_pass(src, dst);
     Ok(())
@@ -139,10 +135,6 @@ pub fn integral_image_u8<const C: usize>(
         Ok(())
     });
 
-    // Without a row element there is nothing to read or write.
-    if src.cols() * C == 0 {
-        return Ok(());
-    }
     check_host_pair(src, dst)?;
     kernels::integral_image_two_pass(src, dst);
     Ok(())

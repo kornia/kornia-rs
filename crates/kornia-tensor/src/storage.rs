@@ -86,10 +86,10 @@ impl<T> TensorStorage<T> {
         self.owner.domain()
     }
 
-    /// Returns `true` if the storage is read-only.
+    /// Returns `true` if the storage was created with a read-only resource.
     ///
-    /// [`as_mut_slice`](Self::as_mut_slice) and [`as_mut_ptr`](Self::as_mut_ptr)
-    /// panic on read-only storage.
+    /// [`as_mut_ptr`](Self::as_mut_ptr) panics on such a storage, and
+    /// [`as_mut_slice`](Self::as_mut_slice) panics if it is also not empty.
     #[inline]
     pub fn is_readonly(&self) -> bool {
         self.owner.is_readonly()
@@ -118,18 +118,18 @@ impl<T> TensorStorage<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the storage is non-host-accessible (i.e. `MemoryDomain::Device`).
-    /// Use explicit host-device transfer APIs to access device data.
+    /// Panics if the storage is non-host-accessible (i.e. `MemoryDomain::Device`) and
+    /// not empty. Use explicit host-device transfer APIs to access device data.
     pub fn as_slice(&self) -> &[T] {
         let domain = self.owner.domain();
         assert!(
-            domain.is_host_accessible(),
+            domain.is_host_accessible() || self.is_empty(),
             "as_slice on non-host-accessible memory (domain={:?})",
             domain
         );
-        // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes of host-accessible
-        // memory (storage invariant, domain checked above); `num_elements()` elements
-        // of `T` fit in those bytes.
+        // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes (storage invariant).
+        // The assert ensures that the host can access these bytes or that there are none.
+        // `num_elements()` elements of `T` fit in them.
         unsafe { core::slice::from_raw_parts(self.as_ptr(), self.num_elements()) }
     }
 
@@ -137,25 +137,25 @@ impl<T> TensorStorage<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the storage is non-host-accessible (i.e. `MemoryDomain::Device`).
-    /// Also panics if the storage was created with a read-only resource (e.g. via
+    /// Panics if the storage is not empty and is non-host-accessible (i.e.
+    /// `MemoryDomain::Device`) or was created with a read-only resource (e.g. via
     /// [`from_borrowed_readonly`](Self::from_borrowed_readonly)).
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         let domain = self.owner.domain();
         assert!(
-            domain.is_host_accessible(),
+            domain.is_host_accessible() || self.is_empty(),
             "as_mut_slice on non-host-accessible memory (domain={:?})",
             domain
         );
         assert!(
-            !self.owner.is_readonly(),
+            !self.owner.is_readonly() || self.is_empty(),
             "as_mut_slice on read-only memory"
         );
         let n = self.num_elements();
-        // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes of writable,
-        // host-accessible memory (storage invariant, domain/readonly checked above);
+        // SAFETY: `ptr` is non-null, aligned and valid for `len` bytes (storage invariant).
+        // The asserts ensure that the host can write these bytes or that there are none.
         // `&mut self` guarantees exclusive access.
-        unsafe { core::slice::from_raw_parts_mut(self.as_mut_ptr(), n) }
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), n) }
     }
 
     /// Returns the number of bytes in this storage.
@@ -1096,6 +1096,26 @@ mod tests {
             )
         };
         let _ = s.as_mut_slice(); // must panic: read-only memory
+    }
+
+    /// An empty storage has no memory to access, so its slices are valid in every domain.
+    #[test]
+    fn empty_storage_gives_empty_slices() {
+        for domain in [MemoryDomain::Host, MemoryDomain::Device { id: 0 }] {
+            // SAFETY: the pointer is aligned and not null, and the length is zero.
+            let mut s = unsafe {
+                TensorStorage::<f32>::from_borrowed_readonly(
+                    NonNull::dangling().as_ptr(),
+                    0,
+                    host_alloc(),
+                    domain,
+                    Arc::new(()),
+                )
+            };
+            assert!(s.is_readonly());
+            assert!(s.as_slice().is_empty());
+            assert!(s.as_mut_slice().is_empty());
+        }
     }
 
     #[test]

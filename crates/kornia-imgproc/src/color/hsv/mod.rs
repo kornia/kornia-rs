@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_host_args, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right RGB→HSV kernel for each pixel type.
 ///
@@ -23,14 +23,14 @@ pub trait RgbFromHsv: sealed::Sealed + Sized {
 
 impl HsvFromRgb for f32 {
     fn hsv_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::hsv_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
 }
 impl RgbFromHsv for f32 {
     fn rgb_from_hsv_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         kernels::rgb_from_hsv_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -38,7 +38,7 @@ impl RgbFromHsv for f32 {
 
 impl HsvFromRgb for f64 {
     fn hsv_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             let (h, sa, v) = hsv_from_rgb_scalar_f64(s[0], s[1], s[2]);
             d[0] = h;
@@ -50,7 +50,7 @@ impl HsvFromRgb for f64 {
 }
 impl RgbFromHsv for f64 {
     fn rgb_from_hsv_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 3>) -> Result<(), ImageError> {
-        check_host_args(src, dst)?;
+        check_size(src, dst)?;
         parallel::par_iter_rows(src, dst, |s, d| {
             let (r, g, b) = rgb_from_hsv_scalar_f64(s[0], s[1], s[2]);
             d[0] = r;
@@ -129,6 +129,7 @@ pub fn hsv_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: HsvFromRgb,
 {
+    check_host_pair(src, dst)?;
     T::hsv_from_rgb_impl(src, dst)
 }
 
@@ -149,6 +150,7 @@ pub fn rgb_from_hsv<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: RgbFromHsv,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_hsv_impl(src, dst)
 }
 

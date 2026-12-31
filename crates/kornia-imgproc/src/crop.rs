@@ -163,12 +163,6 @@ fn copy_row<T: Copy>(src_row: &[T], dst_row: &mut [T]) {
 /// * `x` - The x-coordinate of the top-left corner of the region to crop.
 /// * `y` - The y-coordinate of the top-left corner of the region to crop.
 ///
-/// # Errors
-///
-/// * [`ImageError::PixelIndexOutOfBounds`] if the region is not fully inside `src`.
-/// * [`ImageError::UnsupportedDevice`] if an image is in device memory.
-/// * [`ImageError::ReadOnlyDestination`] if `dst` is read-only.
-///
 /// # Examples
 ///
 /// ```rust

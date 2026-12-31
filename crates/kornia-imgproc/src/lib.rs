@@ -12,8 +12,9 @@
 //!
 //! # Image memory
 //!
-//! The CPU kernels need images in host-accessible memory and a writable destination.
-//! A function that returns a `Result` checks this before it writes a destination image:
+//! The CPU kernels need images in host-accessible memory and a writable destination. If
+//! an image does not have this, a function that returns a `Result` gives one of these
+//! errors, in addition to the errors in its own documentation:
 //!
 //! - [`ImageError::UnsupportedDevice`](kornia_image::ImageError::UnsupportedDevice): the
 //!   function has no GPU kernel for an image in device memory, or the build does not
@@ -23,8 +24,12 @@
 //!   frame. Use [`Image::is_readonly`](kornia_image::Image::is_readonly) to find this
 //!   before the call.
 //!
+//! An image without pixels does not cause these errors, because there is nothing to access.
 //! A module with its own error type wraps the `ImageError` or has an equivalent variant.
-//! A function that does not return a `Result` panics instead. Its documentation says so.
+//!
+//! A function that does not return a `Result` panics instead, and
+//! [`interpolate_pixel`](interpolation::interpolate_pixel) also panics. The documentation
+//! of these functions says so.
 
 // New in Rust 1.98; moving to `as_chunks` is a separate change.
 #![allow(clippy::chunks_exact_to_as_chunks)]

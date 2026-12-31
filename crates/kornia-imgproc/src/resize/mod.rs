@@ -406,9 +406,8 @@ pub fn resize_fast_u8_aa<const C: usize>(
         return Ok(());
     }
 
-    let path = resize_u8_path(C, interpolation, src_w, src_h, dst_w, dst_h)?;
     check_host_pair(src, dst)?;
-    match path {
+    match resize_u8_path(C, interpolation, src_w, src_h, dst_w, dst_h)? {
         ResizeU8Path::PyrDown2xRgb => {
             pyramid::pyrdown_2x_rgb_u8(src.as_slice(), dst.as_slice_mut(), src_w, src_h);
         }
