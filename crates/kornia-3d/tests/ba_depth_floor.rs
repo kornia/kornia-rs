@@ -99,3 +99,61 @@ fn reprojection_floor_keeps_legacy_cost_at_median_depth_two() {
     assert_eq!(dense.final_cost.to_bits(), 0.25_f32.to_bits());
     assert_eq!(schur.final_cost.to_bits(), 0.125_f32.to_bits());
 }
+
+fn dense_cost_with_zero_depth_outlier(depth: f64, poses: &[Pose3d], max_iterations: usize) -> f32 {
+    let camera = PinholeCamera {
+        fx: 500.0,
+        fy: 500.0,
+        ..PinholeCamera::IDENTITY
+    };
+    let points = [
+        Vec3F64::new(0.01 * depth, 0.0, depth),
+        Vec3F64::new(0.0, 0.0, depth),
+        Vec3F64::new(1.0, 0.0, 0.0),
+    ];
+    let mut obs = Vec::new();
+    for (pose_idx, pose) in poses.iter().enumerate() {
+        let pixel = camera
+            .project_to_pixel(&pose.transform_point(&points[1]), 0.0)
+            .unwrap();
+        obs.extend([0, 1, 2].map(|point_idx| BaObservation {
+            pose_idx,
+            point_idx,
+            pixel: [pixel.x as f32, pixel.y as f32],
+            fixed_pose: true,
+            ..Default::default()
+        }));
+    }
+    let params = BaParams {
+        max_iterations,
+        ..Default::default()
+    };
+    bundle_adjust(poses, &points, &obs, &camera, &params)
+        .unwrap()
+        .final_cost
+}
+
+#[test]
+fn dense_initial_cost_is_finite_with_zero_depth_outlier() {
+    let cost = dense_cost_with_zero_depth_outlier(1e-20, &[Pose3d::IDENTITY], 0);
+    assert!(cost.is_finite(), "initial cost {cost:e}");
+}
+
+#[test]
+fn dense_normal_equations_reduce_cost_with_zero_depth_outlier() {
+    // A second fixed view constrains the free points along the first camera's rays.
+    let depth = 1e-6;
+    let poses = [
+        Pose3d::IDENTITY,
+        Pose3d::new(
+            Mat3F64::IDENTITY,
+            Vec3F64::new(-0.1 * depth, 0.0, 0.5 * depth),
+        ),
+    ];
+    let initial = dense_cost_with_zero_depth_outlier(depth, &poses, 0);
+    let final_cost = dense_cost_with_zero_depth_outlier(depth, &poses, 10);
+    assert!(
+        initial.is_finite() && final_cost.is_finite() && final_cost < 0.99 * initial,
+        "cost {initial:e} -> {final_cost:e}"
+    );
+}

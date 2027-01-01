@@ -557,9 +557,11 @@ pub(crate) fn reprojection_floor<'a>(
     } else {
         *upper
     };
-    // sqrt(f32::MIN_POSITIVE) = 2^-63 keeps (1 / z)^2 at most 2^126 in both Jacobians.
+    // Squaring a depth Jacobian in JᵀJ introduces 1/z⁴. At 2^-24 this is at most
+    // 2^96, leaving headroom for focal lengths and off-axis coordinates in f32.
+    const MIN_FLOOR: f32 = f32::EPSILON / 2.0;
     let floor = LEGACY_FLOOR * median.min(1.0);
-    floor.max(f64::from(f32::MIN_POSITIVE.sqrt())) as f32
+    floor.max(f64::from(MIN_FLOOR)) as f32
 }
 
 /// Raises magnitudes below the positive floor `min_z` to `min_z`, preserving
@@ -617,11 +619,8 @@ impl ReprojFactor {
 
     /// Project a world point through an SE3 pose, returning `(u, v, z_cam)`.
     ///
-    /// Clamps the effective z to ±min_z so cheirality violations (z ≤ 0) and
-    /// near-zero depths don't blow up the analytical Jacobian's 1/z and 1/z²
-    /// terms. The robust loss attached to the factor saturates the inflated
-    /// residual that results, so bad observations have bounded influence on
-    /// the linear solve rather than aborting it.
+    /// The signed floor bounds the inverse depth used by both projection and
+    /// the analytical Jacobian, including for points behind the camera.
     fn project(
         &self,
         pose_params: &[f32],
@@ -653,7 +652,7 @@ impl ReprojFactor {
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
 
-        // Clamp z to match the forward projection (keeps Jacobian finite).
+        // Clamp z to match the forward projection.
         let z = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z;
         let inv_z2 = inv_z * inv_z;
@@ -834,10 +833,7 @@ impl Factor for ReprojFactor {
                 }
             };
 
-        // Cheirality (z ≤ 0) is no longer an abort. The robust loss attached
-        // to this factor saturates the residual for bad projections, while
-        // clamping z to the solve floor keeps the analytical Jacobian finite so
-        // the linear solve stays well-conditioned (no NaN/Inf from 1/z).
+        // Score points behind the camera with the same signed floor as the Jacobian.
         let (u, v, _z) = self.project(pose_params, point_params)?;
         let residual = vec![u - self.obs_u, v - self.obs_v];
 
@@ -947,10 +943,11 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
 ///
 /// Poses and landmarks are recentered on a scene reference point in `f64`
 /// before the `f32` solve. Results use the original world frame.
-/// Reprojection preserves the sign of depth and floors its magnitude at `1e-3`
-/// times the median finite positive initial camera-space depth of scored observations.
-/// The multiplier is capped at one and defaults to one without such observations.
-/// The floor is at least `2^-63` so its squared reciprocal stays finite in `f32`.
+/// Reprojection preserves the sign of depth and uses one floor on its magnitude
+/// per solve. The floor is `1e-3` times the median finite positive initial camera-space
+/// depth of scored observations, clamped to `[2^-24, 1e-3]`. It defaults to `1e-3`
+/// without such observations. The lower limit reduces overflow risk in the normal
+/// equations but clamps even valid depths below `2^-24` in very small scenes.
 ///
 /// Observations with `fixed_pose = true` hold the referenced pose constant.
 pub fn bundle_adjust(
@@ -1120,18 +1117,24 @@ mod tests {
     }
 
     #[test]
-    fn reprojection_floor_keeps_the_squared_reciprocal_finite() {
-        // Without a lower bound, the first floor rounds to zero in f32 and the
-        // second is representable but its squared reciprocal overflows.
+    fn reprojection_floor_keeps_outlier_normal_products_finite() {
+        let camera = PinholeCamera {
+            fx: 500.0,
+            fy: 500.0,
+            ..PinholeCamera::IDENTITY
+        };
         let obs = [BaObservation::default()];
-        let floors = [1e-50, 1e-20].map(|z| {
-            let points = [Vec3F64::new(0.0, 0.0, z)];
-            reprojection_floor(&[Pose3d::IDENTITY], &points, obs.iter())
-        });
-        assert_eq!(floors, [2.0_f32.powi(-63); 2]);
-        for floor in floors {
-            let inv_z = 1.0 / floor;
-            assert!((inv_z * inv_z).is_finite());
+        for depth in [1e-6, 1e-20, 1e-50] {
+            let points = [Vec3F64::new(0.0, 0.0, depth)];
+            let floor = reprojection_floor(&[Pose3d::IDENTITY], &points, obs.iter());
+            let mut factor = ReprojFactor::new([0.0; 2], &camera, floor);
+            factor.fixed_pose = Some(SE3F32::IDENTITY.to_params());
+            let result = factor.linearize(&[&[1.0, 0.0, 0.0]], true).unwrap();
+            // The z diagonal of JᵀJ squares both rows of the 2×3 point Jacobian.
+            let j = result.jacobian.unwrap();
+            let zz = j[2] * j[2] + j[5] * j[5];
+            assert!(zz.is_finite(), "depth {depth:e}, JᵀJ[2,2] {zz:e}");
+            assert_eq!(floor, 2.0_f32.powi(-24));
         }
     }
 
