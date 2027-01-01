@@ -724,7 +724,8 @@ pub enum CudaError {
 /// its owning `CudaModule` alive).
 ///
 /// Construct via [`CudaKernel::compile`], then launch via
-/// [`CudaKernel::launch_builder`].
+/// [`CudaKernel::launch_builder`]. A clone is a handle to the same loaded function.
+#[derive(Clone)]
 pub struct CudaKernel {
     /// The loaded kernel. `CudaFunction` internally holds an `Arc<CudaModule>`,
     /// so the module stays alive as long as this kernel exists — no separate

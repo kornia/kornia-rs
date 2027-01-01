@@ -23,6 +23,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.101, 0.445, 0.532 | not recorded | 0.97, 1.00, 1.00 median (unlocked) |
 | `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 0.921, 1.155, 1.413 | not recorded | 0.98, 0.97, 0.96 min (unlocked) |
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.504, 0.649, 0.785 | not recorded | 0.99, 0.99, 1.02 median (unlocked) |
+| `hamming_nearest_two` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.478 (4096 x 4096 descriptors, whole call) | 9.59 (the same, 4 threads) | new op, no kernel on main |
 
 ## System
 
@@ -473,3 +474,26 @@ Valid span and Q16 coordinate of the CPU path, once per row in shared memory, th
   | 4 | 0.1699 / 0.1731 | 0.7711 / 0.7853 |
 
 - **Not measured:** Jetson Orin and other libraries.
+
+## `hamming_nearest_two`
+
+The nearest and the second nearest of a set of 32-byte descriptors for each one of another set, by
+Hamming distance. One warp per descriptor: each lane scans every 32nd candidate, then five shuffles
+merge the lanes. New op: the NVRTC fallback is new too.
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 62 registers, 0 bytes stack, 0 spills.
+- **Whole calls of `HammingMatcher::match_descriptors`** (2026-12-29, RTX 4050 Laptop, WSL2, driver
+  clocks) against `match_descriptors` on an i7-13620H: `bench_hamming_match`, wall clock, both sets
+  of the given size and on the GPU, cross-check and ratio test on, median of three runs. The last
+  columns split the call, timed with a `synchronize` after the kernels; ms:
+
+  | Descriptors | CPU, 1 / 4 threads | GPU, whole call | Kernels | Download | Filters (CPU) |
+  |---:|---:|---:|---:|---:|---:|
+  | 512 | 0.626 / 0.335 | 0.075 | 0.037 | 0.027 | 0.002 |
+  | 1024 | 2.36 / 0.744 | 0.100 | 0.056 | 0.028 | 0.004 |
+  | 4096 | 37.5 / 9.59 | 0.478 | 0.402 | 0.074 | 0.013 |
+  | 16384 | not measured | 6.44 | 6.10 | 0.252 | 0.158 |
+- **One thread per descriptor** instead of one warp took 5.8 times as long with 1024 descriptors
+  and 2.0 times with 4096 (kernel time): it kept too few threads busy.
+- **OpenCV 5.1.0** (`BFMatcher`, cross-check, same mutual pairs) on the same CPU, 1 / 4 threads:
+  2.73 / 0.71, 10.5 / 2.70 and 167 / 41.7 ms. Not measured: Jetson Orin.

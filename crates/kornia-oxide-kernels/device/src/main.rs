@@ -8,6 +8,7 @@
 mod color;
 mod enhance;
 mod flip;
+mod hamming;
 mod lk;
 mod lk_track;
 mod tsdf;
