@@ -61,7 +61,7 @@ import sys
 import cv2
 import numpy as np
 
-from correctness_helpers import ramp, report
+from correctness_helpers import check_bins, ramp, report
 
 RESIZE_BIN = "./target/release/examples/dump_cuda_resize"
 WARP_BIN   = "./target/release/examples/dump_cuda_warp_affine"
@@ -266,22 +266,13 @@ def check_morphology() -> bool:
 # Main
 # ---------------------------------------------------------------------------
 
-def check_bins() -> bool:
-    ok = True
-    for path in (RESIZE_BIN, WARP_BIN, MORPH_BIN):
-        try:
-            subprocess.run([path, "--help"], capture_output=True)
-        except FileNotFoundError:
-            print(f"Binary not found: {path}")
-            print("Build with: cargo build --features cuda --release "
-                "--example dump_cuda_resize --example dump_cuda_warp_affine "
-                "--example dump_cuda_morphology")
-            ok = False
-    return ok
-
-
 if __name__ == "__main__":
-    if not check_bins():
+    if not check_bins(
+        [RESIZE_BIN, WARP_BIN, MORPH_BIN],
+        "cargo build --features cuda --release "
+        "--example dump_cuda_resize --example dump_cuda_warp_affine "
+        "--example dump_cuda_morphology",
+    ):
         sys.exit(1)
 
     r_ok = check_resize()
