@@ -49,6 +49,10 @@ const MAX_ITERS: usize = 100;
 ///
 /// This function is infallible.
 ///
+/// # Panics
+///
+/// If the image is in device memory.
+///
 /// # Example
 ///
 /// ```rust

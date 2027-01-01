@@ -1,6 +1,7 @@
 use kornia_image::{Image, ImageError};
 
 use super::sum_terms;
+use crate::color::kernel_common::check_host;
 
 /// Compute the L1 loss between two images.
 ///
@@ -69,6 +70,8 @@ pub fn l1_loss<const C: usize>(
         ));
     }
 
+    check_host(image1)?;
+    check_host(image2)?;
     let l1 = sum_terms(image1.as_slice(), image2.as_slice(), |a, b| (a - b).abs());
 
     Ok((l1 / image1.numel() as f64) as f32)

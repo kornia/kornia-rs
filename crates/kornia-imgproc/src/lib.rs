@@ -9,6 +9,28 @@
 //!   still run on the GPU.
 //! - `metal` (Apple targets): run `color::gray_from_rgb` on Metal-backed `u8` images
 //!   and bilinear `warp::warp_affine` on Metal-backed 3-channel `f32` images.
+//!
+//! # Image memory
+//!
+//! The CPU kernels need images in host-accessible memory and a writable destination. If
+//! an image does not have this, a function that returns a `Result` gives one of these
+//! errors, in addition to the errors in its own documentation:
+//!
+//! - [`ImageError::UnsupportedDevice`](kornia_image::ImageError::UnsupportedDevice): the
+//!   function has no GPU kernel for an image in device memory, or the build does not
+//!   have the GPU feature. Copy the image to the host first.
+//! - [`ImageError::ReadOnlyDestination`](kornia_image::ImageError::ReadOnlyDestination):
+//!   the destination borrows read-only memory, for example an Arrow buffer or a camera
+//!   frame. Use [`Image::is_readonly`](kornia_image::Image::is_readonly) to find this
+//!   before the call.
+//!
+//! This memory check accepts an image without pixels, because there is nothing to access.
+//! A function can still reject such an image, or panic, for a different reason.
+//! A module with its own error type wraps the `ImageError` or has an equivalent variant.
+//!
+//! A function that does not return a `Result` panics instead, and
+//! [`interpolate_pixel`](interpolation::interpolate_pixel) also panics. The documentation
+//! of these functions says so.
 
 // New in Rust 1.98; moving to `as_chunks` is a separate change.
 #![allow(clippy::chunks_exact_to_as_chunks)]
@@ -116,6 +138,9 @@ pub mod parallel;
 pub mod simd;
 
 mod scratch;
+
+#[cfg(test)]
+mod host_check_tests;
 
 /// image processing metrics module.
 pub mod metrics;

@@ -1,5 +1,6 @@
 use super::box_u8::{self, Extremum};
 use super::kernels::Kernel;
+use crate::color::kernel_common::check_host_pair;
 use crate::padding::{spatial_padding, Padding2D, PaddingMode};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
@@ -61,6 +62,7 @@ pub fn dilate<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
             src.height(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let width = src.width();
     let height = src.height();
@@ -175,6 +177,7 @@ pub fn erode<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
             src.height(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let width = src.width();
     let height = src.height();
@@ -286,6 +289,7 @@ pub fn open<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
+    check_host_pair(src, dst)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     erode(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     dilate(&temp_img, dst, kernel, padding_mode, constant_value)?;
@@ -340,6 +344,7 @@ pub fn close<T: Copy + Default + Send + Sync + Ord + 'static, const C: usize>(
         );
     }
 
+    check_host_pair(src, dst)?;
     let mut temp_img = Image::from_size_val(src.size(), T::default())?;
     dilate(src, &mut temp_img, kernel, padding_mode, constant_value)?;
     erode(&temp_img, dst, kernel, padding_mode, constant_value)?;

@@ -16,7 +16,7 @@ mod kernels;
 
 use kornia_image::{Image, ImageError};
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 use crate::parallel::prelude::*;
 
 /// Compare-exchange: after the call `*a <= *b`.
@@ -312,6 +312,7 @@ impl MedianBlur for u8 {
         crate::try_device!(src, dst, |stream| cuda_adapters::median_blur_cuda(
             src, dst, ksize, stream
         ));
+        check_host_pair(src, dst)?;
         median_blur_u8(src, dst, ksize);
         Ok(())
     }
@@ -330,6 +331,7 @@ macro_rules! impl_median_blur {
                 crate::try_device!(src, dst, |stream| cuda_adapters::median_blur_cuda(
                     src, dst, ksize, stream
                 ));
+                check_host_pair(src, dst)?;
                 let (w, h) = (src.cols(), src.rows());
                 $kernel(src.as_slice(), dst.as_slice_mut(), w, h, ksize);
                 Ok(())

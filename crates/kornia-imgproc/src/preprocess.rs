@@ -54,6 +54,7 @@ use cudarc::driver::CudaStream;
 use kornia_image::{Image, ImageError, ImageSize, InterpolationMode};
 use kornia_tensor::Tensor;
 
+use crate::color::kernel_common::check_host;
 use crate::resize::{
     resize_fast_u8_aa, resize_normalize_to_tensor_u8_to_f32_bilinear,
     resize_normalize_to_tensor_u8_to_f32_nearest, resize_normalize_to_tensor_u8_to_f32_separable,
@@ -883,7 +884,8 @@ impl Preprocessor {
     /// [`PreprocessError::UnsupportedChannels`] if `C` is not 3 or 4;
     /// [`PreprocessError::NotDeviceImage`] / [`PreprocessError::NotDeviceTensor`] if a
     /// CUDA preprocessor gets host operands; [`PreprocessError::NotHostData`] if a CPU
-    /// preprocessor gets device operands; [`PreprocessError::Cuda`] on a launch failure.
+    /// preprocessor gets device operands; [`PreprocessError::Image`] if a CPU preprocessor
+    /// gets a read-only `dst`; [`PreprocessError::Cuda`] on a launch failure.
     pub fn run<const C: usize>(
         &self,
         src: &Image<u8, C>,
@@ -940,6 +942,12 @@ impl Preprocessor {
         #[cfg(feature = "cuda")]
         if src.as_cudaslice().is_some() || dst.as_cudaslice().is_some() {
             return Err(PreprocessError::NotHostData);
+        }
+        if check_host(src).is_err() || !dst.storage.domain().is_host_accessible() {
+            return Err(PreprocessError::NotHostData);
+        }
+        if dst.storage.is_readonly() {
+            return Err(ImageError::ReadOnlyDestination.into());
         }
 
         let (dst_h, dst_w) = (dst.shape[2], dst.shape[3]);

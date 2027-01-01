@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host_pair;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -19,7 +20,9 @@ use crate::parallel::{par_row_chunks, par_row_chunks_mut};
 /// # Errors
 ///
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
-/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`.
+/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`, or if an
+///   image is in device memory and the `cuda` feature is off.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is in host memory and read-only.
 /// * [`ImageError::MixedResidency`] if only one of two `u8` images is in host
 ///   memory, and [`ImageError::DeviceMismatch`] if they are on different GPUs.
 /// * [`ImageError::UnsupportedChannelCount`] if two `u8` images on a GPU do not
@@ -68,6 +71,7 @@ where
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
         return crate::cuda::flip::flip_device(src, dst, crate::cuda::flip::Flip::Horizontal);
     }
+    check_host_pair(src, dst)?;
 
     {
         use std::any::TypeId;
@@ -300,8 +304,10 @@ fn hflip_rgb_u8_neon(src: &[u8], dst: &mut [u8], cols: usize) {
 /// # Errors
 ///
 /// * [`ImageError::InvalidImageSize`] if `src` and `dst` differ in size.
-/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`. Copy it to
-///   the host first.
+/// * [`ImageError::UnsupportedDevice`] if an image on a GPU is not `u8`, or if an
+///   image is in device memory and the `cuda` feature is off. Copy it to the host
+///   first.
+/// * [`ImageError::ReadOnlyDestination`] if `dst` is in host memory and read-only.
 /// * [`ImageError::MixedResidency`] if only one of two `u8` images is in host
 ///   memory, and [`ImageError::DeviceMismatch`] if they are on different GPUs.
 /// * [`ImageError::Cuda`] if images on a GPU have more than 2,097,120 rows or
@@ -349,6 +355,7 @@ where
     if crate::cuda::dispatch::is_device(src) || crate::cuda::dispatch::is_device(dst) {
         return crate::cuda::flip::flip_device(src, dst, crate::cuda::flip::Flip::Vertical);
     }
+    check_host_pair(src, dst)?;
 
     let row_len = src.cols() * C;
     let rows = src.rows();

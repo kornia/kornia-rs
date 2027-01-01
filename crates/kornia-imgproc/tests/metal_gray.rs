@@ -137,10 +137,13 @@ fn rejects_foreign_context_even_for_empty_images() -> Result<(), Box<dyn Error>>
 }
 
 #[test]
-#[should_panic(expected = "as_slice on non-host-accessible memory")]
-fn unsupported_f32_cannot_read_metal_pixels_on_cpu() {
-    let ctx = MetalContext::system_default().unwrap();
-    let src = Image::<f32, 3>::zeros_metal(SIZE, &ctx).unwrap();
-    let mut dst = Image::<f32, 1>::zeros_metal(SIZE, &ctx).unwrap();
-    gray_from_rgb(&src, &mut dst).unwrap();
+fn unsupported_f32_cannot_read_metal_pixels_on_cpu() -> Result<(), Box<dyn Error>> {
+    let ctx = MetalContext::system_default()?;
+    let src = Image::<f32, 3>::zeros_metal(SIZE, &ctx)?;
+    let mut dst = Image::<f32, 1>::zeros_metal(SIZE, &ctx)?;
+    assert!(matches!(
+        gray_from_rgb(&src, &mut dst),
+        Err(ImageError::UnsupportedDevice)
+    ));
+    Ok(())
 }

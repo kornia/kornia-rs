@@ -176,6 +176,7 @@ pub fn canny(
             stream
         ));
     }
+    crate::color::kernel_common::check_host_pair(src, dst)?;
 
     // Gradients.
     let mut dx = vec![0i16; w * h];

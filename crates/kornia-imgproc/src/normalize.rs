@@ -1,5 +1,6 @@
 use num_traits::Float;
 
+use crate::color::kernel_common::{check_host, check_host_pair};
 use kornia_image::{Image, ImageError};
 
 use crate::parallel;
@@ -70,6 +71,7 @@ where
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     parallel::par_iter_rows(src, dst, |src_pixel, dst_pixel| {
         src_pixel
@@ -123,6 +125,7 @@ pub fn find_min_max<T, const C: usize>(image: &Image<T, C>) -> Result<(T, T), Im
 where
     T: Clone + Copy + PartialOrd,
 {
+    check_host(image)?;
     // get the first element in the image
     let first_element = match image.as_slice().iter().next() {
         Some(x) => x,
@@ -233,6 +236,7 @@ where
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let (min_val, max_val) = find_min_max(src)?;
 

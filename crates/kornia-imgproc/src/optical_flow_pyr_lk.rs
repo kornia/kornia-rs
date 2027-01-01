@@ -1882,6 +1882,7 @@ pub fn build_lk_precomputed(
             next_height: next_img.height(),
         });
     }
+    // Not `check_host`: it accepts an empty image, and the pyramid code panics for one.
     if !prev_img.storage.domain().is_host_accessible()
         || !next_img.storage.domain().is_host_accessible()
     {
@@ -2057,6 +2058,7 @@ fn flow_on_levels(
 
     for level in 0..expected_levels {
         // Callers can also construct PyrLKPrecomputed directly.
+        // This rejects empty device levels too, as `build_lk_precomputed` does.
         if [levels.prev, levels.next, levels.grad_x, levels.grad_y]
             .iter()
             .any(|planes| !planes[level].storage.domain().is_host_accessible())

@@ -54,6 +54,7 @@ pub(crate) fn gradient_magnitude_f32<const C: usize, const K: usize>(
     if rows == 0 || stride == 0 {
         return Ok(());
     }
+    crate::color::kernel_common::check_host_pair(src, dst)?;
     let src = src.as_slice();
     par_row_chunks_mut(dst.as_slice_mut(), stride, ROWS_PER_TASK)
         .enumerate()

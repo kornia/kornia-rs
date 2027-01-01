@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host_pair;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -209,6 +210,7 @@ where
     if dst.cols() == 0 || dst.rows() == 0 {
         return Ok(());
     }
+    check_host_pair(src, dst)?;
     let dst_cols = dst.cols();
     let src_cols = src.cols();
     let row_bytes = dst_cols * C * std::mem::size_of::<T>();

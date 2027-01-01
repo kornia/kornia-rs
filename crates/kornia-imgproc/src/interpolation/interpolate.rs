@@ -38,6 +38,11 @@ pub fn validate_interpolation(interpolation: InterpolationMode) -> Result<(), Im
 ///
 /// Returns [`ImageError::ChannelIndexOutOfBounds`] if `c >= C`, and
 /// [`ImageError::InvalidImageSize`] if the image is empty.
+///
+/// # Panics
+///
+/// If the image is in device memory. Callers run this function for each pixel, so it
+/// does not check the memory. Check `image.storage.domain()` one time before the loop.
 pub fn interpolate_pixel<const C: usize>(
     image: &Image<f32, C>,
     u: f32,

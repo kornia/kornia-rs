@@ -92,6 +92,7 @@ pub fn find_contours(
             ContoursError::NbdOverflow => PyOverflowError::new_err(
                 "find_contours: too many borders for 16-bit border numbers (maximum 32767)",
             ),
+            err => PyValueError::new_err(err.to_string()),
         })?;
 
     let mut contours = Vec::with_capacity(result.contours.len());

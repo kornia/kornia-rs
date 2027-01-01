@@ -278,6 +278,8 @@ where
         }
     }
 
+    crate::color::kernel_common::check_host_pair(src, dst)?;
+
     let filter = SeparableFilter::new(kernel_x, kernel_y);
     filter.apply(src, dst)
 }

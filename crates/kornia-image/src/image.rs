@@ -688,6 +688,14 @@ impl<T, const C: usize> Image<T, C> {
         Ok(channels)
     }
 
+    /// Returns `true` if the image borrows read-only memory.
+    ///
+    /// Such an image can be an operation's source, but not its destination.
+    /// Clone it to get a writable image.
+    pub fn is_readonly(&self) -> bool {
+        self.storage.is_readonly()
+    }
+
     /// Get the size of the image in pixels.
     pub fn size(&self) -> ImageSize {
         ImageSize {

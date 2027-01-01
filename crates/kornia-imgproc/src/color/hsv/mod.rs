@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right RGB→HSV kernel for each pixel type.
 ///
@@ -129,6 +129,7 @@ pub fn hsv_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: HsvFromRgb,
 {
+    check_host_pair(src, dst)?;
     T::hsv_from_rgb_impl(src, dst)
 }
 
@@ -149,6 +150,7 @@ pub fn rgb_from_hsv<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: RgbFromHsv,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_hsv_impl(src, dst)
 }
 

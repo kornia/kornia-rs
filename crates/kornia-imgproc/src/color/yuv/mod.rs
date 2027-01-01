@@ -7,7 +7,9 @@ pub use kernels::{Packed422, Planar420};
 
 // ===== Family A: RGB ↔ YCbCr / YUV (planar 3-channel) ===============================
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{
+    check_host, check_host_dst, check_host_pair, check_size, sealed,
+};
 
 /// Compile-time dispatch to the right RGB↔{YCbCr,YUV} kernel for each pixel type.
 ///
@@ -151,6 +153,7 @@ pub fn ycbcr_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(),
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::ycc_from_rgb_impl(src, dst, ChromaOrder::YCrCb)
 }
 
@@ -160,6 +163,7 @@ pub fn rgb_from_ycbcr<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(),
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_ycc_impl(src, dst, ChromaOrder::YCrCb)
 }
 
@@ -170,6 +174,7 @@ pub fn yuv_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::ycc_from_rgb_impl(src, dst, ChromaOrder::YuvCbCr)
 }
 
@@ -179,6 +184,7 @@ pub fn rgb_from_yuv<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: YuvFamily,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_ycc_impl(src, dst, ChromaOrder::YuvCbCr)
 }
 
@@ -200,7 +206,7 @@ fn check_dst_size(
             expected_src,
         ));
     }
-    Ok(())
+    check_host_dst(dst)
 }
 
 /// 4:2:0 decoders process 2×2 luma blocks; odd dimensions would leave the last
@@ -306,6 +312,7 @@ pub fn yuyv_from_rgb(src: &Image<u8, 3>, dst: &mut [u8]) -> Result<(), ImageErro
     if w % 2 != 0 || dst.len() != w * h * 2 {
         return Err(ImageError::InvalidImageSize(dst.len(), w, h, w * h * 2));
     }
+    check_host(src)?;
     kernels::yuyv_from_rgb(src.as_slice(), dst, w, h);
     Ok(())
 }
@@ -321,6 +328,7 @@ pub fn nv12_from_rgb(src: &Image<u8, 3>, dst: &mut [u8]) -> Result<(), ImageErro
     if w % 2 != 0 || h % 2 != 0 || dst.len() != w * h * 3 / 2 {
         return Err(ImageError::InvalidImageSize(dst.len(), w, h, w * h * 3 / 2));
     }
+    check_host(src)?;
     let (y, uv) = dst.split_at_mut(w * h);
     kernels::nv12_from_rgb(src.as_slice(), y, uv, w, h);
     Ok(())
@@ -379,6 +387,7 @@ pub fn convert_yuyv_to_rgb_u8(
         ));
     }
 
+    check_host_dst(dst)?;
     let rgb_data = dst.as_slice_mut();
     let rgb_row_len = width * 3;
     let yuyv_row_len = width * 2;

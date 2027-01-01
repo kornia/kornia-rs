@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host_pair;
 use crate::filter::{gaussian_blur, kernels::sobel_kernel_1d, separable_filter};
 use crate::morphology::{dilate, Kernel, KernelShape};
 use crate::padding::PaddingMode;
@@ -49,6 +50,7 @@ pub fn hessian_response(src: &Image<f32, 1>, dst: &mut Image<f32, 1>) -> Result<
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let src_data = src.as_slice();
     let cols = src.cols();
@@ -179,6 +181,7 @@ impl HarrisResponse {
                 2,
             ));
         }
+        check_host_pair(src, dst)?;
 
         let src_data = src.as_slice();
         let col_slice = src.cols()..src_data.len() - src.cols();
@@ -360,6 +363,7 @@ impl HarrisResponse {
                 2,
             ));
         }
+        check_host_pair(src, dst)?;
 
         let src_data = src.as_slice();
         let col_slice = src.cols()..src_data.len() - src.cols();
@@ -530,6 +534,8 @@ pub fn dog_response(
             dst.rows(),
         ));
     }
+    // The blur can run on a GPU, but the subtraction runs on the CPU.
+    check_host_pair(src, dst)?;
 
     let ks1 = _get_kernel_size(sigma1);
     let ks2 = _get_kernel_size(sigma2);
@@ -574,6 +580,7 @@ pub fn non_max_suppression(
             dst.width(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let size = src.size();
 
@@ -662,6 +669,7 @@ pub fn gftt_response(
             dst.width(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     let image_size = src.size();
     let rows = src.rows();

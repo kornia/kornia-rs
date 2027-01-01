@@ -372,6 +372,10 @@ pub(crate) fn par_rows_exact_mut<T: Send>(data: &mut [T], row_len: usize) -> Chu
 /// * `src` - The input image.
 /// * `dst` - The output image.
 /// * `f` - The function to apply to each pixel.
+///
+/// # Panics
+///
+/// If an image is in device memory, or if `dst` is read-only.
 pub fn par_iter_rows<T1, const C1: usize, T2, const C2: usize>(
     src: &Image<T1, C1>,
     dst: &mut Image<T2, C2>,
@@ -399,6 +403,10 @@ pub fn par_iter_rows<T1, const C1: usize, T2, const C2: usize>(
 }
 
 /// Apply a function to each pixel in the image in parallel with a value.
+///
+/// # Panics
+///
+/// If an image is in device memory, or if `dst` is read-only.
 pub fn par_iter_rows_val<T1, const C1: usize, T2, const C2: usize>(
     src: &Image<T1, C1>,
     dst: &mut Image<T2, C2>,
@@ -426,6 +434,10 @@ pub fn par_iter_rows_val<T1, const C1: usize, T2, const C2: usize>(
 }
 
 /// Apply a function to each pixel in the image in parallel with two values.
+///
+/// # Panics
+///
+/// If an image is in device memory, or if `dst` is read-only.
 pub fn par_iter_rows_val_two<T1, const C1: usize, T2, const C2: usize, T3, const C3: usize>(
     src1: &Image<T1, C1>,
     src2: &Image<T2, C2>,
@@ -455,6 +467,10 @@ pub fn par_iter_rows_val_two<T1, const C1: usize, T2, const C2: usize, T3, const
 }
 
 /// Apply a function to each pixel for grid sampling in parallel.
+///
+/// # Panics
+///
+/// If `dst` is in device memory or is read-only.
 pub fn par_iter_rows_resample<const C: usize>(
     dst: &mut Image<f32, C>,
     map_x: &[f32],
@@ -474,6 +490,10 @@ pub fn par_iter_rows_resample<const C: usize>(
 }
 
 /// Apply a spatial mapping function to each pixel in parallel without pre-allocating coordinate tensors.
+///
+/// # Panics
+///
+/// If `dst` is in device memory or is read-only.
 pub fn par_iter_rows_spatial_mapping<const C: usize>(
     dst: &mut Image<f32, C>,
     map_coord: impl Fn(usize, usize) -> (f32, f32) + Send + Sync,

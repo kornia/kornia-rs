@@ -146,6 +146,7 @@ pub fn resize_opencv_u8<const C: usize>(
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
     check_sizes(src, dst)?;
+    crate::color::kernel_common::check_host_pair(src, dst)?;
     match interpolation {
         InterpolationMode::Nearest => resize_nearest(src, dst),
         InterpolationMode::Bilinear => resize_linear_u8(src, dst),
@@ -167,6 +168,7 @@ pub fn resize_opencv_f32<const C: usize>(
     interpolation: InterpolationMode,
 ) -> Result<(), ImageError> {
     check_sizes(src, dst)?;
+    crate::color::kernel_common::check_host_pair(src, dst)?;
     match interpolation {
         InterpolationMode::Nearest => resize_nearest(src, dst),
         InterpolationMode::Bilinear => resize_linear_f32(src, dst),

@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host, check_host_pair};
 use crate::parallel;
 // Rayon's iterator traits; the serial build needs none of the stand-in's.
 #[cfg(feature = "rayon")]
@@ -88,6 +89,10 @@ pub fn remap<const C: usize>(
             ));
         }
     }
+
+    check_host_pair(src, dst)?;
+    check_host(map_x)?;
+    check_host(map_y)?;
 
     // Out-of-range (or NaN) source coordinates produce BORDER_CONSTANT = 0,
     // matching `remap_u8` and the CUDA remap kernels. The samplers are only
@@ -232,6 +237,9 @@ pub fn remap_u8<const C: usize>(
         }
     }
 
+    check_host_pair(src, dst)?;
+    check_host(map_x)?;
+    check_host(map_y)?;
     let src_slice = src.as_slice();
     let map_x_slice = map_x.as_slice();
     let map_y_slice = map_y.as_slice();

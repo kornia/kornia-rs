@@ -282,6 +282,7 @@ macro_rules! impl_depth_pixel {
                     min_valid,
                     stream
                 ));
+                crate::color::kernel_common::check_host_pair(src, mask)?;
                 let (w, h) = (src.cols(), src.rows());
                 kernels::flying_pixel_mask::<$t>(
                     src.as_slice(),
@@ -314,6 +315,8 @@ macro_rules! impl_depth_pixel {
                 if crate::cuda::dispatch::is_device(mask) {
                     return Err(ImageError::MixedResidency);
                 }
+                crate::color::kernel_common::check_host_pair(src, dst)?;
+                crate::color::kernel_common::check_host(mask)?;
                 kernels::remove_flagged::<$t>(src.as_slice(), mask.as_slice(), dst.as_slice_mut());
                 Ok(())
             }

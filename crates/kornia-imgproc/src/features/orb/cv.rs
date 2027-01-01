@@ -6,6 +6,7 @@ use kornia_image::{Image, ImageError, ImageSize};
 use super::extractor::{
     brief_descriptor_u8_at, ic_moments_u8_at, orientation_simd_enabled, OrbFeatures,
 };
+use crate::color::kernel_common::check_host;
 use crate::resize::{resize_linear_exact_u8_c1, LinearExactScratch};
 
 /// `edgeThreshold` (and `patchSize`) of `cv::ORB::create()`: keypoints are
@@ -206,6 +207,7 @@ impl OrbCvDetector {
         if n_levels == 0 {
             return Ok(());
         }
+        check_host(src)?;
         let trace = *super::TRACE;
         let t_call = trace.then(std::time::Instant::now);
         self.features_per_level(n_levels, &mut scratch.budgets);

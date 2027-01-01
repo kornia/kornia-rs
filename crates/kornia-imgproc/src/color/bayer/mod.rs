@@ -56,6 +56,7 @@ pub fn rgb_from_bayer(
             });
         }
     }
+    super::kernel_common::check_host_pair(src, dst)?;
     kernels::rgb_from_bayer_dispatch(
         src.as_slice(),
         dst.as_slice_mut(),

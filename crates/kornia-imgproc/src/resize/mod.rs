@@ -53,6 +53,7 @@ pub use fused::{
 };
 pub use uyvy::resize_fast_uyvy;
 
+use crate::color::kernel_common::check_host_pair;
 use crate::{
     interpolation::{grid::meshgrid_from_fn, validate_interpolation, InterpolationMode},
     parallel,
@@ -141,6 +142,7 @@ pub fn resize<const C: usize>(
 
     // Short-circuit when the resize is a no-op.
     if src.size() == dst.size() {
+        check_host_pair(src, dst)?;
         dst.as_slice_mut().copy_from_slice(src.as_slice());
         return Ok(());
     }
@@ -149,6 +151,7 @@ pub fn resize<const C: usize>(
     if !has_work(src.cols(), src.rows(), dst.cols(), dst.rows())? {
         return Ok(());
     }
+    check_host_pair(src, dst)?;
 
     // Lanczos is separable on both backends (the CUDA pipeline is H-then-V
     // with host-built tables); the direct per-pixel sampler below would give
@@ -403,6 +406,7 @@ pub fn resize_fast_u8_aa<const C: usize>(
         return Ok(());
     }
 
+    check_host_pair(src, dst)?;
     match resize_u8_path(C, interpolation, src_w, src_h, dst_w, dst_h)? {
         ResizeU8Path::PyrDown2xRgb => {
             pyramid::pyrdown_2x_rgb_u8(src.as_slice(), dst.as_slice_mut(), src_w, src_h);

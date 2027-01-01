@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right RGB→gray kernel for each pixel type.
 ///
@@ -28,6 +28,7 @@ impl GrayFromRgb for u8 {
             src, dst, ctx
         ));
         check_size(src, dst)?;
+        check_host_pair(src, dst)?;
         kernels::gray_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -36,6 +37,7 @@ impl GrayFromRgb for u8 {
 impl GrayFromRgb for f32 {
     fn gray_from_rgb_impl(src: &Image<f32, 3>, dst: &mut Image<f32, 1>) -> Result<(), ImageError> {
         check_size(src, dst)?;
+        check_host_pair(src, dst)?;
         kernels::gray_from_rgb_f32(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
         Ok(())
     }
@@ -44,6 +46,7 @@ impl GrayFromRgb for f32 {
 impl GrayFromRgb for f64 {
     fn gray_from_rgb_impl(src: &Image<f64, 3>, dst: &mut Image<f64, 1>) -> Result<(), ImageError> {
         check_size(src, dst)?;
+        check_host_pair(src, dst)?;
         parallel::par_iter_rows(src, dst, |src_pixel, dst_pixel| {
             dst_pixel[0] = 0.299 * src_pixel[0] + 0.587 * src_pixel[1] + 0.114 * src_pixel[2];
         });
@@ -250,6 +253,7 @@ pub fn rgb_from_gray<T>(src: &Image<T, 1>, dst: &mut Image<T, 3>) -> Result<(), 
 where
     T: RgbFromGray,
 {
+    check_host_pair(src, dst)?;
     T::rgb_from_gray_impl(src, dst)
 }
 

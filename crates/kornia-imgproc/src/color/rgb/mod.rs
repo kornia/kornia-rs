@@ -5,7 +5,7 @@ pub(crate) mod kernels;
 
 // ===== Sealed-trait dispatch =========================================================
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 /// Compile-time dispatch to the right channel/alpha kernels for each pixel type.
 ///
@@ -138,6 +138,7 @@ pub fn rgb_from_rgba(
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     if let Some(bg) = background {
         // alpha blend the background with the source image
@@ -198,6 +199,7 @@ pub fn rgb_from_bgra(
             dst.rows(),
         ));
     }
+    check_host_pair(src, dst)?;
 
     if let Some(bg) = background {
         // alpha blend the background with the source image
@@ -236,6 +238,7 @@ pub fn bgr_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 3>) -> Result<(), I
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::bgr_from_rgb_impl(src, dst)
 }
 
@@ -271,6 +274,7 @@ pub fn rgba_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 4>) -> Result<(), 
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::rgba_from_rgb_impl(src, dst)
 }
 
@@ -304,6 +308,7 @@ pub fn bgra_from_rgb<T>(src: &Image<T, 3>, dst: &mut Image<T, 4>) -> Result<(), 
 where
     T: ChannelOps,
 {
+    check_host_pair(src, dst)?;
     T::bgra_from_rgb_impl(src, dst)
 }
 

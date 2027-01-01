@@ -1,4 +1,5 @@
 // reference: https://www.strchr.com/standard_deviation_in_one_pass
+use crate::color::kernel_common::{check_host, check_host_pair};
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -16,6 +17,10 @@ use kornia_image::{Image, ImageError};
 /// A tuple containing the mean and standard deviation of the image.
 /// The first element of the tuple is the standard deviation and the
 /// second element is the mean.
+///
+/// # Panics
+///
+/// If `image` is in device memory.
 ///
 /// # Example
 ///
@@ -142,6 +147,10 @@ pub fn bitwise_and<const C: usize>(
             dst.rows(),
         ));
     }
+
+    check_host_pair(src1, dst)?;
+    check_host(src2)?;
+    check_host(mask)?;
 
     // apply the mask to the image
 
@@ -342,6 +351,9 @@ pub fn hconcat<const C: usize>(
             }
             return Ok(());
         }
+    }
+    for img in &src {
+        check_host_pair(img, dst)?;
     }
 
     // Copy each source image into the destination image. 16-row chunks so

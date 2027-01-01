@@ -10,7 +10,7 @@ pub(crate) mod kernels;
 
 use kornia_image::{Image, ImageError};
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 use crate::connected_components::Connectivity;
 
 /// Largest supported distance threshold: distances are carried as `u16`
@@ -177,6 +177,7 @@ macro_rules! impl_label_pixel {
                         stream,
                     )
                 });
+                check_host_pair(src, dst)?;
                 match threshold {
                     None => dst.as_slice_mut().copy_from_slice(src.as_slice()),
                     Some(threshold) => kernels::erode_label_boundaries::<$t>(

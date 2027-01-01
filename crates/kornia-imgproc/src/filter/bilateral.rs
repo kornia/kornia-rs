@@ -27,6 +27,7 @@
 //! [`BilateralTables::simd_order`]: crate::filter::bilateral::BilateralTables::simd_order
 
 use crate::clahe::reflect_101;
+use crate::color::kernel_common::check_host_pair;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -223,6 +224,7 @@ pub fn bilateral_filter(
                 src, dst, stream
             ));
         }
+        check_host_pair(src, dst)?;
         dst.as_slice_mut().copy_from_slice(src.as_slice());
         return Ok(());
     }
@@ -252,6 +254,7 @@ pub fn bilateral_filter(
         ));
     }
 
+    check_host_pair(src, dst)?;
     let (w, h) = (src.cols(), src.rows());
     let s = src.as_slice();
     let simd_end = simd_region_end(w);

@@ -89,6 +89,10 @@ pub struct GoodFeaturesScratch {
 ///
 /// This function is infallible.
 ///
+/// # Panics
+///
+/// If the image is in device memory.
+///
 /// # Example
 ///
 /// ```rust

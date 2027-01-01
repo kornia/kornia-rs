@@ -1,5 +1,6 @@
 use super::common::{bilinear_sample_u8, nearest_sample_u8};
 use super::kernels::process_perspective_span;
+use crate::color::kernel_common::check_host_pair;
 use crate::{
     interpolation::{validate_interpolation, InterpolationMode},
     parallel,
@@ -143,6 +144,7 @@ pub fn warp_perspective<const C: usize>(
     // inverse perspective matrix
     // TODO: allow later to skip the inverse calculation if user provides it
     let inv_m = inverse_perspective_matrix(m)?;
+    check_host_pair(src, dst)?;
 
     // apply perspective transformation without pre-allocating coordinate maps
     // One monomorphic pixel loop per mode — see the note in `resize`.
@@ -265,6 +267,7 @@ fn warp_perspective_u8_bilinear<const C: usize>(
     }
 
     let inv = inverse_perspective_matrix(m)?;
+    check_host_pair(src, dst)?;
     let src_w = src.cols() as i32;
     let src_h = src.rows() as i32;
     let src_w_f = src_w as f32;
@@ -412,6 +415,7 @@ fn warp_perspective_u8_nearest<const C: usize>(
     }
 
     let inv_m = inverse_perspective_matrix(m)?;
+    check_host_pair(src, dst)?;
     let (src_w, src_h) = (src.cols(), src.rows());
     let (src_w_f, src_h_f) = (src_w as f32, src_h as f32);
     let row_len = dst.cols() * C;

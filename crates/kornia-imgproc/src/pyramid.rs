@@ -1,3 +1,4 @@
+use crate::color::kernel_common::{check_host, check_host_pair};
 use crate::parallel::par_rows_exact_mut;
 use crate::parallel::prelude::*;
 use kornia_algebra::simd::F32x8;
@@ -235,6 +236,7 @@ pub fn pyrup_f32<const C: usize>(
             src, dst, stream
         ));
     }
+    check_host_pair(src, dst)?;
 
     // Intermediate buffer for horizontal pass, pyrup_horizontal writes here
     let mut buffer = vec![0.0f32; dst.width() * src.height() * C];
@@ -456,6 +458,7 @@ pub fn pyrdown_f32<const C: usize>(
             src, dst, stream
         ));
     }
+    check_host_pair(src, dst)?;
 
     let src_width = src.width();
     let src_height = src.height();
@@ -572,6 +575,8 @@ pub fn build_pyramid<const C: usize>(
     src: &Image<f32, C>,
     max_level: usize,
 ) -> Result<Vec<Image<f32, C>>, ImageError> {
+    // `clone` cannot copy device memory.
+    check_host(src)?;
     let mut pyramid = Vec::with_capacity(max_level + 1);
     pyramid.push(src.clone());
 
@@ -640,6 +645,7 @@ pub fn pyrdown_separable_f32(
             dst.height(),
         ));
     }
+    check_host_pair(src, dst)?;
     let (w, h, dw) = (src.width(), src.height(), dst.width());
     kernels::pyrdown_c1_f32(src.as_slice(), w, h, dst.as_slice_mut(), dw);
     Ok(())
@@ -684,6 +690,7 @@ pub fn pyrdown_u8<const C: usize>(
             src, dst, stream
         ));
     }
+    check_host_pair(src, dst)?;
 
     if C == 1 && src.width() >= kernels::MIN_WIDTH {
         let (w, h, dw) = (src.width(), src.height(), dst.width());
@@ -1000,6 +1007,7 @@ pub fn pyrup_u8<const C: usize>(
             src, dst, stream
         ));
     }
+    check_host_pair(src, dst)?;
 
     let (height, stride) = (src.height(), src.width() * C);
     let src_data = src.as_slice();

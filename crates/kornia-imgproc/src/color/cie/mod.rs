@@ -17,7 +17,7 @@ mod kernels;
 mod nonlinear;
 mod transfer;
 
-use crate::color::kernel_common::{check_size, sealed};
+use crate::color::kernel_common::{check_host_pair, check_size, sealed};
 
 // ===== trait + impl generation ======================================================
 //
@@ -58,6 +58,7 @@ macro_rules! cie_conv {
         where
             T: $trait,
         {
+            check_host_pair(src, dst)?;
             T::$method(src, dst)
         }
     };

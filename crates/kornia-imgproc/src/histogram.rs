@@ -1,4 +1,4 @@
-use crate::color::kernel_common::PAR_THRESHOLD;
+use crate::color::kernel_common::{check_host, check_host_pair, PAR_THRESHOLD};
 use crate::parallel::{current_num_threads, prelude::*};
 use kornia_image::{Image, ImageError};
 
@@ -61,6 +61,7 @@ pub fn compute_histogram(
             .run(|stream| cuda_adapters::compute_histogram_cuda(src, hist, num_bins, stream));
     }
 
+    check_host(src)?;
     let counts = count_levels(src.as_slice());
     for (level, count) in counts.into_iter().enumerate() {
         // Exact integer binning matching `cuda::histogram::histogram_u8`.
@@ -205,6 +206,7 @@ pub fn equalize_hist(src: &Image<u8, 1>, dst: &mut Image<u8, 1>) -> Result<(), I
         ));
     }
 
+    check_host_pair(src, dst)?;
     let mut hist_vec = vec![0usize; 256];
     compute_histogram(src, &mut hist_vec, 256)?;
     let mut hist = [0usize; 256];

@@ -22,6 +22,45 @@ pub(crate) fn check_size<T, U, const C1: usize, const C2: usize>(
     Ok(())
 }
 
+/// Return `Err(ImageError::UnsupportedDevice)` when the CPU cannot read `img`.
+///
+/// The CPU can use an image without pixels in any memory: there is nothing to access.
+#[inline]
+pub(crate) fn check_host<T, const C: usize>(
+    img: &kornia_image::Image<T, C>,
+) -> Result<(), kornia_image::ImageError> {
+    if !img.storage.domain().is_host_accessible() && !img.storage.is_empty() {
+        return Err(kornia_image::ImageError::UnsupportedDevice);
+    }
+    Ok(())
+}
+
+/// Return an error when the CPU cannot write `dst`.
+#[inline]
+pub(crate) fn check_host_dst<T, const C: usize>(
+    dst: &kornia_image::Image<T, C>,
+) -> Result<(), kornia_image::ImageError> {
+    check_host(dst)?;
+    if dst.is_readonly() && !dst.storage.is_empty() {
+        return Err(kornia_image::ImageError::ReadOnlyDestination);
+    }
+    Ok(())
+}
+
+/// Check that a CPU kernel can read `src` and write `dst`.
+///
+/// Call it after device dispatch and before the first write to `dst`. Use
+/// [`check_host`] for each additional input and [`check_host_dst`] for each
+/// additional output.
+#[inline]
+pub(crate) fn check_host_pair<T, U, const C1: usize, const C2: usize>(
+    src: &kornia_image::Image<T, C1>,
+    dst: &kornia_image::Image<U, C2>,
+) -> Result<(), kornia_image::ImageError> {
+    check_host(src)?;
+    check_host_dst(dst)
+}
+
 /// Sealed-trait plumbing shared across all color-conversion families.
 pub(crate) mod sealed {
     /// Marker trait — prevents external crates from implementing

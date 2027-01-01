@@ -1,3 +1,4 @@
+use crate::color::kernel_common::check_host_pair;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError, ImageSize};
 
@@ -319,6 +320,7 @@ where
         return Ok(());
     }
 
+    check_host_pair(src, dst)?;
     let new_data = dst.as_slice_mut();
     // Other modes overwrite the entire border after the center is copied.
     if matches!(padding_mode, PaddingMode::Constant) {
@@ -422,6 +424,7 @@ where
     }
 
     if src_width == src_height {
+        check_host_pair(src, dst)?;
         dst.as_slice_mut().copy_from_slice(src.as_slice());
         return Ok(());
     }

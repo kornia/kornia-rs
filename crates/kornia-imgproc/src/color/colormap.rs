@@ -278,6 +278,7 @@ pub fn apply_colormap(
             });
         }
     }
+    super::kernel_common::check_host_pair(src, dst)?;
     let lut = colormap.lut();
 
     #[cfg(target_arch = "aarch64")]

@@ -98,6 +98,10 @@ pub enum ImageError {
     #[error("operation not supported on device memory; copy to host first")]
     UnsupportedDevice,
 
+    /// The destination image borrows read-only memory, so the operation cannot write it.
+    #[error("destination image is read-only; clone it to get a writable image")]
+    ReadOnlyDestination,
+
     /// Source and destination images have different memory residency
     /// (one host, one device). Operations require both operands on the same
     /// side; there is no implicit transfer.

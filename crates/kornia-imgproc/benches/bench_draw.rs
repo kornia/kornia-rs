@@ -30,7 +30,7 @@ fn bench_draw(c: &mut Criterion) {
                         b.iter_batched(
                             || Image::<u8, 1>::from_size_val(image_size, 0).unwrap(),
                             |mut img| {
-                                draw_line(&mut img, p0_h, p1_h, color, *t); // Routine
+                                draw_line(&mut img, p0_h, p1_h, color, *t).unwrap();
                             },
                             BatchSize::LargeInput, // Use LargeInput for image-sized buffers
                         )
@@ -44,7 +44,7 @@ fn bench_draw(c: &mut Criterion) {
                     |b, &t| {
                         b.iter_batched(
                             || Image::<u8, 1>::from_size_val(image_size, 0).unwrap(),
-                            |mut img| draw_line(&mut img, p0_d, p1_d, color, *t),
+                            |mut img| draw_line(&mut img, p0_d, p1_d, color, *t).unwrap(),
                             BatchSize::LargeInput,
                         )
                     },
@@ -92,7 +92,7 @@ fn bench_draw(c: &mut Criterion) {
                     |b, &t| {
                         b.iter_batched(
                             || Image::<u8, 1>::from_size_val(image_size, 0).unwrap(),
-                            |mut img| draw_polygon(&mut img, &bbox_points, color, *t),
+                            |mut img| draw_polygon(&mut img, &bbox_points, color, *t).unwrap(),
                             BatchSize::LargeInput,
                         )
                     },
@@ -105,7 +105,7 @@ fn bench_draw(c: &mut Criterion) {
                     |b, &t| {
                         b.iter_batched(
                             || Image::<u8, 1>::from_size_val(image_size, 0).unwrap(),
-                            |mut img| draw_polygon(&mut img, &circle_points, color, *t),
+                            |mut img| draw_polygon(&mut img, &circle_points, color, *t).unwrap(),
                             BatchSize::LargeInput,
                         )
                     },

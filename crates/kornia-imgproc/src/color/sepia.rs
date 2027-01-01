@@ -11,7 +11,7 @@
 
 use kornia_image::{Image, ImageError};
 
-use super::kernel_common::check_size;
+use super::kernel_common::{check_host_pair, check_size};
 use super::matrix::matrix3_affine_f32;
 
 /// Sepia matrix, row-major (R',G',B' rows).
@@ -35,6 +35,7 @@ pub fn sepia_from_rgb_f32(src: &Image<f32, 3>, dst: &mut Image<f32, 3>) -> Resul
                 .run(|stream| super::cuda_dispatch::sepia_from_rgb_f32_cuda(src, dst, stream));
         }
     }
+    check_host_pair(src, dst)?;
     matrix3_affine_f32(
         src.as_slice(),
         dst.as_slice_mut(),
@@ -63,6 +64,7 @@ pub fn sepia_from_rgb_u8(src: &Image<u8, 3>, dst: &mut Image<u8, 3>) -> Result<(
                 .run(|stream| super::cuda_dispatch::sepia_from_rgb_u8_cuda(src, dst, stream));
         }
     }
+    check_host_pair(src, dst)?;
     let n = src.rows() * src.cols();
     super::kernel_common::par_strip_dispatch(
         src.as_slice(),
