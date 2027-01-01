@@ -272,6 +272,7 @@ mod cuda_ops {
 
     use crate::{
         cuda::{CudaError, CudaKernel},
+        kernel_cache::KernelCache,
         tensor::Tensor,
     };
 
@@ -338,40 +339,36 @@ extern "C" __global__ void kernel_reduce_sum(
 
     // ── lazy-compiled kernel singletons ───────────────────────────────────────
 
-    use std::sync::OnceLock;
-    static UNARY_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-    static BINARY_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-    static REDUCE_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+    static UNARY_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+    static BINARY_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+    static REDUCE_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
 
     fn get_unary(ctx: &Arc<cudarc::driver::CudaContext>) -> Result<&'static CudaKernel, CudaError> {
         UNARY_KERNEL
-            .get_or_init(|| {
+            .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, UNARY_SRC, "kernel_unary").map_err(|e| e.to_string())
             })
-            .as_ref()
-            .map_err(|e| CudaError::Driver(e.clone()))
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     fn get_binary(
         ctx: &Arc<cudarc::driver::CudaContext>,
     ) -> Result<&'static CudaKernel, CudaError> {
         BINARY_KERNEL
-            .get_or_init(|| {
+            .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, BINARY_SRC, "kernel_binary").map_err(|e| e.to_string())
             })
-            .as_ref()
-            .map_err(|e| CudaError::Driver(e.clone()))
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     fn get_reduce(
         ctx: &Arc<cudarc::driver::CudaContext>,
     ) -> Result<&'static CudaKernel, CudaError> {
         REDUCE_KERNEL
-            .get_or_init(|| {
+            .get_or_init(ctx, || {
                 CudaKernel::compile(ctx, REDUCE_SRC, "kernel_reduce_sum").map_err(|e| e.to_string())
             })
-            .as_ref()
-            .map_err(|e| CudaError::Driver(e.clone()))
+            .map_err(|e| CudaError::Driver(e.to_string()))
     }
 
     // ── non-owning CudaSlice alias ────────────────────────────────────────────
@@ -1191,6 +1188,43 @@ mod tests {
                         "reduce {op:?}  n={n}  cpu={cpu_val:.6}  gpu={gpu_val:.6}  rel_err={rel_err:.2e}"
                     );
                 }
+            }
+        }
+
+        /// Every operation runs on a second device after it ran on the first.
+        #[test]
+        fn kernels_are_cached_per_device() {
+            if CudaContext::device_count().unwrap() < 2 {
+                eprintln!("skipped: needs two CUDA devices");
+                return;
+            }
+            // Small integers, so sums are exact in any order.
+            let data: Vec<f32> = (0..1000).map(|i| i as f32 - 500.0).collect();
+            let host = Tensor::<f32, 1>::from_shape_vec([1000], data).unwrap();
+            let mut abs = Tensor::<f32, 1>::zeros([1000]);
+            apply_unary(&host, &mut abs, UnaryOp::Abs).unwrap();
+            let mut doubled = Tensor::<f32, 1>::zeros([1000]);
+            apply_binary(&host, &host, &mut doubled, BinaryOp::Add).unwrap();
+
+            for ordinal in 0..2 {
+                let stream = CudaContext::new(ordinal).unwrap().default_stream();
+                let device = host.to_cuda(&stream).unwrap();
+                let mut out = zeros_dev(1000, &stream);
+
+                apply_unary(&device, &mut out, UnaryOp::Abs).unwrap();
+                let got = out.to_host(&stream).unwrap();
+                assert_eq!(got.as_slice(), abs.as_slice(), "abs on device {ordinal}");
+
+                apply_binary(&device, &device, &mut out, BinaryOp::Add).unwrap();
+                let got = out.to_host(&stream).unwrap();
+                assert_eq!(
+                    got.as_slice(),
+                    doubled.as_slice(),
+                    "add on device {ordinal}"
+                );
+
+                let sum = reduce(&device, ReduceOp::Sum).unwrap();
+                assert_eq!(sum, -500.0, "sum on device {ordinal}");
             }
         }
     }

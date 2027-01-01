@@ -1,4 +1,7 @@
-//! Standard Hough transform for straight lines.
+//! Hough transforms for straight lines and finite segments.
+//!
+//! [`hough_segments`] votes progressively and traces finite segments in
+//! seeded order. The grid conventions below also apply to its votes.
 //!
 //! A line is written in normal form `rho = x·cos(theta) + y·sin(theta)`, where
 //! `(x, y)` is a pixel position (column, row) with the origin at the top-left
@@ -48,6 +51,9 @@
 //! [`HoughLine::theta`]: crate::hough::HoughLine::theta
 //! [`HoughError::AccumulatorTooLarge`]: crate::hough::HoughError::AccumulatorTooLarge
 
+mod segments;
+pub use segments::{hough_segments, HoughSegment, HoughSegmentParams};
+
 use crate::connected_components::next_nonzero;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
@@ -74,10 +80,13 @@ pub struct HoughLine {
     pub votes: u32,
 }
 
-/// Error returned by [`hough_lines`].
+/// Error returned by [`hough_lines`] and [`hough_segments`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HoughError {
+    /// The minimum segment length is negative or non-finite.
+    #[error("invalid minimum segment length {0}: must be finite and nonnegative")]
+    InvalidLength(f32),
     /// A grid step (`rho_step` or `theta_step`) is not a finite positive number.
     #[error("invalid Hough step `{name}` = {value}: must be finite and greater than zero")]
     InvalidStep {
@@ -270,11 +279,7 @@ impl HoughLinesExecutor {
         lines: &mut Vec<HoughLine>,
     ) -> Result<(), HoughError> {
         lines.clear();
-        for (name, value) in [("rho_step", rho_step), ("theta_step", theta_step)] {
-            if !(value.is_finite() && value > 0.0) {
-                return Err(HoughError::InvalidStep { name, value });
-            }
-        }
+        validate_steps(rho_step, theta_step)?;
         // Checked as `f32`, the type the angles are computed in.
         let finite = [min_theta, max_theta, max_theta - min_theta]
             .iter()
@@ -300,7 +305,14 @@ impl HoughLinesExecutor {
         }
         grid.reset_accumulator(&mut self.accum)?;
         edge_points(src.as_slice(), width, &mut self.points);
-        grid.trig_table(rho_step, theta_step, min_theta, max_theta, &mut self.trig)?;
+        grid.trig_table(
+            rho_step,
+            theta_step,
+            min_theta,
+            max_theta,
+            &mut self.trig,
+            |a| [a.cos(), a.sin()],
+        )?;
         vote(&mut self.accum, &grid, &self.trig, &self.points);
 
         local_maxima(&self.accum, &grid, threshold, &mut self.peaks);
@@ -320,6 +332,16 @@ impl HoughLinesExecutor {
         }));
         Ok(())
     }
+}
+
+/// Validate the two shared voting resolutions.
+fn validate_steps(rho_step: f32, theta_step: f32) -> Result<(), HoughError> {
+    for (name, value) in [("rho_step", rho_step), ("theta_step", theta_step)] {
+        if !(value.is_finite() && value > 0.0) {
+            return Err(HoughError::InvalidStep { name, value });
+        }
+    }
+    Ok(())
 }
 
 /// Sizes of the angle-by-distance vote grid.
@@ -413,6 +435,7 @@ impl Grid {
         min_theta: f64,
         max_theta: f64,
         trig: &mut Vec<[f32; 2]>,
+        direction: impl Fn(f64) -> [f64; 2],
     ) -> Result<(), HoughError> {
         let inv_rho = f64::from(1.0f32 / rho_step);
         let mut next = min_theta as f32;
@@ -423,8 +446,7 @@ impl Grid {
         trig.extend((0..self.num_theta).map(|_| {
             angle = next;
             next += theta_step;
-            let a = f64::from(angle);
-            [(a.cos() * inv_rho) as f32, (a.sin() * inv_rho) as f32]
+            direction(f64::from(angle)).map(|v| (v * inv_rho) as f32)
         }));
         // The angles never decrease, so the last one is the largest.
         if !angle.is_finite() {

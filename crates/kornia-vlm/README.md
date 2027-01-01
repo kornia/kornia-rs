@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 *   **`paligemma`**: Google's PaliGemma model implementation.
 *   **`smolvlm`**: HuggingFace's SmolVLM implementation.
 *   **`smolvlm2`**: SmolVLM2 implementation.
+*   **`qwen35`**: Qwen3.5 text decoder on the CPU, with its tokenizer, chat format and tool calls.
 *   **`video`**: Utilities for video input processing for VLMs.
 
 ## 💡 Related Examples

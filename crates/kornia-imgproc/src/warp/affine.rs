@@ -204,56 +204,16 @@ pub fn warp_affine<const C: usize>(
     // kernels compute the identically grouped `m0*gx + (m1*gy + m2)` under
     // `--fmad=false`. Same expression tree, same roundings, bit-identical
     // coordinates — asserted by the CPU/GPU parity tests. Do not regroup or
-    // reintroduce accumulation on one side only. `axis_in_bounds` evaluates
+    // reintroduce accumulation on one side only. `affine_valid_span` evaluates
     // this expression.
 
     // Per-call product tables: `xstep[x] = fl(d * x)`, so the inner loop's
     // `xstep[x] + s0` performs the identical mul-then-add (one rounding each)
-    // as `axis_in_bounds` and the GPU kernel — bit-identical, but the int→float
+    // as `affine_valid_span` and the GPU kernel — bit-identical, but the int→float
     // convert and multiply leave the per-pixel path. Without this the direct
     // per-pixel evaluation costs 15–60% on the CPU warp bench.
     let xstep_x: Vec<f32> = (0..dst_w).map(|x| dsx * x as f32).collect();
     let xstep_y: Vec<f32> = (0..dst_w).map(|x| dsy * x as f32).collect();
-
-    // The analytic span from `compute_range` can disagree with the per-pixel
-    // float predicate by one column when a boundary quotient rounds across an
-    // integer, so each end is refined against the exact validity predicate —
-    // a couple of probes per row. The GPU kernels evaluate this IDENTICAL
-    // predicate per pixel, so the zero-filled region matches bit-for-bit.
-    //
-    // The degenerate-axis branch is load-bearing: for an axis whose per-column
-    // step is below 1e-6 (e.g. cos(90°) ≈ -4.4e-8 in a right-angle rotation),
-    // the coordinate is the row constant plus trig noise, and an ulp-negative
-    // value must NOT invalidate the pixel — validity is judged on the row
-    // constant and the noise is absorbed by the interpolation clamp. A strict
-    // per-pixel test here zero-fills edge pixels of exact 90° rotations
-    // (which is what the GPU kernels used to do).
-    let in_bounds = move |sx0: f32, sy0: f32, x: usize| -> bool {
-        axis_in_bounds(dsx, sx0, x, src_w_f) && axis_in_bounds(dsy, sy0, x, src_h_f)
-    };
-    let refine_range = move |sx0: f32, sy0: f32| -> (usize, usize) {
-        let (mut lo, mut hi) = compute_range(sx0, sy0);
-        if lo >= hi {
-            return (0, 0);
-        }
-        while lo < hi && !in_bounds(sx0, sy0, lo) {
-            lo += 1;
-        }
-        while lo > 0 && in_bounds(sx0, sy0, lo - 1) {
-            lo -= 1;
-        }
-        while hi > lo && !in_bounds(sx0, sy0, hi - 1) {
-            hi -= 1;
-        }
-        while hi < dst_w && in_bounds(sx0, sy0, hi) {
-            hi += 1;
-        }
-        if lo >= hi {
-            (0, 0)
-        } else {
-            (lo, hi)
-        }
-    };
 
     // Lift the interpolation branch outside the parallel loop so each task is
     // branch-free in its inner loop.
@@ -263,7 +223,7 @@ pub fn warp_affine<const C: usize>(
                 let y_f = ($y_base + dy) as f32;
                 let sx0 = m_inv[1] * y_f + m_inv[2];
                 let sy0 = m_inv[4] * y_f + m_inv[5];
-                let (x_lo, x_hi) = refine_range(sx0, sy0);
+                let (x_lo, x_hi) = compute_range(sx0, sy0);
                 dst_row[..x_lo * C].fill(0.0);
                 dst_row[x_hi * C..].fill(0.0);
                 if x_lo < x_hi {
@@ -382,9 +342,8 @@ pub fn warp_affine<const C: usize>(
 
 /// Per-pixel validity of one axis of an affine source coordinate: whether
 /// `d * x + s0` lies in `[0, len)`. An axis whose per-column step `d` is below
-/// 1e-6 is judged on the row constant `s0` instead (see the degenerate-axis
-/// note in [`warp_affine`]). Shared by the f32 warp and the nearest arm of
-/// [`warp_affine_u8`] so both apply one rule; `cuda::warp_u8_nearest` repeats it.
+/// 1e-6 is judged on the row constant `s0`. The nearest arm of `warp_affine_u8`
+/// and `cuda::warp_u8_nearest` follow the f32 warp's span rule per pixel.
 #[inline(always)]
 fn axis_in_bounds(d: f32, s0: f32, x: usize, len: f32) -> bool {
     let s = if d.abs() < 1e-6 {
@@ -619,6 +578,33 @@ mod tests {
                     assert!(matches!(result, Err(ImageError::InvalidImageShape(_))));
                     assert_eq!(dst.as_slice(), &[7]);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn affine_bilinear_keeps_rounded_boundary_column() -> Result<(), ImageError> {
+        use super::InterpolationMode::Bilinear;
+
+        let sz = |width, height| ImageSize { width, height };
+        let src = Image::<u8, 1>::from_size_val(sz(1, 1), 73)?;
+        let src_f = Image::<f32, 1>::from_size_val(sz(1, 1), 73.0)?;
+        // At 2^24 the two quotients coincide. At 0.1 the product at
+        // column 3 rounds to exactly the negated row offset.
+        for (scale, offset, expected) in [
+            (1.0 / 16_777_216.0, 1.0, &[0, 73, 0][..]),
+            (10.0, 3.0, &[0, 0, 0, 73][..]),
+        ] {
+            let m = [scale, 0.0, offset, 0.0, 1.0, 0.0];
+            let size = sz(expected.len(), 1);
+            let mut dst = Image::from_size_val(size, 255)?;
+            let mut dst_f = Image::from_size_val(size, -1.0)?;
+            super::warp_affine_u8(&src, &mut dst, &m, Bilinear)?;
+            super::warp_affine(&src_f, &mut dst_f, &m, Bilinear)?;
+            assert_eq!(dst.as_slice(), expected);
+            for (&value, &pixel) in dst_f.as_slice().iter().zip(expected) {
+                assert_eq!(value, f32::from(pixel));
             }
         }
         Ok(())

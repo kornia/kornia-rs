@@ -828,6 +828,16 @@ fn hub_falls_back_to_a_single_file() -> TestResult {
     Ok(())
 }
 
+/// Client of the Hub at `endpoint` with its own cache.
+pub(super) fn hub_client(cache: &Path, endpoint: &str) -> Result<HubClient, Box<dyn Error>> {
+    let inner = hf_hub::HFClient::builder()
+        .cache_dir(cache)
+        .endpoint(endpoint)
+        .retry_max_attempts(0)
+        .build()?;
+    Ok(HubClient::from_raw(HFClientSync::from_inner(inner)?))
+}
+
 #[test]
 fn offline_hub_loads_a_cached_single_file() -> TestResult {
     let cache = tempfile::tempdir()?;
@@ -838,12 +848,7 @@ fn offline_hub_loads_a_cached_single_file() -> TestResult {
     fs::create_dir_all(&snapshot)?;
     fs::write(repo.join("refs/main"), sha)?;
     // Nothing listens on this port, so every request fails.
-    let inner = hf_hub::HFClient::builder()
-        .cache_dir(cache.path())
-        .endpoint("http://127.0.0.1:1")
-        .retry_max_attempts(0)
-        .build()?;
-    let client = HubClient::from_raw(HFClientSync::from_inner(inner)?);
+    let client = hub_client(cache.path(), "http://127.0.0.1:1")?;
     let requests = RefCell::new(Vec::new());
     let load = || {
         requests.borrow_mut().clear();
@@ -907,12 +912,7 @@ fn hub_shards_come_from_the_commit_of_the_index() -> TestResult {
         }
         let commits = vec![("main", B), (A, commit_of_a)];
         let (endpoint, requests) = crate::hub::mock_hub(hub.path().to_path_buf(), commits)?;
-        let inner = hf_hub::HFClient::builder()
-            .cache_dir(cache.path())
-            .endpoint(endpoint)
-            .retry_max_attempts(0)
-            .build()?;
-        let client = HubClient::from_raw(HFClientSync::from_inner(inner)?);
+        let client = hub_client(cache.path(), &endpoint)?;
         let result = Qwen35Weights::from_hub(&client, "owner/name", Some("main"));
 
         if mixed {

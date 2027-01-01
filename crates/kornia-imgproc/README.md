@@ -160,6 +160,9 @@ ties. `None`, NaN, and ratios >= 1.0 disable the generic matcher's ratio filter.
 Projection matching omits queries with no eligible candidate, including when
 the distance cap is `u32::MAX`.
 
+With the `cuda` feature, `cuda::hamming::HammingMatcher` returns the same pairs in the same
+order for 32-byte descriptors on the GPU.
+
 `features::match_smnn` (Hamming) and `features::match_smnn_f32` (L2) have the
 contract of `kornia.feature.match_smnn`: mutual nearest neighbors with
 `nearest / second_nearest <= th` in both directions, returned with the larger of

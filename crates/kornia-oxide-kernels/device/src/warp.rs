@@ -278,20 +278,37 @@ fn to_i64(v: f32) -> i64 {
     t
 }
 
-/// `warp::span::constrain_span` with an `eps` of 1e-12, on the half-open `(lo, hi)`.
+/// First column with coordinate >= bound for a rising axis, < bound for a
+/// falling one. Even a row of equal rounded coordinates takes at most 32 probes.
 #[inline(always)]
-fn constrain_span((lo, hi): (i64, i64), a: f32, b: f32, ge: bool) -> (i64, i64) {
-    if a.abs() < 1e-12 {
-        let feasible = if ge { b >= 0.0 } else { b < 0.0 };
-        return (lo, if feasible { hi } else { lo });
+fn boundary(d: f32, s0: f32, bound: f32, mut hi: u32) -> u32 {
+    let mut lo = 0;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if (d * mid as f32 + s0 < bound) == (d > 0.0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    let k = -b / a;
-    match (ge, a > 0.0) {
-        (true, true) => (lo.max(to_i64(k.ceil())), hi),
-        (true, false) => (lo, hi.min(to_i64(k.floor()) + 1)),
-        (false, true) => (lo, hi.min(to_i64(k.ceil()))),
-        (false, false) => (lo.max(to_i64(k.floor()) + 1), hi),
+    lo
+}
+
+/// One axis of `warp::span::affine_valid_span` for bilinear u8.
+#[inline(always)]
+fn intersect_axis((lo, hi): (u32, u32), d: f32, s0: f32, upper: f32, width: u32) -> (u32, u32) {
+    if d.abs() < 1e-12 {
+        return if s0 >= 0.0 && s0 < upper {
+            (lo, hi)
+        } else {
+            (0, 0)
+        };
     }
+    let (start, end) = if d > 0.0 { (0.0, upper) } else { (upper, 0.0) };
+    (
+        lo.max(boundary(d, s0, start, width)),
+        hi.min(boundary(d, s0, end, width)),
+    )
 }
 
 /// The clamped taps and the Q10 weight of the second one on an axis of `len`
@@ -350,18 +367,15 @@ unsafe fn warp_affine_bilinear<const C: usize>(
         let yf = y as f32;
         let (sx0, sy0) = (m1 * yf + m2, m4 * yf + m5);
         // `warp::span::affine_valid_span`; an image without pixels leaves it empty.
-        let mut span = (0, dst_w as i64);
-        span = constrain_span(span, m0, sx0, true);
-        span = constrain_span(span, m0, sx0 - src_w as f32, false);
-        span = constrain_span(span, m3, sy0, true);
-        span = constrain_span(span, m3, sy0 - src_h as f32, false);
+        let span = intersect_axis((0, dst_w), m0, sx0, src_w as f32, dst_w);
+        let span = intersect_axis(span, m3, sy0, src_h as f32, dst_w);
         let span = if span.0 < span.1 { span } else { (0, 0) };
         // From 32 bits: a 64-bit to f32 conversion is slow enough to show in the timing.
-        let first = span.0 as u32 as f32;
+        let first = span.0 as f32;
         // SAFETY: only this thread writes the row's slots, before the barrier.
         unsafe {
-            *lo = span.0 as u32;
-            *hi = span.1 as u32;
+            *lo = span.0;
+            *hi = span.1;
             *sx = to_i64((sx0 + m0 * first) * 65536.0);
             *sy = to_i64((sy0 + m3 * first) * 65536.0);
         }

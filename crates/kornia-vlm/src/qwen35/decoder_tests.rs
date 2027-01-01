@@ -13,9 +13,9 @@ use super::*;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const CONFIG_0_8B: &str = include_str!("../../tests/fixtures/qwen35/config_0.8b.json");
-const CONFIG: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_config.json");
+pub(super) const CONFIG: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_config.json");
 const MODEL: &[u8] = include_bytes!("../../tests/fixtures/qwen35/pr2_tiny_model.safetensors");
-const ORACLE: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_oracle.json");
+pub(super) const ORACLE: &str = include_str!("../../tests/fixtures/qwen35/pr2_tiny_oracle.json");
 const LAYER: usize = 3;
 const PREFIX: &str = "model.language_model.layers.3.";
 /// Largest accepted difference from the reference activations.
@@ -36,10 +36,10 @@ fn full_name(name: &str) -> String {
 
 /// Dtype, shape and bytes of each tensor, to be changed before writing a checkpoint.
 #[derive(Clone)]
-struct Checkpoint(BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>);
+pub(super) struct Checkpoint(pub(super) BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>);
 
 impl Checkpoint {
-    fn tiny() -> TestResult<Self> {
+    pub(super) fn tiny() -> TestResult<Self> {
         let tensors = SafeTensors::deserialize(MODEL)?.tensors();
         let entry = |(name, t): (String, TensorView)| {
             (name, (t.dtype(), t.shape().to_vec(), t.data().to_vec()))
@@ -75,7 +75,7 @@ impl Checkpoint {
         Ok(FullAttentionLayer::from_weights(&config, LAYER, &weights))
     }
 
-    fn weights(&self) -> TestResult<(tempfile::TempDir, Qwen35Weights)> {
+    pub(super) fn weights(&self) -> TestResult<(tempfile::TempDir, Qwen35Weights)> {
         let mut views = Vec::new();
         for (name, (dtype, shape, data)) in &self.0 {
             views.push((name, TensorView::new(*dtype, shape.clone(), data)?));
@@ -90,7 +90,7 @@ impl Checkpoint {
     }
 }
 
-fn tiny_config() -> TestResult<TextConfig> {
+pub(super) fn tiny_config() -> TestResult<TextConfig> {
     Ok(Qwen35Config::from_json_str(CONFIG)?.text_config)
 }
 
@@ -131,7 +131,7 @@ impl Runner {
         let cache = KvCache::try_new(max_context_len, config.num_key_value_heads, config.head_dim)?;
         Ok(Self {
             rope: TextRope::new(&config)?,
-            scratch: AttentionScratch::new(&layer, &cache),
+            scratch: AttentionScratch::try_new(&layer, max_context_len)?,
             cache,
             layer,
         })
@@ -178,14 +178,14 @@ fn rope_error(config: &Qwen35Config) -> TestResult<String> {
 }
 
 /// Flattened reference activations of one step.
-fn probe(step: &str, name: &str) -> TestResult<Vec<f32>> {
+pub(super) fn probe(step: &str, name: &str) -> TestResult<Vec<f32>> {
     let oracle: Value = serde_json::from_str(ORACLE)?;
     let rows: Vec<Vec<f32>> = serde_json::from_value(oracle[step]["probes"][name].clone())?;
     Ok(rows.concat())
 }
 
 /// Largest absolute difference, or NaN if any difference is NaN.
-fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
+pub(super) fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
     assert_eq!(actual.len(), expected.len());
     let mut max = 0.0f32;
     for (a, e) in actual.iter().zip(expected) {
@@ -199,7 +199,7 @@ fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
     max
 }
 
-fn assert_close(what: &str, got: &[f32], expected: &[f32], tolerance: f32) {
+pub(super) fn assert_close(what: &str, got: &[f32], expected: &[f32], tolerance: f32) {
     let diff = max_abs_diff(got, expected);
     println!("{what}: max abs diff {diff:e}");
     assert!(diff <= tolerance, "{what}: max abs diff {diff:e}");
@@ -980,8 +980,7 @@ fn layer_rejects_inputs_of_other_sizes() -> TestResult {
         let (hidden, out, position, (heads, head_dim), scratch_len) = sizes;
         let (hidden, mut out) = (vec![1.0; hidden], vec![9.0; out]);
         let mut cache = KvCache::try_new(4, heads, head_dim)?;
-        let scratch_cache = KvCache::try_new(scratch_len, heads, head_dim)?;
-        let mut scratch = AttentionScratch::new(scratch_layer, &scratch_cache);
+        let mut scratch = AttentionScratch::try_new(scratch_layer, scratch_len)?;
         for run in [
             FullAttentionLayer::forward,
             FullAttentionLayer::forward_self_attn,

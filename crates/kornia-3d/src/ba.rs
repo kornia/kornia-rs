@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use kornia_algebra::optim::{
     CauchyLoss, Factor, FactorError, FactorResult, HuberLoss, LevenbergMarquardt,
-    LinearizationResult, OptimizerError, Problem, ProblemError, RobustLoss, Variable, VariableType,
+    LinearizationResult, OptimizerError, Problem, ProblemError, RobustLoss, TukeyLoss, Variable,
+    VariableType,
 };
 use kornia_algebra::{Mat3F64, QuatF64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
 
@@ -241,9 +242,13 @@ pub struct BaParams {
     /// - `Identity` → no loss (plain L2 fast path).
     /// - `Huber`    → [`kornia_algebra::optim::HuberLoss`].
     /// - `Cauchy`   → [`kornia_algebra::optim::CauchyLoss`].
-    /// - `Tukey`    → currently maps to `CauchyLoss` (Tukey isn't yet
-    ///   exposed by `kornia_algebra::optim::losses`; both are smooth
-    ///   redescenders and produce qualitatively similar weight curves).
+    /// - `Tukey`    → [`kornia_algebra::optim::TukeyLoss`]. Start close to the
+    ///   solution (for example from RANSAC). Observations at or beyond the cutoff
+    ///   contribute only a constant cost. If all are rejected and there are no
+    ///   other constraints, the initial estimate can be returned unchanged.
+    ///   In Schur, camera-centre and up-vector priors always use the reprojection
+    ///   cutoff, even when [`Self::depth_robust_scale_sq`] is set. Tukey ignores
+    ///   either prior when its whitened residual norm reaches or exceeds that cutoff.
     pub robust: RobustKernelKind,
     /// Squared scale parameter for [`Self::robust`]. The square root is
     /// the linear scale fed to `HuberLoss::new`/`CauchyLoss::new`. Default
@@ -261,7 +266,11 @@ pub struct BaParams {
     /// hundreds-of-σ reprojection outlier: it survives with a few percent of its intended weight,
     /// which silently disables metric anchoring while still injecting a biased gradient.
     ///
-    /// # Picking a value — it depends on how the CALLER scaled its sigmas
+    /// With `Tukey`, set this field whenever you use depth measurements or motion
+    /// priors. Otherwise Schur gives them zero weight at or beyond the reprojection
+    /// cutoff. For example, a cutoff of 0.004 rejects even a 1σ residual.
+    ///
+    /// # Picking a Huber value — it depends on how the CALLER scaled its sigmas
     ///
     /// The knee is in whatever units the caller's `depth_sigma` and prior sigmas leave the
     /// residuals in, and there are two conventions in use:
@@ -528,10 +537,62 @@ impl BaFrame {
 // Reprojection factor with analytical Jacobians
 // ---------------------------------------------------------------------------
 
+/// Fix the floor for the whole solve so trial costs use the same projection as the Jacobians.
+/// Count every scored sighting, transforming in f64 before rounding the floor to solver precision.
+pub(crate) fn reprojection_floor<'a>(
+    poses: &[Pose3d],
+    points: &[Vec3F64],
+    observations: impl Iterator<Item = &'a BaObservation>,
+) -> f32 {
+    const LEGACY_FLOOR: f64 = 1e-3;
+    let mut depths = Vec::with_capacity(observations.size_hint().1.unwrap_or(0));
+    for obs in observations {
+        let (Some(pose), Some(point)) = (poses.get(obs.pose_idx), points.get(obs.point_idx)) else {
+            continue;
+        };
+        let z = pose.transform_point(point).z;
+        if z.is_finite() && z > 0.0 {
+            depths.push(z);
+        }
+    }
+    if depths.is_empty() {
+        return LEGACY_FLOOR as f32;
+    }
+    let mid = depths.len() / 2;
+    let even = depths.len().is_multiple_of(2);
+    let (lower, upper, _) = depths.select_nth_unstable_by(mid, f64::total_cmp);
+    let median = if even {
+        upper.midpoint(lower.iter().copied().fold(0.0, f64::max))
+    } else {
+        *upper
+    };
+    // Squaring a depth Jacobian in JᵀJ introduces 1/z⁴. At 2^-24 this is at most
+    // 2^96, leaving headroom for focal lengths and off-axis coordinates in f32.
+    const MIN_FLOOR: f32 = f32::EPSILON / 2.0;
+    let floor = LEGACY_FLOOR * median.min(1.0);
+    floor.max(f64::from(MIN_FLOOR)) as f32
+}
+
+/// Raises magnitudes below the positive floor `min_z` to `min_z`, preserving
+/// the sign of nonzero depths. Both `+0.0` and `-0.0` map to `+min_z`.
+#[inline]
+pub(crate) fn clamp_signed_z(z: f32, min_z: f32) -> f32 {
+    if z.abs() < min_z {
+        if z >= 0.0 {
+            min_z
+        } else {
+            -min_z
+        }
+    } else {
+        z
+    }
+}
+
 /// Internal reprojection factor for the BA solver.
 struct ReprojFactor {
     obs_u: f32,
     obs_v: f32,
+    min_z: f32,
     fx: f32,
     fy: f32,
     cx: f32,
@@ -548,10 +609,13 @@ struct ReprojFactor {
 }
 
 impl ReprojFactor {
-    fn new(obs: [f32; 2], camera: &PinholeCamera) -> Self {
+    /// Creates a factor from the observed pixel `obs`, the pinhole intrinsics
+    /// of `camera`, and the per-solve reprojection depth floor `min_z`.
+    fn new(obs: [f32; 2], camera: &PinholeCamera, min_z: f32) -> Self {
         Self {
             obs_u: obs[0],
             obs_v: obs[1],
+            min_z,
             fx: camera.fx as f32,
             fy: camera.fy as f32,
             cx: camera.cx as f32,
@@ -560,69 +624,21 @@ impl ReprojFactor {
             fixed_point: None,
             loss: None,
         }
-    }
-
-    fn new_fixed_pose(obs: [f32; 2], camera: &PinholeCamera, pose: [f32; 7]) -> Self {
-        Self {
-            obs_u: obs[0],
-            obs_v: obs[1],
-            fx: camera.fx as f32,
-            fy: camera.fy as f32,
-            cx: camera.cx as f32,
-            cy: camera.cy as f32,
-            fixed_pose: Some(pose),
-            fixed_point: None,
-            loss: None,
-        }
-    }
-
-    fn new_fixed_point(obs: [f32; 2], camera: &PinholeCamera, point: [f32; 3]) -> Self {
-        Self {
-            obs_u: obs[0],
-            obs_v: obs[1],
-            fx: camera.fx as f32,
-            fy: camera.fy as f32,
-            cx: camera.cx as f32,
-            cy: camera.cy as f32,
-            fixed_pose: None,
-            fixed_point: Some(point),
-            loss: None,
-        }
-    }
-
-    /// Attach a shared robust loss; called per-factor by `bundle_adjust`
-    /// once the BaParams are translated into a concrete `RobustLoss` impl.
-    fn with_loss(mut self, loss: Option<Arc<dyn RobustLoss>>) -> Self {
-        self.loss = loss;
-        self
     }
 
     /// Project a world point through an SE3 pose, returning `(u, v, z_cam)`.
     ///
-    /// Clamps the effective z to ±MIN_Z so cheirality violations (z ≤ 0) and
-    /// near-zero depths don't blow up the analytical Jacobian's 1/z and 1/z²
-    /// terms. The robust loss attached to the factor saturates the inflated
-    /// residual that results, so bad observations have bounded influence on
-    /// the linear solve rather than aborting it.
+    /// The signed floor bounds the inverse depth used by both projection and
+    /// the analytical Jacobian, including for points behind the camera.
     fn project(
         &self,
         pose_params: &[f32],
         point_params: &[f32],
     ) -> Result<(f32, f32, f32), FactorError> {
-        const MIN_Z: f32 = 1e-3;
         let se3 = SE3F32::from_params(pose_params);
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
-        // Preserve z sign but enforce |z| ≥ MIN_Z.
-        let z_clamped = if pc.z.abs() < MIN_Z {
-            if pc.z >= 0.0 {
-                MIN_Z
-            } else {
-                -MIN_Z
-            }
-        } else {
-            pc.z
-        };
+        let z_clamped = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z_clamped;
         Ok((
             self.fx * pc.x * inv_z + self.cx,
@@ -640,22 +656,13 @@ impl ReprojFactor {
         pose_params: &[f32],
         point_params: &[f32],
     ) -> FactorResult<Vec<f32>> {
-        const MIN_Z: f32 = 1e-3;
         let se3 = SE3F32::from_params(pose_params);
         let r = se3.r.matrix();
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
 
-        // Clamp z to match the forward projection (keeps Jacobian finite).
-        let z = if pc.z.abs() < MIN_Z {
-            if pc.z >= 0.0 {
-                MIN_Z
-            } else {
-                -MIN_Z
-            }
-        } else {
-            pc.z
-        };
+        // Clamp z to match the forward projection.
+        let z = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z;
         let inv_z2 = inv_z * inv_z;
 
@@ -749,21 +756,12 @@ impl ReprojFactor {
         pose_params: &[f32],
         point_params: &[f32],
     ) -> FactorResult<Vec<f32>> {
-        const MIN_Z: f32 = 1e-3;
         let se3 = SE3F32::from_params(pose_params);
         let r = se3.r.matrix();
         let pw = Vec3AF32::new(point_params[0], point_params[1], point_params[2]);
         let pc = se3 * pw;
 
-        let z = if pc.z.abs() < MIN_Z {
-            if pc.z >= 0.0 {
-                MIN_Z
-            } else {
-                -MIN_Z
-            }
-        } else {
-            pc.z
-        };
+        let z = clamp_signed_z(pc.z, self.min_z);
         let inv_z = 1.0 / z;
         let inv_z2 = inv_z * inv_z;
 
@@ -794,6 +792,8 @@ impl ReprojFactor {
 }
 
 impl Factor for ReprojFactor {
+    /// Returns the pixel residual (projected minus observed) and, when requested,
+    /// its Jacobian with respect to the free pose or point parameters or both.
     fn linearize(
         &self,
         params: &[&[f32]],
@@ -842,10 +842,7 @@ impl Factor for ReprojFactor {
                 }
             };
 
-        // Cheirality (z ≤ 0) is no longer an abort. The robust loss attached
-        // to this factor saturates the residual for bad projections, while
-        // clamping z to MIN_Z below keeps the analytical Jacobian finite so
-        // the linear solve stays well-conditioned (no NaN/Inf from 1/z).
+        // Score points behind the camera with the same signed floor as the Jacobian.
         let (u, v, _z) = self.project(pose_params, point_params)?;
         let residual = vec![u - self.obs_u, v - self.obs_v];
 
@@ -913,15 +910,14 @@ impl Factor for ReprojFactor {
 
 /// Translate a [`BaParams`] robust kernel choice into a shared
 /// [`RobustLoss`] instance. Identity returns `None` so factors fall back
-/// to plain L2 (the optim solver's fast path). Tukey isn't yet exposed
-/// by `kornia-algebra::optim::losses` — caller falls back to Cauchy.
+/// to plain L2 (the optim solver's fast path).
 fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
     use crate::ransac::RobustKernelKind;
     if !params.robust_scale_sq.is_finite() || params.robust_scale_sq <= 0.0 {
         return None;
     }
     // BaParams stores the *squared* scale (matches the kornia-3d kernel
-    // surface); kornia-algebra's losses take the linear scale.
+    // surface); Huber and Cauchy take the linear scale.
     let scale = params.robust_scale_sq.sqrt();
     match params.robust {
         RobustKernelKind::Identity => None,
@@ -929,14 +925,13 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
             let arc: Arc<dyn RobustLoss> = Arc::new(l);
             arc
         }),
-        // Tukey not yet in kornia-algebra; fall back to Cauchy which is
-        // also a smooth redescender. Documented in BaParams::robust doc.
-        RobustKernelKind::Cauchy | RobustKernelKind::Tukey => {
-            CauchyLoss::new(scale).ok().map(|l| {
-                let arc: Arc<dyn RobustLoss> = Arc::new(l);
-                arc
-            })
-        }
+        RobustKernelKind::Tukey => TukeyLoss::from_scale_sq(params.robust_scale_sq)
+            .ok()
+            .map(|loss| Arc::new(loss) as Arc<dyn RobustLoss>),
+        RobustKernelKind::Cauchy => CauchyLoss::new(scale).ok().map(|l| {
+            let arc: Arc<dyn RobustLoss> = Arc::new(l);
+            arc
+        }),
     }
 }
 
@@ -955,6 +950,11 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
 ///
 /// Poses and landmarks are recentered on a scene reference point in `f64`
 /// before the `f32` solve. Results use the original world frame.
+/// Reprojection preserves the sign of depth and uses one floor on its magnitude
+/// per solve. The floor is `1e-3` times the median finite positive initial camera-space
+/// depth of scored observations, clamped to `[2^-24, 1e-3]`. It defaults to `1e-3`
+/// without such observations. The lower limit reduces overflow risk in the normal
+/// equations but clamps even valid depths below `2^-24` in very small scenes.
 ///
 /// Observations with `fixed_pose = true` hold the referenced pose constant.
 pub fn bundle_adjust(
@@ -1010,42 +1010,32 @@ pub fn bundle_adjust(
     // skipping the loss path entirely on the optim solver's L2 fast path.
     let robust_loss = build_robust_loss(params);
 
-    // Add factors. Variant per observation depends on which side is fixed.
-    for obs in observations {
+    // Fully fixed pairs never enter this solver's objective.
+    let reprojections = observations
+        .iter()
+        .filter(|o| !(o.fixed_pose && o.fixed_point));
+    let min_z = reprojection_floor(poses, points, reprojections.clone());
+    for obs in reprojections {
         if obs.pose_idx >= poses.len() || obs.point_idx >= points.len() {
             continue;
         }
 
-        match (obs.fixed_pose, obs.fixed_point) {
-            (false, false) => {
-                let pose_name = format!("pose_{}", obs.pose_idx);
-                let pt_name = format!("pt_{}", obs.point_idx);
-                let factor =
-                    Box::new(ReprojFactor::new(obs.pixel, camera).with_loss(robust_loss.clone()));
-                problem.add_factor(factor, vec![pose_name, pt_name])?;
-            }
-            (true, false) => {
-                let pt_name = format!("pt_{}", obs.point_idx);
-                let factor = Box::new(
-                    ReprojFactor::new_fixed_pose(obs.pixel, camera, pose_params[obs.pose_idx])
-                        .with_loss(robust_loss.clone()),
-                );
-                problem.add_factor(factor, vec![pt_name])?;
-            }
-            (false, true) => {
-                let pose_name = format!("pose_{}", obs.pose_idx);
-                let pt = frame.point_in(points[obs.point_idx]);
-                let factor = Box::new(
-                    ReprojFactor::new_fixed_point(obs.pixel, camera, pt.as_vec3af32().to_array())
-                        .with_loss(robust_loss.clone()),
-                );
-                problem.add_factor(factor, vec![pose_name])?;
-            }
-            (true, true) => {
-                // Both sides fixed — observation is a constant, contributes
-                // nothing to the optimization. Silently skip.
-            }
-        }
+        let mut factor = ReprojFactor::new(obs.pixel, camera, min_z);
+        factor.loss = robust_loss.clone();
+        let names = if obs.fixed_pose {
+            factor.fixed_pose = Some(pose_params[obs.pose_idx]);
+            vec![format!("pt_{}", obs.point_idx)]
+        } else if obs.fixed_point {
+            let pt = frame.point_in(points[obs.point_idx]);
+            factor.fixed_point = Some(pt.as_vec3af32().to_array());
+            vec![format!("pose_{}", obs.pose_idx)]
+        } else {
+            vec![
+                format!("pose_{}", obs.pose_idx),
+                format!("pt_{}", obs.point_idx),
+            ]
+        };
+        problem.add_factor(Box::new(factor), names)?;
     }
 
     // Run optimizer.
@@ -1117,6 +1107,45 @@ mod tests {
     use rand::RngExt;
 
     #[test]
+    fn reprojection_floor_uses_finite_positive_camera_depths() {
+        // The depth differences would disappear if the inputs were rounded to f32 first.
+        let poses = [Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.0, 0.0, -1e9))];
+        let points = [-1.0, 0.0, f64::NAN, f64::INFINITY, 0.25, 0.75, 1.0]
+            .map(|z| Vec3F64::new(0.0, 0.0, 1e9 + z));
+        let rows = [0, 1, 2, 3, usize::MAX, 4, 5, 6].map(|point_idx| BaObservation {
+            point_idx,
+            ..Default::default()
+        });
+        let floor = |rows: &[BaObservation]| reprojection_floor(&poses, &points, rows.iter());
+        assert_eq!(floor(&rows[..5]), 1e-3);
+        assert_eq!(floor(&rows[..7]), 5e-4);
+        assert_eq!(floor(&rows[7..]), 1e-3);
+        assert_eq!(clamp_signed_z(-1e-5, floor(&rows[..7])), -5e-4);
+    }
+
+    #[test]
+    fn reprojection_floor_keeps_outlier_normal_products_finite() {
+        let camera = PinholeCamera {
+            fx: 500.0,
+            fy: 500.0,
+            ..PinholeCamera::IDENTITY
+        };
+        let obs = [BaObservation::default()];
+        for depth in [1e-6, 1e-20, 1e-50] {
+            let points = [Vec3F64::new(0.0, 0.0, depth)];
+            let floor = reprojection_floor(&[Pose3d::IDENTITY], &points, obs.iter());
+            let mut factor = ReprojFactor::new([0.0; 2], &camera, floor);
+            factor.fixed_pose = Some(SE3F32::IDENTITY.to_params());
+            let result = factor.linearize(&[&[1.0, 0.0, 0.0]], true).unwrap();
+            // The z diagonal of JᵀJ squares both rows of the 2×3 point Jacobian.
+            let j = result.jacobian.unwrap();
+            let zz = j[2] * j[2] + j[5] * j[5];
+            assert!(zz.is_finite(), "depth {depth:e}, JᵀJ[2,2] {zz:e}");
+            assert_eq!(floor, 2.0_f32.powi(-24));
+        }
+    }
+
+    #[test]
     fn frame_uses_the_per_axis_median_of_observed_finite_camera_centres() {
         let at = |x, y, z| Pose3d::new(Mat3F64::IDENTITY, -Vec3F64::new(x, y, z));
         // Finite rotation and translation can still overflow in -Rᵀt.
@@ -1182,7 +1211,7 @@ mod tests {
     #[test]
     fn test_reproj_factor_zero_residual() {
         let cam = test_camera();
-        let factor = ReprojFactor::new([320.0, 240.0], &cam);
+        let factor = ReprojFactor::new([320.0, 240.0], &cam, 1e-3);
         let pose = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0f32];
         let point = [0.0, 0.0, 5.0f32];
         let result = factor.linearize(&[&pose, &point], false).unwrap();
@@ -1193,7 +1222,7 @@ mod tests {
     #[test]
     fn test_reproj_factor_jacobian_finite() {
         let cam = test_camera();
-        let factor = ReprojFactor::new([350.0, 260.0], &cam);
+        let factor = ReprojFactor::new([350.0, 260.0], &cam, 1e-3);
         let pose = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0f32];
         let point = [0.5, 0.3, 4.0f32];
         let result = factor.linearize(&[&pose, &point], true).unwrap();
@@ -1206,7 +1235,8 @@ mod tests {
     fn test_fixed_pose_factor() {
         let cam = test_camera();
         let pose = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0f32];
-        let factor = ReprojFactor::new_fixed_pose([320.0, 240.0], &cam, pose);
+        let mut factor = ReprojFactor::new([320.0, 240.0], &cam, 1e-3);
+        factor.fixed_pose = Some(pose);
         let point = [0.0, 0.0, 5.0f32];
         let result = factor.linearize(&[&point], true).unwrap();
         assert!(result.residual[0].abs() < 1e-4);
@@ -1267,7 +1297,7 @@ mod tests {
     #[test]
     fn test_analytical_vs_numerical_jacobian() {
         let cam = test_camera();
-        let factor = ReprojFactor::new([350.0, 260.0], &cam);
+        let factor = ReprojFactor::new([350.0, 260.0], &cam, 1e-3);
         let pose = [1.0, 0.0, 0.0, 0.0, 0.1, -0.05, 0.2f32];
         let point = [0.5, 0.3, 4.0f32];
 
@@ -1303,7 +1333,7 @@ mod tests {
         let pose = se3.to_params();
         let point = [1.0, -0.5, 6.0f32];
 
-        let factor = ReprojFactor::new([300.0, 250.0], &cam);
+        let factor = ReprojFactor::new([300.0, 250.0], &cam, 1e-3);
         let analytical = factor.analytical_jacobian_full(&pose, &point).unwrap();
         let numerical = numerical_jacobian(&factor, &pose, &point);
 
@@ -1481,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn tukey_falls_back_to_cauchy() -> Result<(), BaError> {
+    fn tukey_bundle_adjustment_rejects_outliers_but_keeps_their_cost() {
         let poses = [
             Pose3d::IDENTITY,
             Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.5, 0.0, 0.0)),
@@ -1501,21 +1531,31 @@ mod tests {
                 ..BaObservation::default()
             },
         ];
-        let solve = |robust| {
-            let params = BaParams {
-                robust,
-                robust_scale_sq: 4.0,
-                ..BaParams::default()
-            };
-            bundle_adjust(&poses, &points, &observations, &test_camera(), &params)
+        let params = BaParams {
+            robust: RobustKernelKind::Tukey,
+            robust_scale_sq: 4.0,
+            ..BaParams::default()
         };
-        let cauchy = solve(RobustKernelKind::Cauchy)?;
-        let tukey = solve(RobustKernelKind::Tukey)?;
-        let l2 = solve(RobustKernelKind::Identity)?;
-        assert!(cauchy.points[0].y.abs() < l2.points[0].y.abs());
-        assert_eq!(tukey.points, cauchy.points);
-        assert_eq!(tukey.final_cost, cauchy.final_cost);
-        Ok(())
+        for all_rejected in [false, true] {
+            let mut obs = observations;
+            if all_rejected {
+                obs[0].pixel[1] += 30.0;
+            }
+            let generic = bundle_adjust(&poses, &points, &obs, &test_camera(), &params).unwrap();
+            let schur = crate::ba_schur::bundle_adjust_schur(
+                &poses,
+                &points,
+                &obs,
+                &test_camera(),
+                &params,
+            )
+            .unwrap();
+            let expected = if all_rejected { 8.0 / 3.0 } else { 4.0 / 3.0 };
+            for (result, cost) in [(generic, expected), (schur, expected * 0.5)] {
+                assert!((result.points[0] - points[0]).length() < 1e-6);
+                assert!((result.final_cost - cost).abs() < 1e-6);
+            }
+        }
     }
 
     /// Pose-only BA with 1 px noise and default parameters: rounding of the cost at the optimum

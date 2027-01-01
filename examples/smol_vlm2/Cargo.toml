@@ -23,5 +23,5 @@ rerun = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
-cuda = ["kornia-vlm/flash-attn", "kornia/cuda"]
+cuda = ["kornia-vlm/cuda", "kornia-vlm/flash-attn", "kornia/cuda"]
 gstreamer = ["kornia-io/gstreamer"]

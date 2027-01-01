@@ -25,18 +25,12 @@ const PHOTOS: [&str; 3] = [
     "apriltags_tag36h11",
 ];
 
-/// Fewest annotated tags to find: `(downscale_factor, threshold_splits, tags per photo)`, with
-/// the photos in the order of [`PHOTOS`].
-///
-/// Rows with two splits count the tags found with either one. The splits find different tags, so
-/// a loss can show up in the merged count alone. Raise a count when the detector improves.
-const MIN_TAGS_FOUND: [(usize, &[f32], [usize; 3]); 6] = [
-    (1, &[0.33], [14, 24, 10]),
-    (1, &[0.5], [12, 24, 11]),
-    (1, &[0.33, 0.5], [15, 26, 14]),
-    (2, &[0.33], [11, 9, 6]),
-    (2, &[0.5], [11, 17, 7]),
-    (2, &[0.33, 0.5], [13, 21, 8]),
+/// For each downscale factor, the minimum counts for splits 0.33, 0.5 and their union.
+/// Each row follows the order of [`PHOTOS`]. A regression can show up in the union alone.
+/// Raise a count when the detector improves.
+const MIN_TAGS_FOUND: [(usize, [[usize; 3]; 3]); 2] = [
+    (1, [[14, 24, 10], [12, 24, 11], [15, 26, 14]]),
+    (2, [[11, 9, 6], [11, 17, 7], [13, 21, 8]]),
 ];
 
 /// Maximum distance in pixels between a detected corner and its annotation.
@@ -199,19 +193,21 @@ fn finds_annotated_tags_in_real_photos() {
     let photos = PHOTOS.map(|photo| (photo, load_gray(photo), load_annotations(photo)));
 
     let mut regressed = false;
-    for (downscale_factor, splits, min_found) in MIN_TAGS_FOUND {
-        let found = photos.each_ref().map(|(photo, img, annotations)| {
-            splits
-                .iter()
-                .flat_map(|&split| find_tags(photo, img, annotations, downscale_factor, split))
-                .collect::<BTreeSet<_>>()
-                .len()
+    for (downscale_factor, minima) in MIN_TAGS_FOUND {
+        let counts = photos.each_ref().map(|(photo, img, annotations)| {
+            let first = find_tags(photo, img, annotations, downscale_factor, 0.33);
+            let second = find_tags(photo, img, annotations, downscale_factor, 0.5);
+            [first.len(), second.len(), first.union(&second).count()]
         });
-        println!(
-            "downscale_factor {downscale_factor}, threshold_split {splits:?}: \
-             found {found:?}, expected at least {min_found:?}"
-        );
-        regressed |= found.iter().zip(&min_found).any(|(n, min)| n < min);
+        for (i, split) in ["0.33", "0.5", "union"].iter().enumerate() {
+            let found = counts.map(|photo| photo[i]);
+            let min_found = minima[i];
+            println!(
+                "downscale_factor {downscale_factor}, threshold_split {split}: \
+                 found {found:?}, expected at least {min_found:?}"
+            );
+            regressed |= found.iter().zip(&min_found).any(|(n, min)| n < min);
+        }
     }
     assert!(
         !regressed,

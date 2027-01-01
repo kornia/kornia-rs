@@ -21,4 +21,4 @@ rerun = { workspace = true }
 kornia = { workspace = true, features = ["v4l"] }
 
 [features]
-cuda = ["kornia/cuda"]
+cuda = ["kornia-vlm/cuda", "kornia/cuda"]

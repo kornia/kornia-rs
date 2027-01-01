@@ -1566,11 +1566,18 @@ mod tests {
             cost_tolerance: 0.0,
             ..PgoParams::default()
         };
+        // The shorter caps replay prefixes of the same solve. Sweep those in release,
+        // keeping the full damping and weight grid in debug.
+        let caps: &[usize] = if cfg!(debug_assertions) {
+            &[30]
+        } else {
+            &[3, 6, 12, 30]
+        };
         // Strong damping hides the soft modes of a long chain; mixed weights
         // shrink the gradient by many orders before the light edges are met.
         for initial_lambda in [1e-6, 1e-3, 1.0, 1e3, 1e6] {
             for odometry_weight in [1.0, 1e3, 1e6] {
-                for max_iterations in [3, 6, 12, 30] {
+                for &max_iterations in caps {
                     let (initial, mut edges) = inconsistent_helix(200, 0.02);
                     for edge in edges.iter_mut().filter(|e| e.pose_b == e.pose_a + 1) {
                         edge.weight = odometry_weight;
