@@ -562,6 +562,8 @@ pub(crate) fn reprojection_floor<'a>(
     floor.max(f64::from(f32::MIN_POSITIVE.sqrt())) as f32
 }
 
+/// Raises magnitudes below the positive floor `min_z` to `min_z`, preserving
+/// the sign of nonzero depths. Both `+0.0` and `-0.0` map to `+min_z`.
 #[inline]
 pub(crate) fn clamp_signed_z(z: f32, min_z: f32) -> f32 {
     if z.abs() < min_z {
@@ -596,6 +598,8 @@ struct ReprojFactor {
 }
 
 impl ReprojFactor {
+    /// Creates a factor from the observed pixel `obs`, the pinhole intrinsics
+    /// of `camera`, and the per-solve reprojection depth floor `min_z`.
     fn new(obs: [f32; 2], camera: &PinholeCamera, min_z: f32) -> Self {
         Self {
             obs_u: obs[0],
@@ -780,6 +784,8 @@ impl ReprojFactor {
 }
 
 impl Factor for ReprojFactor {
+    /// Returns the pixel residual (projected minus observed) and, when requested,
+    /// its Jacobian with respect to the free pose or point parameters or both.
     fn linearize(
         &self,
         params: &[&[f32]],
