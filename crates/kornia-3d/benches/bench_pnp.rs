@@ -3,11 +3,14 @@
 //! target, so changes to the PnP defaults or refinement can be A/B'd with
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
 //! The budget group compares Auto with full refinement on a larger scene. The
-//! rig groups time generalized P3P against the lifted AP3P on a three-camera rig, the
-//! rolling-shutter group the cost of de-rotation and of fitting velocity after it.
+//! rig groups time generalized P3P against the lifted AP3P on a three-camera rig, and the
+//! generalized DLT on it, the rolling-shutter group the cost of de-rotation and of fitting
+//! velocity after it.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::camera::Ray;
-use kornia_3d::pnp::rig::{ap3p_lifted, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch};
+use kornia_3d::pnp::rig::{
+    ap3p_lifted, generalized_dlt, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch,
+};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
     refine_pose_lm_analytic, solve_pnp_ransac, solve_pnp_ransac_normalized, up2p::solve_up2p_multi,
@@ -383,6 +386,38 @@ fn bench_rig(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time the generalized DLT on the first 6, 20 and 200 matches of the outlier-free rig scene,
+/// taken from the three cameras in turn.
+fn bench_rig_dlt(c: &mut Criterion) {
+    let matches = rig_scene(false);
+    let starts: Vec<usize> = (0..matches.len())
+        .filter(|&i| i == 0 || matches[i].ray.origin != matches[i - 1].ray.origin)
+        .collect();
+    assert_eq!(starts.len(), 3);
+    let ends: Vec<usize> = starts[1..].iter().copied().chain([matches.len()]).collect();
+    // Round robin over the cameras: match k of each camera, camera by camera.
+    let interleaved: Vec<RayMatch> = (0..matches.len())
+        .filter_map(|k| {
+            let camera = k % 3;
+            let i = starts[camera] + k / 3;
+            (i < ends[camera]).then(|| matches[i])
+        })
+        .collect();
+    assert_eq!(interleaved.len(), matches.len());
+    let mut group = c.benchmark_group("rig_generalized_dlt");
+    for n in [6, 20, N_POINTS] {
+        let rays = &interleaved[..n];
+        assert!(
+            generalized_dlt(rays).is_some(),
+            "the generalized DLT benchmark fixture with {n} rays must give a pose"
+        );
+        group.bench_function(BenchmarkId::from_parameter(n), |bench| {
+            bench.iter(|| std::hint::black_box(generalized_dlt(std::hint::black_box(rays))))
+        });
+    }
+    group.finish();
+}
+
 /// Time a frame of a rolling-shutter camera that turns at 1 rad/s: the default RANSAC on the
 /// points as seen, the de-rotation of the points, and both steps together.
 fn bench_rolling_shutter(c: &mut Criterion) {
@@ -472,6 +507,7 @@ criterion_group!(
     bench_three_point,
     bench_two_point,
     bench_rig,
+    bench_rig_dlt,
     bench_rolling_shutter
 );
 criterion_main!(benches);

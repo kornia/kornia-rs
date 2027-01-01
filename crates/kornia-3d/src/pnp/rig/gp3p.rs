@@ -23,6 +23,9 @@
 //! with the positive roots of the two quadratics depths that Newton's method on
 //! the three quadrics polishes and checks. The pose maps the world triangle onto
 //! the rig one.
+//!
+//! [`generalized_dlt`] is the linear solve over six or more rays from any
+//! cameras.
 
 use super::{ray_residual_sq, spread_enough, PrefixSampler, RayMatch, RigPnPResult};
 use crate::ba_affine::centroid_and_rms;
@@ -31,6 +34,7 @@ use crate::pnp::PnPError;
 use crate::pose::{quadratic_roots, Pose3d, ROOT_EPS};
 use crate::ransac::{run, Estimator, RansacConfig, ThresholdConsensus};
 use kornia_algebra::{Mat3F64, Vec3F64};
+use nalgebra::{SMatrix, SVector, SymmetricEigen};
 use std::ops::{Add, Mul, Sub};
 
 /// Solutions of the three quadrics at most (Bézout).
@@ -507,4 +511,209 @@ pub fn ransac_gp3p(
         pose_world_to_rig,
         inliers: result.inliers,
     }))
+}
+
+/// Fewest matches [`generalized_dlt`] solves from. Each ray gives two
+/// independent equations, and the homogeneous system has 12 degrees of
+/// freedom (11 for central rays, where the homogenizing unknown drops out).
+const DLT_MIN_MATCHES: usize = 6;
+/// Unknowns of the stacked system: the translation (3), the homogenizing
+/// scale (1) and the 9 entries of the rotation, row by row.
+const DLT_UNKNOWNS: usize = 13;
+/// Largest part of the scale column, after the translation is eliminated,
+/// relative to its squared norm, at which the rays count as central. That
+/// ratio is the squared sine of the column's angle to the translation
+/// columns; for lines through one point it is at most 2e-15 (rounding),
+/// measured with one origin and with origins slid up to 3 spreads along the
+/// rays.
+const DLT_CENTRAL_REL_TOL: f64 = 1e-12;
+/// Mean squared distance from the ray lines to their nearest common point, in
+/// units of the world points' squared spread, at which the rays count as
+/// central. Origins that differ by rounding alone give at most 1e-31;
+/// treating lines within 1e-10 spreads of one point as central moves the
+/// pose by about that much.
+const DLT_CENTRAL_ABS_TOL: f64 = 1e-20;
+/// Smallest ratio of the second-smallest to the largest eigenvalue of the
+/// rotation system for its null direction to count as one. Coplanar or
+/// collinear world points give at most 4e-16 (rounding). On noise-free rays a
+/// ratio `ρ` left a pose error of about `1e-16 / ρ`, a few 1e-6 at this one.
+const DLT_RANK_TOL: f64 = 1e-10;
+/// Iterations at most of the 9×9 symmetric eigensolver.
+const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
+
+/// World-to-rig pose from six or more matches, from any cameras, by a linear
+/// generalized DLT.
+///
+/// A match puts its rig-frame point `R X + t` on the line of its ray, the
+/// Plücker constraint `d × (R X + t − o) = 0` (two independent equations).
+/// In `(A, u, κ) = κ (R, t, 1)` the constraints are homogeneous,
+/// `d × (A X + u − κ o) = 0`, and the rows of every ray stack into one
+/// system in 13 unknowns. The world points are centred and scaled to unit RMS
+/// spread, and the ray origins centred on their mean and scaled alike.
+/// Least squares eliminates `u` and `κ`, which leaves a 9×9 symmetric system
+/// in `A`; its eigenvector of smallest eigenvalue (the smallest right singular
+/// vector of the rows with `u` and `κ` projected out, through their normal
+/// matrix) is `A` up to scale. `det A > 0` fixes the sign, the only sign freedom: the constraints
+/// see lines, not half-lines, so which side of its origin a point falls on
+/// cannot pick it. `A` is projected onto SO(3)
+/// ([`Mat3F64::nearest_rotation`]), the translation is the least-squares one
+/// for that rotation, and the normalization is undone.
+///
+/// The error minimised is algebraic: the distance of each point from its ray's
+/// line, every ray weighted alike, not the pixel error of [`ray_residual_sq`].
+/// The pose is a start for a nonlinear refinement.
+///
+/// Central rays (every line through one point, as when one camera sees every
+/// point) are solved, not refused. There the column of `κ` is the translation
+/// columns applied to the common point, so the 13-unknown system has a second
+/// null direction and `κ` is not observable. It is not needed: `A = κ R`
+/// gives the scale, and with `κ` dropped the system is the central DLT, whose
+/// rotation system has a one-dimensional null space for six or more rays on
+/// points that are not coplanar. `κ` is dropped when the lines pass within
+/// 1e-10 spreads of one point, or through one point up to rounding relative
+/// to the spread of the origins.
+///
+/// # Arguments
+///
+/// * `matches` - At least 6 matches from any cameras of the rig, in the rig
+///   frame. The ray directions need not be unit.
+///
+/// # Returns
+///
+/// The world-to-rig pose, `X_rig = R X_world + t`, with `R` in SO(3), or
+/// `None` when:
+///
+/// - there are fewer than 6 matches;
+/// - a value is not finite, a direction has zero length, or the world points
+///   coincide;
+/// - the rotation system has more than one null direction (coplanar or
+///   collinear world points, all rays parallel);
+/// - the pose is not finite;
+/// - half of the points or more fall behind their rays, which no pose can
+///   explain.
+///
+/// # Errors
+///
+/// This function is infallible; degenerate input returns `None`.
+///
+/// # Example
+///
+/// ```rust
+/// use kornia_3d::camera::Ray;
+/// use kornia_3d::pnp::rig::{generalized_dlt, RayMatch};
+/// use kornia_algebra::Vec3F64;
+///
+/// // Two cameras 20 cm apart see eight points; the rig sits at the world origin.
+/// let matches: Vec<RayMatch> = (0..8)
+///     .map(|i| {
+///         let origin = Vec3F64::new(if i % 2 == 0 { 0.1 } else { -0.1 }, 0.0, 0.0);
+///         let point = Vec3F64::new((i % 4) as f64 - 1.5, (i / 4) as f64 - 0.5, 3.0 + (i % 3) as f64);
+///         let direction = (point - origin).normalize();
+///         RayMatch { ray: Ray { origin, direction }, axis: direction, point_world: point, pixel_scale: 450.0 }
+///     })
+///     .collect();
+/// let pose = generalized_dlt(&matches).unwrap();
+/// assert!(pose.translation.length() < 1e-9);
+/// assert!(pose.rotation_defect() < 1e-12);
+/// ```
+pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
+    if matches.len() < DLT_MIN_MATCHES {
+        return None;
+    }
+    let count = matches.len() as f64;
+    let mean = |of: fn(&RayMatch) -> Vec3F64| {
+        matches.iter().fold(Vec3F64::ZERO, |acc, m| acc + of(m)) / count
+    };
+    let centre = mean(|m| m.point_world);
+    let origin_centre = mean(|m| m.ray.origin);
+    let squared_spread = matches
+        .iter()
+        .map(|m| (m.point_world - centre).dot(m.point_world - centre))
+        .sum::<f64>();
+    let size = (squared_spread / count).sqrt();
+    // Only finite and nonzero here: the degeneracy checks below are relative.
+    if !(size.is_finite() && size > 0.0) {
+        return None;
+    }
+
+    // Each ray adds the rows of [d]ₓ [I | −o | I ⊗ Xᵀ] over y = [u, κ, A by rows].
+    let mut normal = SMatrix::<f64, DLT_UNKNOWNS, DLT_UNKNOWNS>::zeros();
+    let mut row = SVector::<f64, DLT_UNKNOWNS>::zeros();
+    for m in matches {
+        let x = ((m.point_world - centre) / size).to_array();
+        let o = (m.ray.origin - origin_centre) / size;
+        let d = m.ray.direction.normalize();
+        for s in [
+            Vec3F64::new(0.0, -d.z, d.y),
+            Vec3F64::new(d.z, 0.0, -d.x),
+            Vec3F64::new(-d.y, d.x, 0.0),
+        ] {
+            let s_entries = s.to_array();
+            row.fixed_rows_mut::<3>(0).copy_from_slice(&s_entries);
+            row[3] = -s.dot(o);
+            for (r, &sr) in s_entries.iter().enumerate() {
+                for (c, &xc) in x.iter().enumerate() {
+                    row[4 + 3 * r + c] = sr * xc;
+                }
+            }
+            normal.ger(1.0, &row, &row, 1.0);
+        }
+    }
+    // Also catches a zero-length direction, which normalizes to NaN.
+    if !normal.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    // Σ (I − d dᵀ): positive definite unless every ray is parallel.
+    let translation_solve = normal.fixed_view::<3, 3>(0, 0).into_owned().cholesky()?;
+    let coupling = normal.fixed_view::<3, 10>(0, 3).into_owned();
+    let reduced = normal.fixed_view::<10, 10>(3, 3).into_owned()
+        - coupling.transpose() * translation_solve.solve(&coupling);
+    // Σ |d × (o − v)|² at the point v nearest to every line: zero for central rays.
+    let central_residual = reduced[(0, 0)];
+    let mut rotation_system = reduced.fixed_view::<9, 9>(1, 1).into_owned();
+    if central_residual > DLT_CENTRAL_REL_TOL * normal[(3, 3)]
+        && central_residual > DLT_CENTRAL_ABS_TOL * count
+    {
+        let scale_column = reduced.fixed_view::<9, 1>(1, 0);
+        rotation_system -= scale_column * scale_column.transpose() / central_residual;
+    }
+
+    let eigen = SymmetricEigen::try_new(rotation_system, f64::EPSILON, DLT_MAX_EIGEN_ITERATIONS)?;
+    let mut order: [usize; 9] = std::array::from_fn(|k| k);
+    order.sort_by(|&i, &j| eigen.eigenvalues[i].total_cmp(&eigen.eigenvalues[j]));
+    let (second, largest) = (eigen.eigenvalues[order[1]], eigen.eigenvalues[order[8]]);
+    if !(largest.is_finite() && second > DLT_RANK_TOL * largest) {
+        return None;
+    }
+    let a = eigen.eigenvectors.column(order[0]);
+    let scaled_rotation =
+        Mat3F64::from_cols_array(&[a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]]);
+    let det = scaled_rotation.determinant();
+    if !(det.is_finite() && det != 0.0) {
+        return None;
+    }
+    let rotation = (scaled_rotation * det.signum()).nearest_rotation()?;
+
+    // The least-squares u for A = R and κ = 1.
+    let mut known = SVector::<f64, 10>::zeros();
+    known[0] = 1.0;
+    known
+        .fixed_rows_mut::<9>(1)
+        .copy_from_slice(&rotation.transpose().to_cols_array());
+    let u = -translation_solve.solve(&(coupling * known));
+    // P − ō = s (R (X − c)/s + t')  ⇒  t = s t' + ō − R c.
+    let translation = Vec3F64::new(u[0], u[1], u[2]) * size + origin_centre - rotation * centre;
+    if !(rotation.is_finite() && translation.to_array().iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let pose = Pose3d::new(rotation, translation);
+    let in_front = matches
+        .iter()
+        .filter(|m| {
+            let p = pose.transform_point(&m.point_world) - m.ray.origin;
+            p.dot(m.ray.direction) > 0.0
+        })
+        .count();
+    (2 * in_front > matches.len()).then_some(pose)
 }
