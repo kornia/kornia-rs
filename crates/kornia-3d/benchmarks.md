@@ -43,7 +43,9 @@ branch ran interleaved, three rounds. Each cell is the criterion median in µs, 
 The table above is from the 2026-12-27 run, whose timed closures did not pass their inputs
 through `black_box`. Since `9678dd8d` they do, and the bench also prints the fastest of 5 rounds of
 200 calls per case next to Criterion's estimate, as `bench_linalg` does. A separate run at
-`9678dd8d` (2027-01-01, same machine and flags, three rounds back to back) gave the values below,
+`9678dd8d` (2027-01-01, same machine and flags, three rounds back to back; the timed code is
+the same at the PR head, whose later commits change only docs, the printed prefix and an import
+path) gave the values below,
 each round's Criterion median next to its best-of line. Other jobs kept the machine's load average
 at 4 to 5 during the run, so these times are up to 60 % above the table above and vary more
 between rounds.

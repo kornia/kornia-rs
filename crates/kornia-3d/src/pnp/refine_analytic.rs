@@ -2025,7 +2025,8 @@ mod tests {
     }
 
     /// Every pixel of both cameras 50 px off with every point in front: Tukey rejects all
-    /// of them, at the start and after iterating.
+    /// of them at the start pose, so the solve fails before its first iteration whatever
+    /// `max_iterations` is.
     #[test]
     fn tukey_rejecting_every_rig_observation_is_a_refinement_failure() {
         let camera = rig_camera();
