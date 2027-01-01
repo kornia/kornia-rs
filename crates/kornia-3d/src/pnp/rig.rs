@@ -97,7 +97,7 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
         *pixel = Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32);
     }
     // kornia's AP3P is f32: centre and scale the points so its rounding is relative.
-    let (centre, scale) = centroid_and_rms(&matches.map(|m| m.point_world));
+    let (centre, scale) = centroid_and_rms(matches.map(|m| m.point_world));
     if !spread_enough(scale) {
         return Vec::new();
     }

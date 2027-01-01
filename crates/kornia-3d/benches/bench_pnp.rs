@@ -390,18 +390,14 @@ fn bench_rig(c: &mut Criterion) {
 /// taken from the three cameras in turn.
 fn bench_rig_dlt(c: &mut Criterion) {
     let matches = rig_scene(false);
-    let starts: Vec<usize> = (0..matches.len())
-        .filter(|&i| i == 0 || matches[i].ray.origin != matches[i - 1].ray.origin)
+    // The scene lists the cameras one after another; take match k of each in turn.
+    let cameras: Vec<&[RayMatch]> = matches
+        .chunk_by(|a, b| a.ray.origin == b.ray.origin)
         .collect();
-    assert_eq!(starts.len(), 3);
-    let ends: Vec<usize> = starts[1..].iter().copied().chain([matches.len()]).collect();
-    // Round robin over the cameras: match k of each camera, camera by camera.
+    assert_eq!(cameras.len(), 3);
     let interleaved: Vec<RayMatch> = (0..matches.len())
-        .filter_map(|k| {
-            let camera = k % 3;
-            let i = starts[camera] + k / 3;
-            (i < ends[camera]).then(|| matches[i])
-        })
+        .flat_map(|k| cameras.iter().filter_map(move |camera| camera.get(k)))
+        .copied()
         .collect();
     assert_eq!(interleaved.len(), matches.len());
     let mut group = c.benchmark_group("rig_generalized_dlt");

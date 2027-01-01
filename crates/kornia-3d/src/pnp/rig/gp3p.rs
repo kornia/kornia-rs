@@ -33,7 +33,7 @@ use crate::camera::{roots_between, roots_in};
 use crate::pnp::PnPError;
 use crate::pose::{quadratic_roots, Pose3d, ROOT_EPS};
 use crate::ransac::{run, Estimator, RansacConfig, ThresholdConsensus};
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
 use nalgebra::{SMatrix, SVector, SymmetricEigen};
 use std::ops::{Add, Mul, Sub};
 
@@ -300,8 +300,8 @@ fn gp3p_into(matches: &[RayMatch; 3], out: &mut Vec<Pose3d>) {
     {
         return;
     }
-    let (centre, size) = centroid_and_rms(&matches.map(|m| m.point_world));
-    let (origin_centre, _) = centroid_and_rms(&matches.map(|m| m.ray.origin));
+    let (centre, size) = centroid_and_rms(matches.map(|m| m.point_world));
+    let (origin_centre, _) = centroid_and_rms(matches.map(|m| m.ray.origin));
     // Only finite and nonzero here: the degeneracy checks below are relative.
     let usable = |length: f64| length.is_finite() && length > 0.0;
     if !usable(size) || matches.iter().any(|m| !usable(m.ray.direction.length())) {
@@ -535,8 +535,12 @@ const DLT_CENTRAL_REL_TOL: f64 = 1e-12;
 const DLT_CENTRAL_ABS_TOL: f64 = 1e-20;
 /// Smallest ratio of the second-smallest to the largest eigenvalue of the
 /// rotation system for its null direction to count as one. Coplanar or
-/// collinear world points give at most 4e-16 (rounding). On noise-free rays a
-/// ratio `ρ` left a pose error of about `1e-16 / ρ`, a few 1e-6 at this one.
+/// collinear world points give at most 4e-16 (rounding). The system is a
+/// normal matrix, so the ratio is the square of the stacked rows' singular
+/// value ratio, and on noise-free rays a ratio `ρ` left a pose error of about
+/// `1e-16 / ρ`: a few 1e-6 at this one. Raising it refuses more minimal sets
+/// and lowering it accepts worse ones; at 1e-10, 2 of 2000 random 6-ray
+/// three-camera sets are refused and the worst accepted error is 1.3e-6.
 const DLT_RANK_TOL: f64 = 1e-10;
 /// Iterations at most of the 9×9 symmetric eigensolver.
 const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
@@ -552,12 +556,16 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// spread, and the ray origins centred on their mean and scaled alike.
 /// Least squares eliminates `u` and `κ`, which leaves a 9×9 symmetric system
 /// in `A`; its eigenvector of smallest eigenvalue (the smallest right singular
-/// vector of the rows with `u` and `κ` projected out, through their normal
-/// matrix) is `A` up to scale. `det A > 0` fixes the sign, the only sign freedom: the constraints
-/// see lines, not half-lines, so which side of its origin a point falls on
-/// cannot pick it. `A` is projected onto SO(3)
-/// ([`Mat3F64::nearest_rotation`]), the translation is the least-squares one
-/// for that rotation, and the normalization is undone.
+/// vector of the rows with `u` and `κ` projected out) is `A` up to scale.
+/// Forming the normal matrix squares the condition number of the rows, which
+/// halves the digits of a nearly degenerate solve: the rank test
+/// (`DLT_RANK_TOL`) refuses the worst of those, and the noise-free error of
+/// the ones it accepts reaches about 1.3e-6 on six rays. `det A > 0` fixes
+/// the sign, the only sign freedom: the constraints see lines, not
+/// half-lines, so which side of its origin a point falls on cannot pick it.
+/// `A` is projected onto SO(3) ([`Mat3F64::nearest_rotation`]), the
+/// translation is the least-squares one for that rotation, and the
+/// normalization is undone.
 ///
 /// The error minimised is algebraic: the distance of each point from its ray's
 /// line, every ray weighted alike, not the pixel error of [`ray_residual_sq`].
@@ -576,7 +584,9 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// # Arguments
 ///
 /// * `matches` - At least 6 matches from any cameras of the rig, in the rig
-///   frame. The ray directions need not be unit.
+///   frame. The ray directions need not be unit: lengths from about 1e-160 to
+///   1e150 give the same pose. Points and origins in units that put their
+///   values beyond about 1e150 or below about 1e-160 give `None`.
 ///
 /// # Returns
 ///
@@ -589,8 +599,8 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// - the rotation system has more than one null direction (coplanar or
 ///   collinear world points, all rays parallel);
 /// - the pose is not finite;
-/// - half of the points or more fall behind their rays, which no pose can
-///   explain.
+/// - the pose, which fits lines, puts half of the points or more behind their
+///   rays.
 ///
 /// # Errors
 ///
@@ -621,16 +631,8 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         return None;
     }
     let count = matches.len() as f64;
-    let mean = |of: fn(&RayMatch) -> Vec3F64| {
-        matches.iter().fold(Vec3F64::ZERO, |acc, m| acc + of(m)) / count
-    };
-    let centre = mean(|m| m.point_world);
-    let origin_centre = mean(|m| m.ray.origin);
-    let squared_spread = matches
-        .iter()
-        .map(|m| (m.point_world - centre).dot(m.point_world - centre))
-        .sum::<f64>();
-    let size = (squared_spread / count).sqrt();
+    let (centre, size) = centroid_and_rms(matches.iter().map(|m| m.point_world));
+    let (origin_centre, _) = centroid_and_rms(matches.iter().map(|m| m.ray.origin));
     // Only finite and nonzero here: the degeneracy checks below are relative.
     if !(size.is_finite() && size > 0.0) {
         return None;
@@ -642,12 +644,9 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     for m in matches {
         let x = ((m.point_world - centre) / size).to_array();
         let o = (m.ray.origin - origin_centre) / size;
-        let d = m.ray.direction.normalize();
-        for s in [
-            Vec3F64::new(0.0, -d.z, d.y),
-            Vec3F64::new(d.z, 0.0, -d.x),
-            Vec3F64::new(-d.y, d.x, 0.0),
-        ] {
+        // The columns of [d]ₓᵀ are the rows of [d]ₓ.
+        let skew_rows = SO3F64::hat(m.ray.direction.normalize()).transpose();
+        for s in [skew_rows.x_axis(), skew_rows.y_axis(), skew_rows.z_axis()] {
             let s_entries = s.to_array();
             row.fixed_rows_mut::<3>(0).copy_from_slice(&s_entries);
             row[3] = -s.dot(o);
@@ -680,13 +679,19 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     }
 
     let eigen = SymmetricEigen::try_new(rotation_system, f64::EPSILON, DLT_MAX_EIGEN_ITERATIONS)?;
-    let mut order: [usize; 9] = std::array::from_fn(|k| k);
-    order.sort_by(|&i, &j| eigen.eigenvalues[i].total_cmp(&eigen.eigenvalues[j]));
-    let (second, largest) = (eigen.eigenvalues[order[1]], eigen.eigenvalues[order[8]]);
+    let values = eigen.eigenvalues.as_slice();
+    let smallest_but = |skip: Option<usize>| {
+        (0..values.len())
+            .filter(|&k| Some(k) != skip)
+            .min_by(|&i, &j| values[i].total_cmp(&values[j]))
+    };
+    let smallest = smallest_but(None)?;
+    let second = values[smallest_but(Some(smallest))?];
+    let largest = values.iter().copied().max_by(f64::total_cmp)?;
     if !(largest.is_finite() && second > DLT_RANK_TOL * largest) {
         return None;
     }
-    let a = eigen.eigenvectors.column(order[0]);
+    let a = eigen.eigenvectors.column(smallest);
     let scaled_rotation =
         Mat3F64::from_cols_array(&[a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]]);
     let det = scaled_rotation.determinant();

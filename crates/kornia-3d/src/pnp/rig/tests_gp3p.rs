@@ -2,8 +2,10 @@
 
 use super::gp3p::{polish, residual_size, Pair};
 use super::*;
+use crate::pnp::epnp::solve_epnp;
 use crate::pnp::p3p::solve_p3p_multi;
-use kornia_algebra::{Mat3AF32, Vec2F32, SO3F64};
+use crate::pnp::EPnPParams;
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F64};
 use rand::{rngs::ChaCha12Rng, RngExt, SeedableRng};
 use std::f64::consts::PI;
 
@@ -1059,7 +1061,11 @@ fn generalized_dlt_degenerate_input_gives_no_pose() {
         ("coplanar points, one camera", central_coplanar),
         ("collinear points", collinear),
         ("parallel rays", parallel),
-        ("one match twelve times", vec![good[0]; 12]),
+        // Ten equations for the pose's eleven or twelve: caught by the rank test.
+        (
+            "five rays, one seen twice",
+            [&good[..5], &good[..1]].concat(),
+        ),
         ("coincident points", edit(&|_, m| m.point_world = anchor)),
         (
             "zero direction",
@@ -1109,5 +1115,64 @@ fn generalized_dlt_degenerate_input_gives_no_pose() {
     ];
     for (label, matches) in cases {
         assert!(generalized_dlt(&matches).is_none(), "{label}");
+    }
+}
+
+/// EPnP of the same observations, as pixels of the camera, lifted to the rig.
+fn epnp_on_rig(matches: &[RayMatch], camera: &Pose3d) -> Pose3d {
+    let k = Mat3AF32::from_cols_array(&[FX as f32, 0.0, 0.0, 0.0, FX as f32, 0.0, 0.0, 0.0, 1.0]);
+    let world: Vec<Vec3AF32> = matches
+        .iter()
+        .map(|m| m.point_world.as_vec3af32())
+        .collect();
+    let image: Vec<Vec2F32> = matches
+        .iter()
+        .map(|m| {
+            let b = camera.rotation.transpose() * m.ray.direction;
+            Vec2F32::new((FX * b.x / b.z) as f32, (FX * b.y / b.z) as f32)
+        })
+        .collect();
+    let fit = solve_epnp(&world, &image, &k, None, &EPnPParams::default()).unwrap();
+    camera.compose(&Pose3d::new(
+        Mat3F64::from(fit.rotation),
+        Vec3F64::from(fit.translation),
+    ))
+}
+
+/// The rays of one off-centre camera against EPnP on the same observations:
+/// the two agree where both apply. Over 500 scenes, noise-free with 20 rays
+/// they were at most 7e-7 rad and 5.1e-6 m apart (EPnP's `f32`; the DLT was
+/// within 6e-15 rad of the truth); with 1 px on 50 rays at most 0.39° and
+/// 83 mm apart, 0.05° at the median, about the size of each one's own error.
+#[test]
+fn generalized_dlt_agrees_with_epnp_on_one_camera() {
+    let mut rng = ChaCha12Rng::seed_from_u64(35);
+    for (noise_px, n, max_turn, max_shift, max_median_turn) in [
+        (0.0, 20, 1e-5, 2e-5, 1e-5),
+        (1.0, 50, 0.6f64.to_radians(), 0.125, 0.1f64.to_radians()),
+    ] {
+        let mut apart: Vec<(f64, f64)> = (0..500)
+            .map(|_| {
+                let camera = random_rig(&mut rng, 1)[0];
+                let truth = random_pose(&mut rng);
+                let matches = rig_scene(&mut rng, &[camera], &truth, n, noise_px, |_| false);
+                pose_error(
+                    &generalized_dlt(&matches).unwrap(),
+                    &epnp_on_rig(&matches, &camera),
+                )
+            })
+            .collect();
+        apart.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let worst_turn = apart[apart.len() - 1].0;
+        let worst_shift = apart.iter().fold(0.0f64, |m, e| m.max(e.1));
+        let median_turn = apart[apart.len() / 2].0;
+        println!(
+            "generalized_dlt against EPnP, {n} rays, {noise_px} px: at most {worst_turn:.2e} rad \
+             and {worst_shift:.2e} m apart, median {median_turn:.2e} rad"
+        );
+        assert!(
+            worst_turn < max_turn && worst_shift < max_shift && median_turn < max_median_turn,
+            "{noise_px} px: {worst_turn} rad, {worst_shift} m, median {median_turn} rad"
+        );
     }
 }
