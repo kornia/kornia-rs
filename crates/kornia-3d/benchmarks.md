@@ -26,10 +26,6 @@ off: L2 at 20, 200 and 1000 points, and Huber (4 px) at 200 points with 25 % out
 `two_camera` cases see every second observation through a second camera turned 0.5 rad and 12 cm
 to the side. Main ran only the `mono_*` cases, as a throwaway copy of the group; main and the
 branch ran interleaved, three rounds. Each cell is the criterion median in µs, per round.
-The bench also prints the fastest of 5 rounds of 200 calls per case next to Criterion's estimate,
-as `bench_linalg` does. One run on the branch after merging main `a1e3dd07` (2027-01-01, same
-machine and flags) gave 1.88, 15.00, 76.48 and 16.11 µs for the `mono_*` cases and 1.78, 13.94,
-67.78, 15.12, 16.73 and 17.95 µs for the `rig_*` cases, in table order.
 
 | Case | main | branch |
 |---|--:|--:|
@@ -43,6 +39,27 @@ machine and flags) gave 1.88, 15.00, 76.48 and 16.11 µs for the `mono_*` cases 
 | `rig_huber/200` | | 15.69, 16.15, 15.68 |
 | `rig_two_camera_l2/200` | | 16.83, 17.18, 16.81 |
 | `rig_two_camera_huber/200` | | 19.12, 18.72, 18.70 |
+
+The table above is from the 2026-12-27 run, whose timed closures did not pass their inputs
+through `black_box`. Since `9678dd8d` they do, and the bench also prints the fastest of 5 rounds of
+200 calls per case next to Criterion's estimate, as `bench_linalg` does. A separate run at
+`9678dd8d` (2027-01-01, same machine and flags, three rounds back to back) gave the values below,
+each round's Criterion median next to its best-of line. Other jobs kept the machine's load average
+at 4 to 5 during the run, so these times are up to 60 % above the table above and vary more
+between rounds.
+
+| Case | Criterion median, µs | Best of 5 × 200 calls, µs |
+|---|--:|--:|
+| `mono_l2/20` | 2.25, 2.29, 2.04 | 2.31, 2.37, 2.09 |
+| `mono_l2/200` | 18.06, 17.99, 17.57 | 17.65, 18.77, 17.34 |
+| `mono_l2/1000` | 90.07, 82.59, 82.57 | 84.50, 83.62, 90.19 |
+| `mono_huber/200` | 19.33, 18.26, 22.10 | 17.29, 18.00, 19.16 |
+| `rig_l2/20` | 2.36, 2.21, 1.91 | 2.04, 2.04, 1.85 |
+| `rig_l2/200` | 17.28, 17.18, 17.22 | 17.15, 16.15, 17.44 |
+| `rig_l2/1000` | 80.14, 79.09, 79.82 | 80.06, 75.98, 87.61 |
+| `rig_huber/200` | 16.34, 17.00, 18.47 | 22.94, 16.22, 16.49 |
+| `rig_two_camera_l2/200` | 26.79, 21.11, 18.92 | 24.44, 19.40, 18.11 |
+| `rig_two_camera_huber/200` | 22.62, 19.61, 23.66 | 21.34, 20.25, 20.49 |
 
 kornia-slam's rig LM core (`rig_pnp.rs` at kornia-slam `71f4e3d`, its `refine` and helpers
 ported verbatim into a throwaway bench group; the patch is in #2058) on the same observations

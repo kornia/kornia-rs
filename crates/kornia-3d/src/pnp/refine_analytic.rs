@@ -1938,6 +1938,121 @@ mod tests {
         Ok(())
     }
 
+    /// `scene`'s points and truth on a two-camera rig: even observations in the primary
+    /// camera, odd ones in a second camera turned 0.5 rad and 12 cm to the side. `offset`
+    /// moves the pixels of the observations it returns `Some` for.
+    fn two_camera_scene<'a>(
+        camera: &'a PinholeCamera,
+        side_from_primary: &'a Pose3d,
+        offset: impl Fn(usize) -> Option<[f64; 2]>,
+    ) -> (Vec<RigObservation<'a>>, Pose3d) {
+        let (world, _, _, truth) = scene(false);
+        let truth = Pose3d::new(truth.r, truth.t);
+        let observations = world
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let extrinsic = (i % 2 == 1).then_some(side_from_primary);
+                let point_world = Vec3F64::from(*p);
+                let p_primary = truth.transform_point(&point_world);
+                let pc = extrinsic.map_or(p_primary, |e| e.transform_point(&p_primary));
+                let [du, dv] = offset(i).unwrap_or([0.0; 2]);
+                RigObservation {
+                    point_world,
+                    pixel: [
+                        camera.fx * pc.x / pc.z + camera.cx + du,
+                        camera.fy * pc.y / pc.z + camera.cy + dv,
+                    ],
+                    camera,
+                    camera_from_primary: extrinsic,
+                }
+            })
+            .collect();
+        (observations, truth)
+    }
+
+    fn tukey_params() -> LMRefineParams {
+        LMRefineParams {
+            robust: RobustKernelKind::Tukey,
+            ..params()
+        }
+    }
+
+    /// Tukey (5 px cutoff) on a two-camera rig with gross outliers in both cameras
+    /// recovers the pose; L2 from the same start does not.
+    #[test]
+    fn tukey_recovers_the_rig_pose_with_outliers_in_both_cameras() -> Result<(), PnPError> {
+        let camera = rig_camera();
+        let side_from_primary =
+            Pose3d::new(rotation([0.0, 0.5, 0.0]), Vec3F64::new(-0.12, 0.0, 0.0));
+        let outliers = [4, 5, 22, 37];
+        let (observations, truth) = two_camera_scene(&camera, &side_from_primary, |i| {
+            outliers.contains(&i).then_some([40.0, -30.0])
+        });
+        assert!(outliers.iter().any(|i| i % 2 == 0) && outliers.iter().any(|i| i % 2 == 1));
+        let start = Pose3d::new(
+            rotation([0.003, -0.002, 0.001]) * truth.rotation,
+            truth.translation + Vec3F64::new(0.004, -0.003, 0.002),
+        );
+        let pose_error = |pose: &Pose3d| {
+            let dr = SO3F64::from_matrix(&(pose.rotation * truth.rotation.transpose())).log();
+            (dr.length(), (pose.translation - truth.translation).length())
+        };
+        let params = tukey_params();
+        let refined = refine_rig_pose_lm_analytic(&observations, &start, &params, true)?;
+        assert!(refined.converged && refined.num_iterations > 1);
+        let (dr, dt) = pose_error(&refined.pose);
+        assert!(dr < 1e-8 && dt < 1e-6, "{dr:e} rad, {dt:e}");
+        // At the refined pose the outliers, and only they, get zero Tukey weight.
+        let pose = Pose {
+            r: refined.pose.rotation,
+            t: refined.pose.translation,
+        };
+        for (i, o) in observations.observations().enumerate() {
+            let [ru, rv] = o.residual(o.in_camera(&pose));
+            let weight = RobustKernelKind::Tukey.weight(ru * ru + rv * rv, 25.0);
+            if outliers.contains(&i) {
+                assert_eq!(weight, 0.0, "observation {i}");
+            } else {
+                assert!(weight > 0.999, "observation {i}: {weight}");
+            }
+        }
+        let l2 =
+            refine_rig_pose_lm_analytic(&observations, &start, &LMRefineParams::default(), true)?;
+        let (_, dt) = pose_error(&l2.pose);
+        assert!(dt > 1e-3, "L2 {dt:e}");
+        Ok(())
+    }
+
+    /// Every pixel of both cameras 50 px off with every point in front: Tukey rejects all
+    /// of them, at the start and after iterating.
+    #[test]
+    fn tukey_rejecting_every_rig_observation_is_a_refinement_failure() {
+        let camera = rig_camera();
+        let side_from_primary =
+            Pose3d::new(rotation([0.0, 0.5, 0.0]), Vec3F64::new(-0.12, 0.0, 0.0));
+        let (observations, truth) =
+            two_camera_scene(&camera, &side_from_primary, |_| Some([50.0, 0.0]));
+        let problem = Problem {
+            data: observations.as_slice(),
+            kernel: (RobustKernelKind::Tukey, 25.0),
+        };
+        let start = Pose {
+            r: truth.rotation,
+            t: truth.translation,
+        };
+        assert!(problem.in_front(&start));
+        for max_iterations in [0, 10] {
+            let params = tukey_params().with_max_iterations(max_iterations);
+            let result = refine_rig_pose_lm_analytic(&observations, &truth, &params, false);
+            assert!(
+                matches!(&result, Err(PnPError::RefinementFailed(reason))
+                    if reason == "Tukey rejected every correspondence"),
+                "{max_iterations}: {result:?}"
+            );
+        }
+    }
+
     #[test]
     fn invalid_rig_input_is_refused() {
         let camera = rig_camera();

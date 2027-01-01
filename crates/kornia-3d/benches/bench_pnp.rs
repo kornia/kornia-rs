@@ -25,7 +25,6 @@ use kornia_imgproc::calibration::{
     CameraIntrinsic,
 };
 use rand::{rngs::StdRng, RngExt, SeedableRng};
-use std::hint::black_box;
 use std::time::Instant;
 
 const N_POINTS: usize = 200;
@@ -272,15 +271,11 @@ fn rig_observations<'a>(
         .collect()
 }
 
-/// Time `refine_pose_lm_analytic` and `refine_rig_pose_lm_analytic` on the same scenes, from the
-/// start of [`bench_refine_pose_lm`]: one camera (`mono_*`, `rig_*`), and two cameras
-/// (`rig_two_camera_*`, every second observation seen through the allocation test's extrinsic,
-/// with the same pixel noise). Huber has 25 % outliers. With `KORNIA_REFINE_OBSERVATIONS` set,
-/// writes the observations, start and refined poses for `bench_poselib_refine.py`.
-/// Time `solve` as `group/name/n` with Criterion, then print the fastest of `ROUNDS` batches of
-/// `CALLS` calls next to Criterion's estimate, as `bench_linalg` does.
+/// Time `solve` as `group_name/name/n` in `group` with Criterion, then print the fastest of
+/// `ROUNDS` batches of `CALLS` calls next to Criterion's estimate, as `bench_linalg` does.
 fn bench_best_of<T>(
     group: &mut BenchmarkGroup<'_, WallTime>,
+    group_name: &str,
     name: &str,
     n: usize,
     solve: impl Fn() -> T,
@@ -300,17 +295,23 @@ fn bench_best_of<T>(
     for _ in 0..ROUNDS {
         let start = Instant::now();
         for _ in 0..CALLS {
-            black_box(solve());
+            std::hint::black_box(solve());
         }
         best_us = best_us.min(start.elapsed().as_secs_f64() * 1e6 / CALLS as f64);
     }
     println!(
-        "refine_pose_lm_analytic/{name}/{n} best of {ROUNDS} rounds of {CALLS} calls: {best_us:.2} us/call"
+        "{group_name}/{name}/{n} best of {ROUNDS} rounds of {CALLS} calls: {best_us:.2} us/call"
     );
 }
 
+/// Time `refine_pose_lm_analytic` and `refine_rig_pose_lm_analytic` on the same scenes, from the
+/// start of [`bench_refine_pose_lm`]: one camera (`mono_*`, `rig_*`), and two cameras
+/// (`rig_two_camera_*`, every second observation seen through the allocation test's extrinsic,
+/// with the same pixel noise). Huber has 25 % outliers. With `KORNIA_REFINE_OBSERVATIONS` set,
+/// writes the observations, start and refined poses for `bench_poselib_refine.py`.
 fn bench_refine_analytic(c: &mut Criterion) {
-    let mut group = c.benchmark_group("refine_pose_lm_analytic");
+    const GROUP: &str = "refine_pose_lm_analytic";
+    let mut group = c.benchmark_group(GROUP);
     let rotation = SO3F32::exp(Vec3AF32::new(0.0, 13.0f32.to_radians(), 0.0)).matrix();
     let translation = Vec3AF32::new(0.22, -0.12, 4.03);
     let start = Pose3d::new(Mat3F64::from(rotation), Vec3F64::from(translation));
@@ -356,12 +357,12 @@ fn bench_refine_analytic(c: &mut Criterion) {
         if !two_cameras {
             let mono = || {
                 refine_pose_lm_analytic(
-                    black_box(&world),
-                    black_box(&image),
-                    black_box(&k),
-                    black_box(&rotation),
-                    black_box(&translation),
-                    black_box(params),
+                    std::hint::black_box(&world),
+                    std::hint::black_box(&image),
+                    std::hint::black_box(&k),
+                    std::hint::black_box(&rotation),
+                    std::hint::black_box(&translation),
+                    std::hint::black_box(params),
                     false,
                 )
             };
@@ -369,20 +370,20 @@ fn bench_refine_analytic(c: &mut Criterion) {
                 mono().is_ok_and(|r| r.converged == Some(true)),
                 "mono {name}/{n}"
             );
-            bench_best_of(&mut group, &format!("mono_{name}"), n, mono);
+            bench_best_of(&mut group, GROUP, &format!("mono_{name}"), n, mono);
         }
         let refine = || {
             refine_rig_pose_lm_analytic(
-                black_box(&rig),
-                black_box(&start),
-                black_box(params),
+                std::hint::black_box(&rig),
+                std::hint::black_box(&start),
+                std::hint::black_box(params),
                 false,
             )
         };
         let refined = refine().ok().filter(|r| r.converged);
         let refined = refined.unwrap_or_else(|| panic!("rig {name}/{n}: {:?}", refine()));
         let id = if two_cameras { "rig_two_camera" } else { "rig" };
-        bench_best_of(&mut group, &format!("{id}_{name}"), n, refine);
+        bench_best_of(&mut group, GROUP, &format!("{id}_{name}"), n, refine);
         let scale = if params.robust == RobustKernelKind::Huber {
             params.robust_scale_sq.sqrt()
         } else {
@@ -593,11 +594,9 @@ fn bench_rig(c: &mut Criterion) {
     let matches = rig_scene(true);
     assert!(ransac_gp3p(&matches, 4.0, 1000, 0).unwrap().is_some());
     let mut group = c.benchmark_group("rig_ransac_200_40pct_outliers");
-    group.bench_function("gp3p", |b| {
-        b.iter(|| ransac_gp3p(black_box(&matches), 4.0, 1000, 0))
-    });
+    group.bench_function("gp3p", |b| b.iter(|| ransac_gp3p(&matches, 4.0, 1000, 0)));
     group.bench_function("lifted_ap3p", |b| {
-        b.iter(|| ransac_lifted_ap3p(black_box(&matches), black_box(first_camera), 4.0, 1000, 0))
+        b.iter(|| ransac_lifted_ap3p(&matches, first_camera, 4.0, 1000, 0))
     });
     group.finish();
 }
