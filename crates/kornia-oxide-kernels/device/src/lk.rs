@@ -119,15 +119,6 @@ pub unsafe fn lk_scharr_i16(src: *const u8, dx: *mut i16, dy: *mut i16, w: i32, 
     }
 }
 
-/// Butterfly order is fixed across GPUs and mirrored by track.cu.
-#[inline(always)]
-fn sum(mut value: f32) -> f32 {
-    for bit in (0..5).rev() {
-        value += warp::shuffle_xor_f32_sync(u32::MAX, value, 1 << bit);
-    }
-    value
-}
-
 /// Track one 21×21 window per 32-thread block at a single pyramid level.
 /// # Arguments
 /// Packed w×h planes: images `prev`, `next` and previous Scharr gradients `gx`, `gy`. Border `mode` is
@@ -157,30 +148,19 @@ pub unsafe fn lk_track_f32(
     eps2: f32,
     threshold: f32,
 ) {
+    use warp::reduce_sum_f32 as sum;
     let lane = warp::lane_id() as usize;
-    // Literal slot indices let the compiler keep this lane's patch in registers.
-    macro_rules! taps {
-        ($k:ident, $slot:ident, $body:block) => {
-            taps!($k, $slot, $body; 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
-        };
-        ($k:ident, $slot:ident, $body:block; $($i:literal),+) => {
-            $(let $k = lane + 32 * $i;
-              if $k < 441 { const $slot: usize = $i; $body })+
-        };
-    }
-    let window = |x: f32, y: f32| {
-        let inside = x >= 10.0 && y >= 10.0 && (x as i32) < w - 11 && (y as i32) < h - 11;
-        let (a, b) = (x - x.floor(), y - y.floor());
-        let (tl, tr, bl, br) = ((1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b);
-        #[inline(always)]
-        move |src: *const f32, axis: u32, k: usize| {
-            let (ox, oy) = (k as i32 % 21 - 10, k as i32 / 21 - 10);
-            if inside && (mode != 3 || axis == 0) {
-                let base = (y as i32 + oy) as usize * w as usize + (x as i32 + ox) as usize;
-                // SAFETY: the interior test includes both bilinear neighbors.
-                let at = |d| unsafe { *src.add(base + d) };
-                return at(0) * tl + at(1) * tr + at(w as usize) * bl + at(w as usize + 1) * br;
-            }
+    // Keep the Reflect101 Scharr stencil out of the 14 unrolled interior samples.
+    let border = {
+        #[inline(never)]
+        |prev, src, axis, mode, w: i32, h: i32, x, y, ox, oy| {
+            // SAFETY: both inputs are global planes. Each tap maps (u, v) into w × h.
+            let load = |p: *const f32, u: i32, v: i32| unsafe {
+                let val: f32;
+                let ptr = p.add(v as usize * w as usize + u as usize);
+                cuda_device::ptx_asm!("ld.global.f32 %0, [%1];", out("=f") val, in("l") ptr as u64);
+                val
+            };
             let coord = |c: f32, d: i32, n: i32| {
                 if mode == 3 {
                     return (c.floor() as i32 + d, c - c.floor());
@@ -204,12 +184,9 @@ pub unsafe fn lk_track_f32(
                     let mut g = 0.0;
                     for r in -1..=1 {
                         for c in -1..=1 {
-                            let pos = reflect(v + r, h) as usize * w as usize
-                                + reflect(u + c, w) as usize;
+                            let px = load(prev, reflect(u + c, w), reflect(v + r, h));
                             let (d, s) = if axis == 1 { (c, r) } else { (r, c) };
-                            let weight = if s == 0 { 0.3125 } else { 0.09375 };
-                            // SAFETY: reflect maps every neighbor into the packed plane.
-                            g += unsafe { *prev.add(pos) } * (d as f32 * weight);
+                            g += px * (d as f32 * if s == 0 { 0.3125 } else { 0.09375 });
                         }
                     }
                     return g;
@@ -219,13 +196,28 @@ pub unsafe fn lk_track_f32(
                     _ if u >= w || v >= h => (i.min(w - 1), j.min(h - 1)),
                     _ => (u, v),
                 };
-                // SAFETY: coordinates are in bounds after reflection or replication.
-                unsafe { *src.add(v as usize * w as usize + u as usize) }
+                load(src, u, v)
             };
-            tap(i, j) * ((1.0 - a) * (1.0 - b))
-                + tap(i + 1, j) * (a * (1.0 - b))
-                + tap(i, j + 1) * ((1.0 - a) * b)
-                + tap(i + 1, j + 1) * (a * b)
+            let (l, t) = (1.0 - a, 1.0 - b);
+            let top = tap(i, j) * (l * t) + tap(i + 1, j) * (a * t);
+            top + tap(i, j + 1) * (l * b) + tap(i + 1, j + 1) * (a * b)
+        }
+    };
+    let window = |x: f32, y: f32| {
+        let r = if mode == 3 { 11 } else { 10 };
+        let inside =
+            x >= r as f32 && y >= r as f32 && (x as i32) < w - r - 1 && (y as i32) < h - r - 1;
+        let (a, b) = (x - x.floor(), y - y.floor());
+        let (tl, tr, bl, br) = ((1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b);
+        move |src: *const f32, axis: u32, k: usize| {
+            let (ox, oy) = (k as i32 % 21 - 10, k as i32 / 21 - 10);
+            if inside {
+                let base = (y as i32 + oy) as usize * w as usize + (x as i32 + ox) as usize;
+                // SAFETY: bounds include both bilinear neighbors and the Scharr halo in mode 3.
+                let at = |d| unsafe { *src.add(base + d) };
+                return at(0) * tl + at(1) * tr + at(w as usize) * bl + at(w as usize + 1) * br;
+            }
+            border(prev, src, axis, mode, w, h, x, y, ox, oy)
         }
     };
     let fits = |p: f32, n: i32| match mode {
@@ -246,11 +238,15 @@ pub unsafe fn lk_track_f32(
         if valid(x, y) {
             let (origin, mut patch) = (window(x, y), [(0.0, 0.0, 0.0); 14]);
             let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-            taps!(k, SLOT, {
-                let (dx, dy) = (origin(gx, 1, k), origin(gy, 2, k));
-                patch[SLOT] = (origin(prev, 0, k), dx, dy);
-                (xx, xy, yy) = (xx + dx * dx, xy + dx * dy, yy + dy * dy);
-            });
+            #[unroll]
+            for slot in 0..14 {
+                let k = lane + 32 * slot;
+                if k < 441 {
+                    let (dx, dy) = (origin(gx, 1, k), origin(gy, 2, k));
+                    patch[slot] = (origin(prev, 0, k), dx, dy);
+                    (xx, xy, yy) = (xx + dx * dx, xy + dx * dy, yy + dy * dy);
+                }
+            }
             let (a, b, c) = (sum(xx), sum(xy), sum(yy));
             let det = a * c - b * b;
             let eigen = (a + c - PtxOps::sqrt((a - c) * (a - c) + 4.0 * b * b)) * 0.5 / 441.0;
@@ -260,14 +256,18 @@ pub unsafe fn lk_track_f32(
                 let (inv, mut it) = (1.0 / det, 0);
                 while (it < limit || scale == 1.0) && valid(x + u, y + v) {
                     let (dest, mut d, mut e) = (window(x + u, y + v), 0.0, 0.0);
-                    taps!(k, SLOT, {
-                        let (t, dx, dy) = patch[SLOT];
-                        let r = dest(next, 0, k) - t;
-                        match it == limit {
-                            true => d += r.abs(),
-                            false => (d, e) = (d - dx * r, e - dy * r),
+                    #[unroll]
+                    for slot in 0..14 {
+                        let k = lane + 32 * slot;
+                        if k < 441 {
+                            let (t, dx, dy) = patch[slot];
+                            let r = dest(next, 0, k) - t;
+                            match it == limit {
+                                true => d += r.abs(),
+                                false => (d, e) = (d - dx * r, e - dy * r),
+                            }
                         }
-                    });
+                    }
                     d = sum(d);
                     if it == limit {
                         error = d / 441.0;
