@@ -1,4 +1,4 @@
-//! Operations shared by the text decoder layers.
+//! Operations shared by the text decoder and the vision encoder.
 
 use super::weights::{f32_from_bf16, Qwen35Weights, WeightsError};
 use super::{Qwen35Error, TextConfig};
@@ -46,6 +46,11 @@ pub(super) fn check_len(what: &str, got: usize, expected: usize) -> Result<(), D
     )))
 }
 
+/// Returns a [`DecoderError::InvalidInput`] that describes the problem as `reason`.
+pub(super) fn invalid_input(reason: &str) -> DecoderError {
+    DecoderError::InvalidInput(reason.to_string())
+}
+
 /// Vector of `len` zeros, or [`Qwen35Error::InvalidConfig`] where `vec!` would abort.
 pub(super) fn try_zeros(what: &str, len: usize) -> Result<Vec<f32>, Qwen35Error> {
     let mut buffer = Vec::new();
@@ -71,15 +76,43 @@ impl Bf16Matrix {
         rows: usize,
         cols: usize,
     ) -> Result<Self, DecoderError> {
-        if rows == 0 || cols == 0 {
-            let reason = format!("`{name}` has an empty shape [{rows}, {cols}]");
+        Self::load_flat(weights, name, rows, &[cols])
+    }
+
+    /// Loads a nonempty `BF16` tensor of shape `[rows, inner..]` and flattens `inner` to columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen35Error::InvalidConfig`] if `rows` or an element of `inner` is zero, and
+    /// [`DecoderError::Weights`] if the tensor is missing, cannot be read or has another shape or
+    /// dtype. The buffer uses `vec!`, which aborts if it cannot be allocated.
+    pub(crate) fn load_flat(
+        weights: &Qwen35Weights,
+        name: &str,
+        rows: usize,
+        inner: &[usize],
+    ) -> Result<Self, DecoderError> {
+        let shape = [&[rows], inner].concat();
+        if shape.contains(&0) {
+            let reason = format!("`{name}` has an empty shape {shape:?}");
             return Err(Qwen35Error::InvalidConfig(reason).into());
         }
-        // The checkpoint has this shape, so the product cannot overflow.
-        weights.require_shape(name, &[rows, cols])?;
+        // The checkpoint has this shape, so the products cannot overflow.
+        weights.require_shape(name, &shape)?;
+        let cols = inner.iter().product();
         let mut data = vec![0; rows * cols];
         weights.read_bf16_into(name, &mut data)?;
         Ok(Self { rows, cols, data })
+    }
+
+    /// Number of rows, the length of the output of [`matvec`](Self::matvec).
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Number of columns, the length of the input of [`matvec`](Self::matvec).
+    pub(super) fn cols(&self) -> usize {
+        self.cols
     }
 
     /// Writes row `row`, which must exist, to `out`.
@@ -106,6 +139,12 @@ impl Bf16Matrix {
 }
 
 /// Loads a nonempty `BF16` or `F32` tensor of shape `[len]`.
+///
+/// # Errors
+///
+/// Returns [`Qwen35Error::InvalidConfig`] if `len` is zero, and [`DecoderError::Weights`] if the
+/// tensor is missing, cannot be read or has another shape or dtype. The buffer uses `vec!`, which
+/// aborts if it cannot be allocated.
 pub(crate) fn load_f32_1d(
     weights: &Qwen35Weights,
     name: &str,
@@ -129,8 +168,7 @@ pub(crate) fn rms_norm_zero_centered(
     out: &mut [f32],
 ) -> Result<(), DecoderError> {
     if weight.is_empty() {
-        let reason = "norm of an empty slice".to_string();
-        return Err(DecoderError::InvalidInput(reason));
+        return Err(invalid_input("norm of an empty slice"));
     }
     check_len("norm input", x.len(), weight.len())?;
     check_len("norm output", out.len(), weight.len())?;
