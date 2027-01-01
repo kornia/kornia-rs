@@ -72,7 +72,20 @@ pub struct Ray {
 }
 
 /// A camera whose model is chosen at runtime.
+///
+/// # Serialization
+///
+/// With the `serde` feature, a camera is stored as its variant name and the
+/// fields of its model, e.g. `{"Pinhole": {"fx": 500.0, ...}}` in JSON. A text
+/// format may parse a number one rounding step off. JSON has no non-finite
+/// numbers: a writer may save a NaN or infinite parameter as `null` without an
+/// error, and loading that `null` fails.
+///
+/// Parameters are not validated on load, here or in the model types: a zero or
+/// negative focal length, or a non-finite value where the format can hold one,
+/// is accepted. Check the parameters of a camera read from an untrusted source.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Camera {
     /// Pinhole with Brown-Conrady distortion.
     Pinhole(PinholeCamera),
@@ -501,5 +514,41 @@ mod tests {
             }
         );
         assert_eq!(dst, [Some(sentinel)]);
+    }
+
+    /// Literal JSON, so that renaming a stored variant or field fails.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn camera_loads_from_literal_json() {
+        let cases = [
+            (
+                r#"{"Pinhole": {"fx": 458.654, "fy": 457.296, "cx": 367.215, "cy": 248.375,
+                    "k1": -0.28340811, "k2": 0.07395907, "p1": 0.00019359, "p2": 1.76187114e-05}}"#,
+                Camera::Pinhole(radtan()),
+            ),
+            (
+                r#"{"Fisheye": {"fx": 461.64, "fy": 459.72, "cx": 732.95, "cy": 720.54,
+                    "k1": 0.0344, "k2": -0.0216, "k3": 0.0031, "k4": -0.0005}}"#,
+                Camera::Fisheye(kannala_brandt()),
+            ),
+            (
+                r#"{"Fisheye624": {"f": 610.0, "cx": 704.0, "cy": 705.0,
+                    "k": [0.1, -0.2, 0.3, -0.4, 0.5, -0.6], "p": [0.001, -0.002],
+                    "s": [0.01, 0.02, 0.03, 0.04]}}"#,
+                Camera::Fisheye624(Fisheye624Camera {
+                    f: 610.0,
+                    cx: 704.0,
+                    cy: 705.0,
+                    k: [0.1, -0.2, 0.3, -0.4, 0.5, -0.6],
+                    p: [0.001, -0.002],
+                    s: [0.01, 0.02, 0.03, 0.04],
+                }),
+            ),
+        ];
+        for (json, expected) in cases {
+            let camera: Camera = serde_json::from_str(json).unwrap();
+            // `Camera` has no `PartialEq`; `Debug` prints every field exactly.
+            assert_eq!(format!("{camera:?}"), format!("{expected:?}"));
+        }
     }
 }

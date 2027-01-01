@@ -27,6 +27,28 @@ pub enum Pose3dError {
 ///
 /// The transform follows:
 /// `p_cam = R_cw * p_world + t_cw`.
+///
+/// # Serialization
+///
+/// With the `serde` feature, a pose is stored as `translation`, `[x, y, z]`,
+/// and `rotation`, a unit quaternion `[x, y, z, w]`, both world to camera:
+///
+/// ```json
+/// {"translation": [1.0, 2.0, 3.0], "rotation": [0.0, 0.0, 0.0, 1.0]}
+/// ```
+///
+/// - Saving returns an error when `rotation` is not a rotation, i.e. when
+///   `max |RᵀR - I|` or `|det R - 1|` exceeds `1e-6`, and when a component is
+///   not finite. Call [`Pose3d::orthonormalized`] first on a drifted pose.
+/// - Loading returns an error when the quaternion norm differs from 1 by more
+///   than `1e-3`, and when a component is not finite. A quaternion within that
+///   tolerance, e.g. `[0, 0, 0.7071, 0.7071]`, is normalized.
+///
+/// A round trip is not bit for bit, because the rotation matrix is converted to
+/// a quaternion and back. A rigid rotation comes back equal up to `f64`
+/// rounding, and one that drifted within the saving tolerance comes back as the
+/// nearest rotation. The translation is stored as is, but a text format may
+/// parse a number one rounding step off.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose3d {
     /// Rotation from world frame to camera frame.

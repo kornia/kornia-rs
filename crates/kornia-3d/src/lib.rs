@@ -10,6 +10,8 @@
 //!   another thread, each call sleeps that thread while the pool works, and
 //!   the CPU governor may lower the clock (2x slower on one rayon thread on a
 //!   Jetson Orin).
+//! - `serde`: `Serialize` and `Deserialize` for [`camera::Camera`], its model
+//!   types and [`pose::Pose3d`]. Each of the two documents its stored form.
 //!
 //! # Reproducible RANSAC
 //!

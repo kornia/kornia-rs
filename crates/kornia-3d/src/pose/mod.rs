@@ -41,6 +41,9 @@ pub use triangulation_ext::{
 mod pose3d;
 pub use pose3d::*;
 
+#[cfg(feature = "serde")]
+mod pose3d_serde;
+
 mod lm_pose;
 pub use lm_pose::{refine_pose_lm, LmPoseConfig};
 
