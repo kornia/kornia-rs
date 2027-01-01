@@ -122,7 +122,7 @@ fn unified_memory_keeps_host_tracking() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Device preparation is supported, but every f32 tracker is host-only.
+/// Rebuilding changes residency. Mixed pairs must never reach a CPU sampler.
 #[test]
 fn device_pyramid_rebuild_and_tracker_guards() -> Result<(), Box<dyn std::error::Error>> {
     let stream = default_stream();
@@ -158,7 +158,7 @@ fn device_pyramid_rebuild_and_tracker_guards() -> Result<(), Box<dyn std::error:
         clone.levels()[0].to_host_owned()?.as_slice(),
         img.as_slice()
     );
-    for (prev, next) in [(&clone, &cpu), (&cpu, &clone), (&clone, &p)] {
+    for (prev, next) in [(&clone, &cpu), (&cpu, &clone)] {
         assert!(matches!(
             calc_optical_flow_pyr_lk_with_pyramids(prev, next, &[], None, &params),
             Err(PyrLKError::Image(ImageError::UnsupportedDevice))
@@ -178,5 +178,238 @@ fn device_pyramid_rebuild_and_tracker_guards() -> Result<(), Box<dyn std::error:
     p.compute_gradients()?;
     assert_eq!(bits(p.levels()), bits(cpu.levels()));
     assert_eq!(bits(&p.grad_x), bits(&cpu.grad_x));
+    Ok(())
+}
+
+/// Reject still permits a fractional tap on the last pixel. When the
+/// diagonal neighbor is missing, bilinear_interpolation reuses the top left.
+#[test]
+fn lk_track_f32_last_column_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
+    use kornia_oxide_kernels as oxide;
+    let s = default_stream();
+    if !oxide::IS_STUB && s.context().compute_capability()? >= oxide::MIN_SM {
+        oxide::__private::kernel(&s, oxide::entry::LK_TRACK_F32)?;
+    }
+    let size = ImageSize {
+        width: 21,
+        height: 21,
+    };
+    let mut src = Image::<f32, 1>::from_size_val(size, 0.)?;
+    src.as_slice_mut()[10 * 21 + 10] = 1.;
+    let mut dst = Image::<f32, 1>::from_size_val(size, 0.)?;
+    dst.as_slice_mut()[20] = 1.;
+    let params = PyrLKParams {
+        max_level: 0,
+        max_iter: 0,
+        border_mode: BorderMode::Reject,
+        ..Default::default()
+    };
+    let pts = [[10.5, 10.5]];
+    let cpu = calc_optical_flow_pyr_lk(&src, &dst, &pts, None, &params)?;
+    let mut a = build_lk_pyramid(&src.to_cuda(&s)?, 0)?;
+    a.compute_gradients()?;
+    let b = build_lk_pyramid(&dst.to_cuda(&s)?, 0)?;
+    let cuda = calc_optical_flow_pyr_lk_with_pyramids(&a, &b, &pts, None, &params)?;
+    assert_eq!(cpu.status, [1]);
+    assert_eq!(cpu.error, [2.0 / 441.0]);
+    assert_same_result(&cpu, &cuda);
+    Ok(())
+}
+
+const BORDER_MODES: [BorderMode; 4] = [
+    BorderMode::Clamp,
+    BorderMode::Mirror,
+    BorderMode::Reject,
+    BorderMode::Reflect101,
+];
+
+// Interior, border, outside and non-finite coordinates for a 127 × 91 image.
+const TRACK_POINTS: [[f32; 2]; 9] = [
+    [60.75, 42.25],
+    [10., 11.125],
+    [0.125, 0.375],
+    [126.75, 90.125],
+    [-2.25, 43.],
+    [32., -10.75],
+    [99., 75.25],
+    [f32::NAN, 0.],
+    [f32::INFINITY, 10.],
+];
+
+/// CPU SIMD and CUDA sum in different orders. Compare the returned coordinates
+/// and mean absolute patch error on normalized images.
+#[test]
+fn lk_track_f32_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    const POSITION_TOL_PX: f32 = 5e-4;
+    const ERROR_TOL: f32 = 5e-6;
+
+    let stream = default_stream();
+    let src = texture(127, 91, 0., 0.)?.map(|&v| v / 255.0)?;
+    let dst = texture(127, 91, 0.375, -0.625)?.map(|&v| v / 255.0)?;
+    let pts = &TRACK_POINTS;
+    let mut a = build_lk_pyramid(&src.to_cuda(&stream)?, 3)?;
+    a.compute_gradients()?;
+    let b = build_lk_pyramid(&dst.to_cuda(&stream)?, 3)?;
+    for border_mode in BORDER_MODES {
+        let params = PyrLKParams {
+            border_mode,
+            ..Default::default()
+        };
+        let cpu = calc_optical_flow_pyr_lk(&src, &dst, pts, None, &params)?;
+        let gpu = calc_optical_flow_pyr_lk_with_pyramids(&a, &b, pts, None, &params)?;
+        assert_eq!(cpu.status.len(), pts.len());
+        assert_eq!(cpu.status, gpu.status, "{border_mode:?}");
+        assert_eq!(cpu.status[0], 1);
+        for (i, &status) in cpu.status.iter().enumerate() {
+            if status == 0 {
+                continue;
+            }
+            for axis in 0..2 {
+                let delta = (cpu.next_pts[i][axis] - gpu.next_pts[i][axis]).abs();
+                assert!(
+                    delta <= POSITION_TOL_PX,
+                    "{border_mode:?} point {i} axis {axis}: {delta} px"
+                );
+            }
+            let delta = (cpu.error[i] - gpu.error[i]).abs();
+            assert!(
+                delta <= ERROR_TOL,
+                "{border_mode:?} point {i} error: {delta}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cover pyramid truncation, two streams, skipped levels and every border policy.
+#[test]
+fn lk_track_f32_nvrtc_fallback_bit_exact() -> Result<(), Box<dyn std::error::Error>> {
+    use kornia_oxide_kernels as oxide;
+    let stream = default_stream();
+    if !oxide::IS_STUB && stream.context().compute_capability()? >= oxide::MIN_SM {
+        oxide::__private::kernel(&stream, oxide::entry::LK_TRACK_F32)?;
+    }
+    let other = stream.context().new_stream()?;
+    let pts = TRACK_POINTS;
+    let guesses = pts.map(|[x, y]| [x + 0.25, y - 0.5]);
+    let src = texture(127, 91, 0., 0.)?;
+    let dst = texture(127, 91, 0.375, -0.625)?;
+    let mut a = build_lk_pyramid(&src.to_cuda(&stream)?, 4)?;
+    let b = build_lk_pyramid(&dst.to_cuda(&other)?, 3)?;
+    a.compute_gradients()?;
+    for border_mode in BORDER_MODES {
+        for (max_iter, use_initial_flow, term_criteria) in [
+            (0, true, TermCriteria::Count),
+            (3, true, TermCriteria::Eps),
+            (30, false, TermCriteria::Both),
+        ] {
+            let params = PyrLKParams {
+                border_mode,
+                max_iter,
+                use_initial_flow,
+                term_criteria,
+                ..Default::default()
+            };
+            let gpu =
+                calc_optical_flow_pyr_lk_with_pyramids(&a, &b, &pts, Some(&guesses), &params)?;
+            let fallback = device::track(&a, &b, &pts, Some(&guesses), &params, true)?;
+            assert_same_result(&gpu, &fallback);
+            let cpu = calc_optical_flow_pyr_lk(&src, &dst, &pts, Some(&guesses), &params)?;
+            assert_eq!(cpu.status, gpu.status, "{border_mode:?}, {max_iter}");
+            assert_eq!(gpu.status[0], 1);
+            assert_eq!(&gpu.status[7..], &[0, 0]);
+            if max_iter == 0 {
+                assert_eq!(gpu.next_pts[0], guesses[0]);
+            }
+            if max_iter == 30 {
+                let [x, y] = gpu.next_pts[0];
+                assert!((x - 61.125).hypot(y - 41.625) < 0.1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No stale derivative reuse after a rebuild, even with an empty point list.
+#[test]
+fn lk_track_f32_guards() -> Result<(), Box<dyn std::error::Error>> {
+    let s = default_stream();
+    let frame = texture(41, 37, 0., 0.)?.to_cuda(&s)?;
+    let mut a = build_lk_pyramid(&frame, 3)?;
+    let b = build_lk_pyramid(&frame, 3)?;
+    let p = PyrLKParams::default();
+    let run = |a, b, params| calc_optical_flow_pyr_lk_with_pyramids(a, b, &[], None, params);
+    a.compute_gradients()?;
+    assert!(run(&a, &b, &p)?.status.is_empty());
+    let bad_window = PyrLKParams {
+        win_size: 19,
+        ..p.clone()
+    };
+    assert!(matches!(
+        run(&a, &b, &bad_window),
+        Err(PyrLKError::InvalidWindowSize(19))
+    ));
+    let short = build_lk_pyramid(&frame, 2)?;
+    assert!(matches!(
+        run(&a, &short, &p),
+        Err(PyrLKError::InvalidPrecomputedLevels { next_levels: 3, .. })
+    ));
+    let wrong = build_lk_pyramid(&texture(41, 38, 0., 0.)?.to_cuda(&s)?, 3)?;
+    assert!(matches!(
+        run(&a, &wrong, &p),
+        Err(PyrLKError::InvalidPrecomputedSizes { .. })
+    ));
+    let different = build_lk_pyramid(
+        &texture(41, 37, 0., 0.)?.to_cuda(&separate_context().default_stream())?,
+        3,
+    )?;
+    assert!(matches!(
+        run(&a, &different, &p),
+        Err(PyrLKError::Image(ImageError::DeviceMismatch))
+    ));
+    let init = PyrLKParams {
+        use_initial_flow: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        run(&a, &b, &init),
+        Err(PyrLKError::InitialFlowMissing)
+    ));
+    assert!(matches!(
+        calc_optical_flow_pyr_lk_with_pyramids(&a, &b, &[[0., 0.]], Some(&[]), &init),
+        Err(PyrLKError::InitialFlowLengthMismatch { .. })
+    ));
+    a.rebuild(&frame, 3)?;
+    assert!(matches!(
+        calc_optical_flow_pyr_lk_with_pyramids(&a, &b, &[], None, &p),
+        Err(PyrLKError::InvalidPrecomputedLevels {
+            grad_x_levels: 0,
+            ..
+        })
+    ));
+    for (w, h) in [(1, 1), (1, 35), (51, 1), (41, 37)] {
+        let mut blank = build_lk_pyramid(
+            &Image::zeros_cuda(
+                ImageSize {
+                    width: w,
+                    height: h,
+                },
+                &s,
+            )?,
+            3,
+        )?;
+        blank.compute_gradients()?;
+        let pts = [[0.25, 0.75]];
+        for border_mode in BORDER_MODES {
+            let params = PyrLKParams {
+                border_mode,
+                ..p.clone()
+            };
+            let out = calc_optical_flow_pyr_lk_with_pyramids(&blank, &blank, &pts, None, &params)?;
+            assert_eq!(out.next_pts, pts);
+            assert_eq!(out.status, [0]);
+            assert_eq!(out.error, [0.]);
+        }
+    }
     Ok(())
 }

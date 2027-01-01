@@ -1,6 +1,6 @@
 //! Lucas–Kanade optical flow with pyramids.
 //! With `cuda`, [`LkPyramid`] and [`LkPyramidU8`] support device-resident
-//! levels and gradients. Only the u8 tracker accepts CUDA pyramids.
+//! levels, gradients and tracking.
 //!
 //! The f32 tracker defaults to [`BorderMode::Clamp`]. Select [`BorderMode::Reflect101`]
 //! for reflected image samples and zero padding outside the derivative planes.
@@ -1640,7 +1640,7 @@ fn track_feature(
 /// A tracker keeps the pyramid of the last frame: build each frame once with
 /// [`build_lk_pyramid`] (or [`LkPyramid::rebuild`] into a spare), compute its
 /// gradients when it becomes the previous frame, and call
-/// [`calc_optical_flow_pyr_lk_with_pyramids`]. The result is bit-identical to
+/// [`calc_optical_flow_pyr_lk_with_pyramids`]. On the CPU the result is bit-identical to
 /// [`calc_optical_flow_pyr_lk`] on the two images.
 #[derive(Clone)]
 pub struct LkPyramid {
@@ -1868,7 +1868,7 @@ impl LkPyramid {
 ///
 /// For host images, equivalent to [`build_lk_pyramid`] on both images plus
 /// [`LkPyramid::compute_gradients`] on `prev_img`'s pyramid.
-/// The f32 tracker requires host-accessible images.
+/// This representation requires host-accessible images. For CUDA use [`build_lk_pyramid`].
 pub fn build_lk_precomputed(
     prev_img: &Image<f32, 1>,
     next_img: &Image<f32, 1>,
@@ -1954,10 +1954,11 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 
 /// Compute sparse pyramidal LK flow between two prebuilt [`LkPyramid`]s.
 ///
-/// Gives the same result as [`calc_optical_flow_pyr_lk`] on the two images,
+/// On the CPU this gives the same result as [`calc_optical_flow_pyr_lk`],
 /// bit for bit. A tracker builds each frame's pyramid once: the `next`
 /// pyramid of one call becomes the `prev` pyramid of the following call
 /// after [`LkPyramid::compute_gradients`].
+/// CUDA uploads points and guesses, then waits for results. Rounding can change the iteration count.
 ///
 /// # Arguments
 ///
@@ -1989,7 +1990,7 @@ pub fn calc_optical_flow_pyr_lk_with_precomputed(
 /// * [`PyrLKError::InitialFlowMissing`] or
 ///   [`PyrLKError::InitialFlowLengthMismatch`] for a missing or mis-sized
 ///   `next_pts_in` when `params.use_initial_flow` is set.
-/// * [`PyrLKError::Image`] with [`ImageError::UnsupportedDevice`] for device pyramids.
+/// * [`PyrLKError::Image`] for mixed devices, different contexts or CUDA errors.
 pub fn calc_optical_flow_pyr_lk_with_pyramids(
     prev: &LkPyramid,
     next: &LkPyramid,
@@ -2000,7 +2001,7 @@ pub fn calc_optical_flow_pyr_lk_with_pyramids(
     check_max_level(params.max_level)?;
     #[cfg(feature = "cuda")]
     if prev.device.is_some() || next.device.is_some() {
-        return Err(ImageError::UnsupportedDevice.into());
+        return device::track(prev, next, prev_pts, next_pts_in, params, false);
     }
     // Level `k` of a pyramid depends only on the levels below it, so the
     // first `max_level + 1` levels of a taller pyramid equal a pyramid built
