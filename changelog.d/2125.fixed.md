@@ -1,0 +1,1 @@
+Both PnP refiners now support `Tukey` and return `RefinementFailed` when it rejects every correspondence. Both bundle adjustment solvers now use `TukeyLoss` instead of falling back to Cauchy, so results can change for `Tukey` users.

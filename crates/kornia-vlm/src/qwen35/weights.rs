@@ -220,11 +220,13 @@ impl Qwen35Weights {
     }
 
     /// Number of tensors.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.tensors.len()
     }
 
     /// Tensor names in lexicographic order.
+    #[cfg(test)]
     pub(crate) fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
     }
@@ -235,6 +237,7 @@ impl Qwen35Weights {
     }
 
     /// Whether the checkpoint has the optional multi-token prediction head (`mtp.*`).
+    #[cfg(test)]
     pub(crate) fn has_mtp(&self) -> bool {
         self.tensor_names().any(|name| name.starts_with("mtp."))
     }
@@ -246,6 +249,7 @@ impl Qwen35Weights {
     /// Returns [`WeightsError::MissingTensor`] for an unknown name and
     /// [`WeightsError::ShapeMismatch`] unless `dst` has [`TensorInfo::num_bytes`] bytes, both
     /// before writing. After [`WeightsError::Io`] the contents of `dst` are unspecified.
+    #[cfg(test)]
     pub(crate) fn read_bytes_into(&self, name: &str, dst: &mut [u8]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
         let mut file = info.open(name, 1, dst.len())?;
@@ -256,8 +260,8 @@ impl Qwen35Weights {
     ///
     /// # Errors
     ///
-    /// Returns [`WeightsError::InvalidDType`] for another dtype and otherwise the errors of
-    /// [`read_bytes_into`](Self::read_bytes_into), with lengths in elements.
+    /// Returns [`WeightsError::MissingTensor`], [`WeightsError::InvalidDType`] or, for a `dst` of
+    /// another length, [`WeightsError::ShapeMismatch`]. Only [`WeightsError::Io`] can change `dst`.
     pub(crate) fn read_f32_into(&self, name: &str, dst: &mut [f32]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
         match info.dtype {
@@ -276,7 +280,7 @@ impl Qwen35Weights {
     /// # Errors
     ///
     /// Returns [`WeightsError::InvalidDType`] for another dtype and otherwise the errors of
-    /// [`read_bytes_into`](Self::read_bytes_into), with lengths in elements.
+    /// [`read_f32_into`](Self::read_f32_into).
     pub(crate) fn read_bf16_into(&self, name: &str, dst: &mut [u16]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
         if info.dtype != Dtype::BF16 {

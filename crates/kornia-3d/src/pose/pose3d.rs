@@ -3,10 +3,25 @@
 //! [`Pose3d::yaw`] returns the camera/body heading about world `+Z`, and
 //! [`Pose3d::planar`] projects a pose onto the horizontal ground plane (`z = 0`).
 
-use kornia_algebra::{Mat3F64, Mat4F64, Vec3F64, Vec4F64, SE3F64, SO3F64};
+use kornia_algebra::{Mat3F64, Mat4F64, QuatF64, Vec3F64, Vec4F64, SE3F64, SO3F64};
 
 // Minimum horizontal X-axis projection before falling back to local +Y at pitch ±pi/2.
 const YAW_GIMBAL_LOCK_TOL: f64 = 1e-12;
+
+/// Errors when constructing a [`Pose3d`] from a quaternion and translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Pose3dError {
+    /// All four quaternion components are zero.
+    #[error("a zero quaternion cannot represent a rotation")]
+    ZeroQuaternion,
+    /// At least one quaternion component is NaN or infinite.
+    #[error("quaternion components must be finite")]
+    NonFiniteQuaternion,
+    /// At least one translation component is NaN or infinite.
+    #[error("translation components must be finite")]
+    NonFiniteTranslation,
+}
 
 /// A rigid 3D pose that maps points from world frame to camera frame.
 ///
@@ -43,6 +58,88 @@ impl Pose3d {
     /// Convert to `(R, t)`.
     pub fn to_rt(&self) -> (Mat3F64, Vec3F64) {
         (self.rotation, self.translation)
+    }
+
+    /// Create a world-to-camera pose from a quaternion and translation.
+    ///
+    /// # Arguments
+    ///
+    /// * `q` - World-to-camera rotation in `(x, y, z, w)` order, with scalar part `w`.
+    /// * `t` - Translation in the same length units as the world points.
+    ///
+    /// # Returns
+    ///
+    /// A pose that rotates points by the normalized `q` and then adds `t` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// * [`Pose3dError::ZeroQuaternion`] if all four components of `q` are zero.
+    /// * [`Pose3dError::NonFiniteQuaternion`] if any component of `q` is NaN or infinite.
+    /// * [`Pose3dError::NonFiniteTranslation`] if any component of `t` is NaN or infinite.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::{QuatF64, Vec3F64};
+    ///
+    /// // A quarter turn about +Z, then a translation.
+    /// let q = QuatF64::from_xyzw(0.0, 0.0, 2.0, 2.0);
+    /// let pose = Pose3d::from_quat_translation(q, Vec3F64::new(1.0, 2.0, 3.0))?;
+    /// let camera = pose.transform_point(&Vec3F64::new(1.0, 0.0, 0.0));
+    /// assert!((camera - Vec3F64::new(1.0, 3.0, 3.0)).length() < 1e-12);
+    /// # Ok::<(), kornia_3d::pose::Pose3dError>(())
+    /// ```
+    pub fn from_quat_translation(q: QuatF64, t: Vec3F64) -> Result<Self, Pose3dError> {
+        if !q.is_finite() {
+            return Err(Pose3dError::NonFiniteQuaternion);
+        }
+        // Scale before squaring to keep the norm from overflowing or underflowing.
+        let components = q.to_array();
+        let scale = components.map(f64::abs).into_iter().fold(0.0, f64::max);
+        if scale == 0.0 {
+            return Err(Pose3dError::ZeroQuaternion);
+        }
+        if !t.to_array().into_iter().all(f64::is_finite) {
+            return Err(Pose3dError::NonFiniteTranslation);
+        }
+        let unit = QuatF64::from_array(components.map(|v| v / scale)).normalize();
+        Ok(Self::from(SE3F64::from_qxyz(unit, t)))
+    }
+
+    /// Return a unit quaternion and the unchanged world-to-camera translation.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - World-to-camera pose. [`Self::to_se3`] projects a drifted
+    ///   rotation onto the nearest proper rotation.
+    ///
+    /// # Returns
+    ///
+    /// `Some((q, t))` with a unit quaternion in `(x, y, z, w)` order and the
+    /// original translation in the same length units as the world points.
+    /// Either sign of `q` represents the same rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns `None` if the rotation or translation has a non-finite component
+    /// or if the rotation projection fails to converge.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use kornia_3d::pose::Pose3d;
+    /// use kornia_algebra::{Mat3F64, Vec3F64};
+    ///
+    /// let t = Vec3F64::new(1.0, -2.0, 3.0);
+    /// let pose = Pose3d::new(Mat3F64::IDENTITY * 1.001, t);
+    /// let (q, translation) = pose.to_quat_translation().ok_or("invalid pose")?;
+    /// assert!((q.length() - 1.0).abs() < 1e-12);
+    /// assert_eq!(translation, t);
+    /// # Ok::<(), &str>(())
+    /// ```
+    pub fn to_quat_translation(&self) -> Option<(QuatF64, Vec3F64)> {
+        self.to_se3().map(|se3| (se3.r.q, se3.t))
     }
 
     /// Row-major `f32` rotation and `f32` translation, each entry rounded
@@ -483,8 +580,8 @@ impl std::ops::Mul<Vec3F64> for Pose3d {
 
 #[cfg(test)]
 mod tests {
-    use super::Pose3d;
-    use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
+    use super::{Pose3d, Pose3dError};
+    use kornia_algebra::{Mat3F64, QuatF64, Vec3F64, SO3F64};
     use std::f64::consts::{FRAC_PI_2, PI};
 
     #[test]
@@ -629,6 +726,62 @@ mod tests {
         // Non-orthonormal / scaled rotations survive verbatim unlike SE3F64::from_matrix.
         let scaled = Pose3d::new(rotation() * 1.5, Vec3F64::new(-0.5, 2.0, 3.5));
         assert_eq!(Pose3d::from_matrix(&scaled.to_matrix()), scaled);
+    }
+
+    #[test]
+    fn quat_translation_preserves_world_to_camera_for_both_signs_and_scales(
+    ) -> Result<(), Pose3dError> {
+        let t = Vec3F64::new(1.0, -2.0, 3.0);
+        let world = Vec3F64::new(2.0, 3.0, 5.0);
+        // (1, 1, 1, 1) normalized cycles the axes: (x, y, z) -> (z, x, y).
+        for scale in [0.5, -0.5, 3.0, -3.0, f64::from_bits(1), f64::MAX] {
+            let pose = Pose3d::from_quat_translation(QuatF64::from_array([scale; 4]), t)?;
+            assert!((pose.transform_point(&world) - Vec3F64::new(6.0, 0.0, 6.0)).length() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quat_translation_roundtrip_projects_drift() -> Result<(), Pose3dError> {
+        let t = Vec3F64::new(-2.0, 0.5, 7.25);
+        for scale in [1.0, 1.001] {
+            let pose = Pose3d::new(rotation() * scale, t);
+            let (q, translation) = pose.to_quat_translation().unwrap();
+            assert!((q.length() - 1.0).abs() < 1e-12);
+            let back = Pose3d::from_quat_translation(q, translation)?;
+            assert!(back.rotation.abs_diff_eq(rotation().0, 1e-12));
+            assert_eq!(back.translation, t);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn from_quat_translation_rejects_invalid_inputs() {
+        let zero = QuatF64::from_array([0.0; 4]);
+        assert_eq!(
+            Pose3d::from_quat_translation(zero, Vec3F64::ZERO),
+            Err(Pose3dError::ZeroQuaternion)
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = QuatF64::from_xyzw(bad, 0.0, 0.0, 1.0);
+            assert_eq!(
+                Pose3d::from_quat_translation(q, Vec3F64::ZERO),
+                Err(Pose3dError::NonFiniteQuaternion)
+            );
+            let t = Vec3F64::new(0.0, bad, 0.0);
+            assert_eq!(
+                Pose3d::from_quat_translation(QuatF64::IDENTITY, t),
+                Err(Pose3dError::NonFiniteTranslation)
+            );
+        }
+    }
+
+    #[test]
+    fn to_quat_translation_rejects_non_finite_poses() {
+        let pose = Pose3d::new(Mat3F64::from_cols_array(&[f64::NAN; 9]), Vec3F64::ZERO);
+        assert!(pose.to_quat_translation().is_none());
+        let pose = Pose3d::new(rotation(), Vec3F64::new(0.0, f64::INFINITY, 0.0));
+        assert!(pose.to_quat_translation().is_none());
     }
 
     #[test]

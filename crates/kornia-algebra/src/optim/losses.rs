@@ -1,4 +1,5 @@
 //! Robust loss functions for least squares optimization.
+//! [`TukeyLoss`] rejects outliers that [`HuberLoss`] and [`CauchyLoss`] downweight.
 
 use crate::optim::FactorError;
 
@@ -114,8 +115,81 @@ impl RobustLoss for CauchyLoss {
     }
 }
 
+/// Tukey's biweight assigns zero weight and cost `c²/3` to residuals with norm ≥ `c`.
+/// Start near the solution (e.g. with RANSAC) so some residuals have positive weight.
+///
+/// ```
+/// use kornia_algebra::optim::{RobustLoss, TukeyLoss};
+/// let loss = TukeyLoss::new(3.0).unwrap();
+/// assert_eq!(loss.weight(9.0), 0.0);
+/// assert_eq!(loss.rho(16.0), 3.0);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct TukeyLoss {
+    scale_sq: f32,
+}
+
+impl TukeyLoss {
+    /// Create a Tukey loss from a cutoff on the residual norm.
+    ///
+    /// # Arguments
+    /// `scale` is a positive cutoff in residual units. Its square must be finite and positive.
+    /// # Returns
+    /// A [`TukeyLoss`] with squared cutoff `scale * scale`.
+    /// # Errors
+    /// [`FactorError::InvalidParameters`] if `scale` ≤ 0 or its `f32` square is zero or non-finite.
+    pub fn new(scale: f32) -> Result<Self, FactorError> {
+        if scale <= 0.0 {
+            return Err(FactorError::InvalidParameters(
+                "Tukey scale must be positive".into(),
+            ));
+        }
+        Self::from_scale_sq(scale * scale)
+    }
+
+    /// Create a Tukey loss directly from a squared cutoff.
+    ///
+    /// # Arguments
+    /// `scale_sq` is a finite, positive cutoff in squared residual units.
+    /// # Returns
+    /// A [`TukeyLoss`] that stores `scale_sq` without a square-root round trip.
+    /// # Errors
+    /// [`FactorError::InvalidParameters`] if `scale_sq` is non-positive or non-finite.
+    pub fn from_scale_sq(scale_sq: f32) -> Result<Self, FactorError> {
+        if !scale_sq.is_finite() || scale_sq <= 0.0 {
+            return Err(FactorError::InvalidParameters(
+                "Tukey squared scale must be finite and positive".into(),
+            ));
+        }
+        Ok(Self { scale_sq })
+    }
+}
+
+impl RobustLoss for TukeyLoss {
+    fn weight(&self, squared_norm: f32) -> f32 {
+        if squared_norm >= self.scale_sq {
+            return 0.0;
+        }
+        let u = 1.0 - squared_norm / self.scale_sq;
+        u * u
+    }
+
+    fn rho(&self, squared_norm: f32) -> f32 {
+        if squared_norm >= self.scale_sq {
+            return self.scale_sq / 3.0;
+        }
+        // Expand 1 - (1 - t)³ to retain tiny residuals. Evaluate in f64 so
+        // rounding near the cutoff cannot push the cost above the plateau.
+        let s = f64::from(squared_norm);
+        let t = s / f64::from(self.scale_sq);
+        (s * (1.0 - t + t * t / 3.0)) as f32
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod tukey;
+
     use super::*;
 
     #[test]

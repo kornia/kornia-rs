@@ -18,7 +18,7 @@
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 use crate::clahe::ClaheGeometry;
 
@@ -140,8 +140,8 @@ extern "C" __global__ void clahe_apply_u8(
 }
 "#;
 
-static LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static APPLY_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+static LUT_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static APPLY_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
 
 /// Build the per-tile CLAHE LUTs on device (`tiles_y · tiles_x · 256`
 /// bytes, tile-major — same layout as `build_tile_luts`).

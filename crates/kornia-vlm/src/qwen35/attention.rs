@@ -1,7 +1,7 @@
 //! Gated full attention decoder layer and its key/value cache.
 
 use super::ops::{add_assign, check_len, load_f32_1d, rms_norm_zero_centered, sigmoid};
-use super::ops::{Bf16Matrix, DecoderError, MlpScratch, MlpWeights, TextRope};
+use super::ops::{try_zeros, Bf16Matrix, DecoderError, MlpScratch, MlpWeights, TextRope};
 use super::weights::Qwen35Weights;
 use super::{LayerType, Qwen35Error, TextConfig};
 
@@ -126,10 +126,14 @@ struct HeadBuffers {
 }
 
 impl AttentionScratch {
-    /// Allocates the buffers to run `layer` with `cache`, or with others that are no longer.
-    pub(crate) fn new(layer: &FullAttentionLayer, cache: &KvCache) -> Self {
+    /// Allocates the buffers to run `layer` with caches of up to `len` tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen35Error::InvalidConfig`] if the attention weights cannot be allocated.
+    pub(crate) fn try_new(layer: &FullAttentionLayer, len: usize) -> Result<Self, DecoderError> {
         let dims = layer.dims;
-        Self {
+        Ok(Self {
             dims,
             heads: HeadBuffers {
                 query_gate: vec![0.0; dims.num_heads * dims.head_dim * 2],
@@ -137,11 +141,11 @@ impl AttentionScratch {
                 raw_key: vec![0.0; dims.num_kv_heads * dims.head_dim],
                 key: vec![0.0; dims.num_kv_heads * dims.head_dim],
                 value: vec![0.0; dims.num_kv_heads * dims.head_dim],
-                probs: vec![0.0; cache.max_context_len],
+                probs: try_zeros("attention weights", len)?,
                 output: vec![0.0; dims.num_heads * dims.head_dim],
             },
             mlp: MlpScratch::new(&layer.mlp),
-        }
+        })
     }
 }
 

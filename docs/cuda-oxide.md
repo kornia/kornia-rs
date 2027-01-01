@@ -243,8 +243,8 @@ names.
 ### End state
 
 When the last NVRTC family is ported: delete `CudaKernel::compile*`,
-`KernelCell`/`KernelSuiteCell` and `CUDA_COLOR_COMMON`, and drop cudarc's
-`nvrtc` feature.
+`KernelCache`, `KernelCell`/`KernelSuiteCell` and `CUDA_COLOR_COMMON`, and drop
+cudarc's `nvrtc` feature.
 
 ## Benchmark protocol
 

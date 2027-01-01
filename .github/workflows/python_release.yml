@@ -13,8 +13,7 @@ permissions:
 jobs:
   # Build steps live in python_wheels.yml, shared with `Python Release
   # Validation` -- run that first on the release ref: it builds the same way,
-  # runs the wheel and sdist source-build smoke tests (`smoke (sdist)` lives
-  # only there), and never publishes.
+  # enables the per-platform wheel and sdist smoke tests, and never publishes.
   wheels:
     uses: ./.github/workflows/python_wheels.yml
     with:
