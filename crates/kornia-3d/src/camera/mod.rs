@@ -18,7 +18,7 @@ mod pinhole;
 pub use affine::AffineCamera;
 pub use fisheye::FisheyeCamera;
 pub use fisheye624::Fisheye624Camera;
-pub use model::{Camera, CameraModel, Ray};
+pub use model::{Camera, CameraError, CameraModel, Ray};
 pub use pinhole::{PinholeCamera, ProjectionReject};
 
 pub use fisheye::project_point_fisheye;

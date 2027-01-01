@@ -63,6 +63,11 @@ name = "bench_affine_camera"
 
 [[bench]]
 harness = false
+name = "bench_camera"
+required-features = ["rayon"]
+
+[[bench]]
+harness = false
 name = "bench_affine_ba"
 
 [[bench]]
