@@ -1259,8 +1259,8 @@ impl RobustRefine for PnpProblem<'_> {
     /// Levenberg–Marquardt over `idx` from `seed`: [`refine_pose_lm_analytic`]
     /// without distortion, [`refine_pose_lm`] with it. The loss maps to the
     /// [`crate::ransac::RobustKernelKind`] of the same name, of scale
-    /// `sqrt(width_sq)` thresholds; [`refine_pose_lm_analytic`] implements Huber
-    /// only, so a Cauchy loss without distortion returns `None`.
+    /// `sqrt(width_sq)` thresholds. [`refine_pose_lm_analytic`] does not support
+    /// Cauchy, so a Cauchy loss without distortion returns `None`.
     fn refine(
         &self,
         seed: &PnPResult,

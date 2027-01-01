@@ -567,7 +567,7 @@ fn read_ascii_vertices(
 ///
 /// Colors are returned as `u8`: numeric values are rounded and clamped to
 /// `0..=255`, so float color properties are expected in that range. This
-/// function does not decode OpenSplat's `f_dc_*` color properties; for a
+/// function does not decode OpenSplat's `f_dc_*` color coefficients; for a
 /// binary OpenSplat file, use [`read_ply_binary`] with [`PlyType::OpenSplat`].
 /// `read_ply_binary` supports only the fixed OpenSplat and XYZRgbNormals
 /// layouts; convert other layouts with this function first. It reads fixed
@@ -650,6 +650,9 @@ pub fn read_ply(path: impl AsRef<Path>) -> Result<PointCloud, PlyError> {
 /// NOTE: This function only supports the OpenSplat and XYZRgbNormals PLY file format for now.
 /// REF: <https://github.com/pierotofy/OpenSplat>
 ///
+/// OpenSplat colors are the constant spherical-harmonics term `0.5 + C0 * f_dc`,
+/// with `C0 = 1 / (2 * sqrt(pi))`, scaled to `u8`, rounded and saturated.
+///
 /// For files with other property sets or ASCII encoding, use [`read_ply`].
 ///
 /// Args:
@@ -701,6 +704,7 @@ pub fn read_ply_binary(path: impl AsRef<Path>, property: PlyType) -> Result<Poin
 
 #[cfg(test)]
 mod tests {
+    use super::super::properties::SH_C0;
     use super::*;
 
     #[test]
@@ -1895,6 +1899,51 @@ mod tests {
         let cloud = read_ply_binary(&path, PlyType::XYZRgbNormals)?;
         assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
         assert_eq!(cloud.colors().unwrap(), &vec![[10, 20, 30]]);
+        assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_ply_binary_decodes_opensplat_sh_colors() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("opensplat.ply");
+        let mut names = vec![
+            "x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        names.extend((0..45).map(|i| format!("f_rest_{i}")));
+        names.extend(["opacity", "scale_0", "scale_1", "scale_2"].map(String::from));
+        names.extend((0..4).map(|i| format!("rot_{i}")));
+
+        let mut bytes = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 1\n");
+        for name in &names {
+            bytes.push_str(&format!("property float {name}\n"));
+        }
+        bytes.push_str("end_header\n");
+        let mut bytes = bytes.into_bytes();
+
+        let mut values = vec![0.0f32; names.len()];
+        values[..9].copy_from_slice(&[
+            1.0,
+            2.0,
+            3.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.5 / SH_C0,
+            -0.5 / SH_C0,
+        ]);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&path, bytes)?;
+
+        let cloud = read_ply_binary(&path, PlyType::OpenSplat)?;
+        assert_eq!(cloud.points(), &vec![[1.0, 2.0, 3.0]]);
+        assert_eq!(cloud.colors().unwrap(), &vec![[128, 255, 0]]);
         assert_eq!(cloud.normals().unwrap(), &vec![[0.0, 0.0, 1.0]]);
         Ok(())
     }

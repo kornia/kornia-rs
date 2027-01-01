@@ -1,13 +1,13 @@
 //! Pose-only Levenberg-Marquardt that does not allocate.
 //!
 //! Same objective, closed-form Jacobian, damping, gradient test and step-size test as
-//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber or L2
+//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber, Tukey or L2
 //! reprojection cost), but each residual is accumulated straight into a 6x6 normal matrix in
 //! `f64`. The generic solver allocates per factor in every iteration and solves in `f32`; a
 //! tracker's per-frame hot path needs neither.
 //!
 //! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
-//! be undistorted), no work-frame recentring, only the Identity and Huber
+//! be undistorted), no work-frame recentring, only the Identity, Tukey and Huber
 //! kernels, no allocation on a successful solve, and the cost test. Here any cost
 //! change within `cost_tolerance`, also an increase, ends the solve as converged,
 //! and `monotone` only selects whether an uphill last step is kept. The generic
@@ -43,8 +43,8 @@ fn kernel_from_params(params: &LMRefineParams) -> Option<(RobustKernelKind, f64)
         return Some((RobustKernelKind::Identity, 0.0));
     }
     match params.robust {
-        RobustKernelKind::Huber if params.robust_scale_sq > 0.0 => {
-            Some((RobustKernelKind::Huber, f64::from(params.robust_scale_sq)))
+        RobustKernelKind::Huber | RobustKernelKind::Tukey if params.robust_scale_sq > 0.0 => {
+            Some((params.robust, f64::from(params.robust_scale_sq)))
         }
         _ => None,
     }
@@ -108,6 +108,16 @@ impl Observation {
             Some(extrinsic) => extrinsic.transform(p),
             None => p,
         }
+    }
+
+    /// The pinhole reprojection residual in pixels at the camera-frame point `pc`.
+    /// Cost and normal equations share its rounding, so they agree at Tukey's cutoff.
+    fn residual(&self, pc: Vec3F64) -> [f64; 2] {
+        let iz = 1.0 / pc.z;
+        [
+            self.fx * pc.x * iz + self.cx - self.uv[0],
+            self.fy * pc.y * iz + self.cy - self.uv[1],
+        ]
     }
 
     /// Rows `d(u)/d(p_p)` and `d(v)/d(p_p)` with respect to the point `p_p` in the
@@ -179,21 +189,23 @@ struct Problem<'a, O: Observations + ?Sized> {
 }
 
 impl<O: Observations + ?Sized> Problem<'_, O> {
-    /// Robust cost at `pose`; `None` when a point is not in front of its
-    /// camera, which the generic solver treats as an infeasible step.
+    /// Robust cost at `pose`; `None` when a point is not in front of its camera or
+    /// Tukey supports no residual, which the generic solver treats as an infeasible step.
     fn cost(&self, pose: &Pose) -> Option<f64> {
         let (kernel, c_sq) = self.kernel;
+        let mut supported = kernel != RobustKernelKind::Tukey;
         let mut total = 0.0;
         for o in self.data.observations() {
             let pc = o.in_camera(pose);
             if pc.z <= 0.0 {
                 return None;
             }
-            let ru = o.fx * pc.x / pc.z + o.cx - o.uv[0];
-            let rv = o.fy * pc.y / pc.z + o.cy - o.uv[1];
-            total += kernel.rho(ru * ru + rv * rv, c_sq);
+            let [ru, rv] = o.residual(pc);
+            let s = ru * ru + rv * rv;
+            supported |= s < c_sq;
+            total += kernel.rho(s, c_sq);
         }
-        Some(total)
+        supported.then_some(total)
     }
 
     /// Whether every point is strictly in front of its camera at `pose`
@@ -224,12 +236,11 @@ impl<O: Observations + ?Sized> Problem<'_, O> {
         let mut g = Vec6F64::zeros();
         for o in self.data.observations() {
             let pc = o.in_camera(pose);
-            let iz = 1.0 / pc.z;
-            let r = [
-                o.fx * pc.x * iz + o.cx - o.uv[0],
-                o.fy * pc.y * iz + o.cy - o.uv[1],
-            ];
+            let r = o.residual(pc);
             let w = kernel.weight(r[0] * r[0] + r[1] * r[1], c_sq);
+            if w == 0.0 {
+                continue;
+            }
             let [ju, jv] = pose_jacobian_rows(&pose.r, o.point, o.point_jacobian(pc));
             for i in 0..6 {
                 g[i] += w * (ju[i] * r[0] + jv[i] * r[1]);
@@ -247,8 +258,9 @@ impl<O: Observations + ?Sized> Problem<'_, O> {
     }
 
     /// [`minimize`] from `start` with this problem's cost and normal equations, as
-    /// [`refine_pose_lm_analytic`] runs it. Returns the final pose, the iterations run
-    /// and whether a tolerance ended the solve.
+    /// [`refine_pose_lm_analytic`] runs it, with an infeasible Tukey start that has
+    /// every point in front reported as `RefinementFailed`. Returns the final pose, the
+    /// iterations run and whether a tolerance ended the solve.
     fn solve(
         &self,
         start: Pose,
@@ -263,6 +275,16 @@ impl<O: Observations + ?Sized> Problem<'_, O> {
             params,
             monotone,
         )
+        // The shared loop reports an infeasible start as a depth failure.
+        // Only Tukey can also reject a start with every point in front.
+        .map_err(|err| match err {
+            PnPError::CheiralityCheckFailed
+                if self.kernel.0 == RobustKernelKind::Tukey && self.in_front(&start) =>
+            {
+                PnPError::RefinementFailed("Tukey rejected every correspondence".into())
+            }
+            other => other,
+        })
     }
 }
 
@@ -315,7 +337,7 @@ fn damped_step<const N: usize>(
 ///
 /// `true` for the Identity kernel, for any kernel with a non-finite
 /// `robust_scale_sq` (plain L2, as in [`super::refine_pose_lm`]), and for Huber
-/// with a finite positive scale; `false` otherwise.
+/// or Tukey with a finite positive scale; `false` otherwise.
 ///
 /// # Errors
 ///
@@ -326,12 +348,13 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 
 /// Refine a PnP pose by Levenberg-Marquardt, without distortion and without allocating.
 ///
-/// Minimises the (Huber or L2) pinhole reprojection error over the
+/// Minimises the (Huber, Tukey or L2) pinhole reprojection error over the
 /// world-to-camera pose, like [`super::refine_pose_lm`] with the same damping
 /// schedule, tolerances and closed-form Jacobian, but with the pose and the
 /// normal equations in `f64`. A successful solve does not allocate; an error may
 /// (its message). The start rotation is projected onto SO(3) through its unit
-/// quaternion first, as the generic solver does.
+/// quaternion first, as the generic solver does. Tukey needs a good start
+/// (for example from RANSAC) with some residuals below the cutoff.
 ///
 /// # Arguments
 ///
@@ -361,7 +384,7 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
-/// or the computed step is not finite.
+/// or the computed step is not finite, or if Tukey rejects every correspondence.
 ///
 /// # Example
 ///
@@ -603,7 +626,7 @@ pub struct RigRefineResult {
 /// [`refine_pose_lm_analytic_supports`], [`PnPError::CheiralityCheckFailed`] if
 /// a point is not in front of its camera at the initial pose, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
-/// or the computed step is not finite.
+/// or the computed step is not finite, or if Tukey rejects every correspondence.
 /// The sign of `fx` and `fy` is not checked, as in [`refine_pose_lm_analytic`]:
 /// a camera with a negative `fx` or `fy` is not refused.
 ///
@@ -702,6 +725,8 @@ pub fn refine_rig_pose_lm_analytic(
 
 #[cfg(test)]
 mod tests {
+    mod tukey;
+
     use super::*;
     use crate::pnp::refine_pose_lm;
     use kornia_algebra::SO3F64;
@@ -1134,7 +1159,7 @@ mod tests {
     fn invalid_robust_loss_is_invalid_input() {
         let (world, image, k, _) = scene(true);
         for (robust, robust_scale_sq) in [
-            (RobustKernelKind::Tukey, 25.0),
+            (RobustKernelKind::Tukey, -1.0),
             (RobustKernelKind::Cauchy, 25.0),
             (RobustKernelKind::Huber, 0.0),
             (RobustKernelKind::Huber, -1.0),
@@ -1960,6 +1985,7 @@ mod tests {
         );
         let tukey = LMRefineParams {
             robust: RobustKernelKind::Tukey,
+            robust_scale_sq: -1.0,
             ..params()
         };
         assert!(matches!(

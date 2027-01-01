@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use kornia_algebra::optim::{
     CauchyLoss, Factor, FactorError, FactorResult, HuberLoss, LevenbergMarquardt,
-    LinearizationResult, OptimizerError, Problem, ProblemError, RobustLoss, Variable, VariableType,
+    LinearizationResult, OptimizerError, Problem, ProblemError, RobustLoss, TukeyLoss, Variable,
+    VariableType,
 };
 use kornia_algebra::{Mat3F64, QuatF64, Vec3AF32, Vec3F64, SE3F32, SO3F32};
 
@@ -241,9 +242,13 @@ pub struct BaParams {
     /// - `Identity` → no loss (plain L2 fast path).
     /// - `Huber`    → [`kornia_algebra::optim::HuberLoss`].
     /// - `Cauchy`   → [`kornia_algebra::optim::CauchyLoss`].
-    /// - `Tukey`    → currently maps to `CauchyLoss` (Tukey isn't yet
-    ///   exposed by `kornia_algebra::optim::losses`; both are smooth
-    ///   redescenders and produce qualitatively similar weight curves).
+    /// - `Tukey`    → [`kornia_algebra::optim::TukeyLoss`]. Start close to the
+    ///   solution (for example from RANSAC). Observations at or beyond the cutoff
+    ///   contribute only a constant cost. If all are rejected and there are no
+    ///   other constraints, the initial estimate can be returned unchanged.
+    ///   In Schur, camera-centre and up-vector priors always use the reprojection
+    ///   cutoff, even when [`Self::depth_robust_scale_sq`] is set. Tukey ignores
+    ///   either prior when its whitened residual norm reaches or exceeds that cutoff.
     pub robust: RobustKernelKind,
     /// Squared scale parameter for [`Self::robust`]. The square root is
     /// the linear scale fed to `HuberLoss::new`/`CauchyLoss::new`. Default
@@ -261,7 +266,11 @@ pub struct BaParams {
     /// hundreds-of-σ reprojection outlier: it survives with a few percent of its intended weight,
     /// which silently disables metric anchoring while still injecting a biased gradient.
     ///
-    /// # Picking a value — it depends on how the CALLER scaled its sigmas
+    /// With `Tukey`, set this field whenever you use depth measurements or motion
+    /// priors. Otherwise Schur gives them zero weight at or beyond the reprojection
+    /// cutoff. For example, a cutoff of 0.004 rejects even a 1σ residual.
+    ///
+    /// # Picking a Huber value — it depends on how the CALLER scaled its sigmas
     ///
     /// The knee is in whatever units the caller's `depth_sigma` and prior sigmas leave the
     /// residuals in, and there are two conventions in use:
@@ -913,15 +922,14 @@ impl Factor for ReprojFactor {
 
 /// Translate a [`BaParams`] robust kernel choice into a shared
 /// [`RobustLoss`] instance. Identity returns `None` so factors fall back
-/// to plain L2 (the optim solver's fast path). Tukey isn't yet exposed
-/// by `kornia-algebra::optim::losses` — caller falls back to Cauchy.
+/// to plain L2 (the optim solver's fast path).
 fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
     use crate::ransac::RobustKernelKind;
     if !params.robust_scale_sq.is_finite() || params.robust_scale_sq <= 0.0 {
         return None;
     }
     // BaParams stores the *squared* scale (matches the kornia-3d kernel
-    // surface); kornia-algebra's losses take the linear scale.
+    // surface); Huber and Cauchy take the linear scale.
     let scale = params.robust_scale_sq.sqrt();
     match params.robust {
         RobustKernelKind::Identity => None,
@@ -929,14 +937,13 @@ fn build_robust_loss(params: &BaParams) -> Option<Arc<dyn RobustLoss>> {
             let arc: Arc<dyn RobustLoss> = Arc::new(l);
             arc
         }),
-        // Tukey not yet in kornia-algebra; fall back to Cauchy which is
-        // also a smooth redescender. Documented in BaParams::robust doc.
-        RobustKernelKind::Cauchy | RobustKernelKind::Tukey => {
-            CauchyLoss::new(scale).ok().map(|l| {
-                let arc: Arc<dyn RobustLoss> = Arc::new(l);
-                arc
-            })
-        }
+        RobustKernelKind::Tukey => TukeyLoss::from_scale_sq(params.robust_scale_sq)
+            .ok()
+            .map(|loss| Arc::new(loss) as Arc<dyn RobustLoss>),
+        RobustKernelKind::Cauchy => CauchyLoss::new(scale).ok().map(|l| {
+            let arc: Arc<dyn RobustLoss> = Arc::new(l);
+            arc
+        }),
     }
 }
 
@@ -1481,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn tukey_falls_back_to_cauchy() -> Result<(), BaError> {
+    fn tukey_bundle_adjustment_rejects_outliers_but_keeps_their_cost() {
         let poses = [
             Pose3d::IDENTITY,
             Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.5, 0.0, 0.0)),
@@ -1501,21 +1508,31 @@ mod tests {
                 ..BaObservation::default()
             },
         ];
-        let solve = |robust| {
-            let params = BaParams {
-                robust,
-                robust_scale_sq: 4.0,
-                ..BaParams::default()
-            };
-            bundle_adjust(&poses, &points, &observations, &test_camera(), &params)
+        let params = BaParams {
+            robust: RobustKernelKind::Tukey,
+            robust_scale_sq: 4.0,
+            ..BaParams::default()
         };
-        let cauchy = solve(RobustKernelKind::Cauchy)?;
-        let tukey = solve(RobustKernelKind::Tukey)?;
-        let l2 = solve(RobustKernelKind::Identity)?;
-        assert!(cauchy.points[0].y.abs() < l2.points[0].y.abs());
-        assert_eq!(tukey.points, cauchy.points);
-        assert_eq!(tukey.final_cost, cauchy.final_cost);
-        Ok(())
+        for all_rejected in [false, true] {
+            let mut obs = observations;
+            if all_rejected {
+                obs[0].pixel[1] += 30.0;
+            }
+            let generic = bundle_adjust(&poses, &points, &obs, &test_camera(), &params).unwrap();
+            let schur = crate::ba_schur::bundle_adjust_schur(
+                &poses,
+                &points,
+                &obs,
+                &test_camera(),
+                &params,
+            )
+            .unwrap();
+            let expected = if all_rejected { 8.0 / 3.0 } else { 4.0 / 3.0 };
+            for (result, cost) in [(generic, expected), (schur, expected * 0.5)] {
+                assert!((result.points[0] - points[0]).length() < 1e-6);
+                assert!((result.final_cost - cost).abs() < 1e-6);
+            }
+        }
     }
 
     /// Pose-only BA with 1 px noise and default parameters: rounding of the cost at the optimum

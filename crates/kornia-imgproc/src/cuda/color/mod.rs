@@ -2,7 +2,7 @@
 //!
 //! Enabled by the `cuda` feature. Each conversion follows the
 //! [`super::resize`] pattern: an inline CUDA-C source string compiled once
-//! per process via NVRTC (cached in a `OnceLock`), launched through
+//! per device via NVRTC (cached in a `KernelCache`), launched through
 //! [`kornia_tensor::CudaKernel`] on device slices.
 //!
 //! # Layers
@@ -26,10 +26,13 @@
 //! - Elementwise ops launch 1-D (256-thread blocks); neighborhood ops (Bayer,
 //!   subsampled-chroma video) launch 2-D 32×8 blocks.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaStream, DevicePtr, DevicePtrMut};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{
+    kernel_cache::{KernelCache, KernelCacheError},
+    CudaKernel,
+};
 
 pub mod bayer;
 pub mod cie;
@@ -194,15 +197,24 @@ impl From<kornia_tensor::CudaError> for CudaColorError {
 
 // ── Kernel cache helpers ─────────────────────────────────────────────────────
 
-/// A once-compiled kernel cache cell. Compilation failure is deterministic, so
-/// the error string is cached too and returned on every subsequent call
+/// A kernel cache cell, compiled once per device. A failed compilation is kept
+/// too, and its error string is returned on every subsequent call on that device
 /// (instead of panicking like the resize path — with 40+ color kernels a
 /// library-level panic on first use is not acceptable).
-pub(crate) type KernelCell = OnceLock<Result<CudaKernel, String>>;
+pub(crate) type KernelCell = KernelCache<CudaKernel>;
 
 /// A once-compiled multi-entry kernel cache cell (one source, several
 /// `extern "C"` entries loaded via [`CudaKernel::compile_many`]).
-pub(crate) type KernelSuiteCell = OnceLock<Result<Vec<CudaKernel>, String>>;
+pub(crate) type KernelSuiteCell = KernelCache<Vec<CudaKernel>>;
+
+/// Only a kernel that could not be made is a `Compile` error; a problem with
+/// the device itself is not.
+pub(crate) fn kernel_cache_err(e: KernelCacheError) -> CudaColorError {
+    match e {
+        KernelCacheError::Init(e) => CudaColorError::Compile(e),
+        e => CudaColorError::Cuda(e.to_string()),
+    }
+}
 
 /// Get (compiling on first use) the kernel for `fn_name` from `cell`.
 ///
@@ -215,7 +227,7 @@ pub(crate) fn get_kernel<'a>(
     src: &str,
     fn_name: &str,
 ) -> Result<&'a CudaKernel, CudaColorError> {
-    cell.get_or_init(|| {
+    cell.get_or_init(stream.context(), || {
         let full = format!("{CUDA_COLOR_COMMON}\n{src}");
         CudaKernel::compile(stream.context(), &full, fn_name)
             .inspect(|k| {
@@ -223,8 +235,7 @@ pub(crate) fn get_kernel<'a>(
             })
             .map_err(|e| e.to_string())
     })
-    .as_ref()
-    .map_err(|e| CudaColorError::Compile(e.clone()))
+    .map_err(kernel_cache_err)
 }
 
 /// Get (compiling on first use) the kernel suite for `fn_names` from `cell`.
@@ -237,7 +248,7 @@ pub(crate) fn get_kernel_suite<'a>(
     index: usize,
 ) -> Result<&'a CudaKernel, CudaColorError> {
     let suite = cell
-        .get_or_init(|| {
+        .get_or_init(stream.context(), || {
             let full = format!("{CUDA_COLOR_COMMON}\n{src}");
             CudaKernel::compile_many(stream.context(), &full, fn_names)
                 .inspect(|ks| {
@@ -247,8 +258,7 @@ pub(crate) fn get_kernel_suite<'a>(
                 })
                 .map_err(|e| e.to_string())
         })
-        .as_ref()
-        .map_err(|e| CudaColorError::Compile(e.clone()))?;
+        .map_err(kernel_cache_err)?;
     Ok(&suite[index])
 }
 

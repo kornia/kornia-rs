@@ -581,20 +581,24 @@ CARGO_REGISTRY_TOKEN=cio_xxx ./scripts/release_rust.sh --execute
 
 #### Crates currently published
 
-`kornia-algebra`, `kornia-bow`, `kornia-oxide-kernels`, `kornia-tensor`, `kornia-tensor-ops`, `kornia-image`, `kornia-io`, `kornia-imgproc`, `kornia-3d` — in that order.
+The crates in `PUBLISH_ORDER` in `scripts/release_rust.sh`, in that order.
 
 #### Crates intentionally skipped
 
-- `kornia` — the umbrella crate; needs decisions on optional/feature gating before re-enabling.
+- `kornia` — the umbrella crate. Its dependencies are all published; `scripts/check_skills.py` and `scripts/semver_checks.py` need support for it first. It goes last in the order.
 - `kornia-vlm` — pulls in `candle`, `tokio`, `hf-hub`; heavy publish surface.
-- `kornia-apriltag` — has a large git submodule of test images that `cargo publish` verification trips on.
 
-To add them back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.sh`.
+To add one back, append the crate to `PUBLISH_ORDER` in `scripts/release_rust.sh` (and remove `publish = false` from `kornia-vlm`). A published crate must not depend on a skipped one.
 
 ### Publishing the Python wheel
 
-1. **Run `Python Release Validation` first** (`.github/workflows/python_release_validate.yml`, Actions tab → Run workflow, on the commit you will release). It builds wheels and the source distribution (`sdist`) with the exact build definition the release uses (`.github/workflows/python_wheels.yml`), installs the py3.12 wheel of each platform in a clean venv, smoke-tests it and checks its tags, and runs `smoke (sdist)` (`twine check` plus a clean-venv source install) — and has no publish job. `minimal` (default) builds py3.12 per platform; `full` builds the whole release matrix but still smoke-tests only the py3.12 wheels and the sdist. It also runs automatically on PRs that touch the wheel build (workflows, `.cargo/config.toml`, `kornia-py/`, `scripts/cuda-oxide/`, `crates/kornia-oxide-kernels/`, `.github/actions/cuda-oxide-ptx/`, the imgproc and tensor `Cargo.toml`). On a PR, add the `ci:wheels-full` label to build the full matrix.
-2. When it is green, trigger the `Python Release` workflow (`.github/workflows/python_release.yml`) from the Actions tab. It builds wheels for Linux / macOS / Windows × Python 3.9–3.14t plus the sdist and uploads them to PyPI using the `PYPI_PASSWORD` secret.
+1. **Run `Python Release Validation` first** on the commit you will release. In the Actions tab, choose Run workflow and select `full`. Validation uses the same wheel and source distribution builds as the release (`.github/workflows/python_wheels.yml`) and has no publish job.
+
+   - `minimal` (the default) checks Python 3.12. `full` builds the entire release matrix and also smoke-tests Python 3.15 and 3.15t on Linux x86-64 and ARM64, Apple Silicon and Windows x64. These tests check the wheel tags and metadata and install the wheel in a clean virtual environment. The 3.15t check verifies that importing the extension leaves the GIL disabled.
+   - Linux, macOS and Windows x64 each start their smoke tests when their own build matrix succeeds. Architectures and Python versions in the same matrix wait for one another. Windows ARM64 checks each wheel during its build. The source distribution has its own `twine check` and clean installation test as soon as the archive is built.
+   - Validation also runs on PRs that touch the wheel workflows, `.cargo/config.toml`, `kornia-py/`, `scripts/cuda-oxide/`, `crates/kornia-oxide-kernels/`, `.github/actions/cuda-oxide-ptx/`, or the imgproc and tensor manifests. Add the `ci:wheels-full` label to run the full matrix on a PR.
+
+2. When it is green, trigger the `Python Release` workflow (`.github/workflows/python_release.yml`) from the Actions tab. It builds wheels for Linux / macOS / Windows × Python 3.9–3.15, including 3.14t and 3.15t, plus the sdist and uploads them to PyPI using the `PYPI_PASSWORD` secret.
 
 Build changes go in `python_wheels.yml`, never in the release or validation workflow, so the validation keeps testing what ships.
 

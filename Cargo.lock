@@ -8713,12 +8713,14 @@ version = "0.2.0"
 dependencies = [
  "kornia-3d",
  "kornia-algebra",
+ "kornia-apriltag",
+ "kornia-bow",
+ "kornia-calib",
  "kornia-image",
  "kornia-imgproc",
  "kornia-io",
  "kornia-tensor",
  "kornia-tensor-ops",
- "kornia-vlm",
 ]
 
 [[package]]

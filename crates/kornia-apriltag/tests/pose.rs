@@ -7,6 +7,7 @@ use kornia_apriltag::{
     AprilTagDecoder, DecodeTagsConfig,
 };
 use kornia_image::{Image, ImageSize};
+use rayon::prelude::*;
 
 const IMAGE_SIZE: ImageSize = ImageSize {
     width: 240,
@@ -63,6 +64,7 @@ fn draw_tag(family: &TagFamily, rotation: &Mat3F64, translation: Vec3F64) -> Ima
         }
     };
     let pixels = (0..IMAGE_SIZE.width * IMAGE_SIZE.height)
+        .into_par_iter()
         .map(|i| {
             let (col, row) = (i % IMAGE_SIZE.width, i / IMAGE_SIZE.width);
             let at = |pixel: usize, k: usize| pixel as f64 + (k as f64 + 0.5) / SAMPLES as f64;
