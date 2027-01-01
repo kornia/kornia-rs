@@ -15,6 +15,10 @@ One row per kernel (and arch), plus a short section. Method:
 | `rgb_from_rgba_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599 | not recorded | 0.70 median (clocks locked) |
 | `rgb_from_bgra_u8` | sm_121 (RTX Spark N1X), PTX sm_75 | yes | 0.219-0.220 | 1.83-1.94 (20 threads) | 1.005 min, 0.992 median (unlocked; 0.571 median at 1080p) |
 | `rgb_from_bgra_u8` | sm_87 (Orin), PTX sm_75 | yes | 0.599-0.600 | not recorded | 0.70 median (clocks locked) |
+| `rgba_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.335-0.336 | 2.15-4.88 (20 threads) | not measured |
+| `rgba_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | pending (yes on GPU Sim) | | | |
+| `bgra_from_rgb_u8` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.335-0.336 | 1.97-3.64 (20 threads) | not measured |
+| `bgra_from_rgb_u8` | sm_87 (Orin), PTX sm_75 | pending (yes on GPU Sim) | | | |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.287, 0.385 | 1.90, 3.43, 3.35 (16 threads) | new op, no kernel on main |
 | `horizontal_flip_u8_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 0.300 (4 px/thread, before #2083), 0.517, 0.687 | not recorded | new op, no kernel on main |
 | `vertical_flip_u8` (1, 3, 4 channels) | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.288, 0.384 | 1.55, 2.80, 3.52 (16 threads) | new op, no kernel on main |
@@ -346,6 +350,27 @@ thread goes byte by byte over 4 pixels one block stride apart.
 
   At 4K (~58 MB read+write) both paths saturate DRAM bandwidth (~265 GB/s); at 1080p unlocked clocks alternate between a boosted state (~0.013 ms oxide vs ~0.017-0.019 ms NVRTC) and a base state (~0.027-0.028 ms oxide vs ~0.048 ms NVRTC), with oxide faster in both states.
 - **External GPU baselines (VPI / OpenCV CUDA / NPP):** VPI, OpenCV CUDA, and NPP were not measured.
+
+## `rgba_from_rgb_u8` and `bgra_from_rgb_u8`
+
+3->4 channel expansion (append alpha 255; `bgra` also swaps R and B), the inverse of `rgb_from_rgba_u8` with the same 4 px/thread layout: aligned full quads do three `u32` loads (12 RGB bytes) and four `u32` stores. The final partial quad, and every pixel when `src` or `dst` is not 4-byte aligned, take the byte path described there. The 1 px/thread NVRTC kernels of the same names remain as fallbacks.
+
+- **Codegen (`ptxas -v`, `sm_87`):** `rgba_from_rgb_u8` uses 16 registers and `bgra_from_rgb_u8` 14; both have a 0-byte stack frame and no spills.
+- **Parity:** `rgba_from_rgb_u8_bit_exact`, `bgra_from_rgb_u8_bit_exact`, `*_nvrtc_fallback_bit_exact`, `expand_u8_misaligned_alias` and `expand_u8_degenerate_npixels` pass on GPU Sim against the public CPU `rgba_from_rgb` / `bgra_from_rgb`. All but the forced-fallback tests also pass on an RTX 4050 Laptop (`sm_89`), whose driver rejects the PTX that NVRTC emits (see below).
+- **Throughput on RTX 4050 Laptop (`sm_89`, driver 610.62, CUDA 13.5, clocks unlocked):** one `bench_cuda_oxide` run at `74cde3a`, 2026-12-29 (min / median of the cycle minima, ms, with their spread; CPU: 20 threads):
+
+  | Kernel | Size | GPU | GPU spread | CPU | CPU spread |
+  |---|---|---:|---:|---:|---:|
+  | `rgba_from_rgb_u8` | 320x240 | 0.0104 / 0.0116 | 24.0% | 0.0665 / 0.0938 | 186.7% |
+  | `rgba_from_rgb_u8` | 1920x1080 | 0.1315 / 0.1957 | 49.2% | 1.0530 / 1.2982 | 42.8% |
+  | `rgba_from_rgb_u8` | 3840x2160 | 0.3351 / 0.3359 | 0.4% | 2.1531 / 4.8757 | 132.7% |
+  | `bgra_from_rgb_u8` | 320x240 | 0.0102 / 0.0106 | 59.7% | 0.0495 / 0.0534 | 50.0% |
+  | `bgra_from_rgb_u8` | 1920x1080 | 0.1036 / 0.1240 | 70.6% | 0.9399 / 0.9740 | 15.1% |
+  | `bgra_from_rgb_u8` | 3840x2160 | 0.3348 / 0.3360 | 34.4% | 1.9738 / 3.6364 | 148.8% |
+
+  The 4K GPU minimum and median agree within 0.4% (173 GB/s). The smaller sizes and the CPU times vary too much to compare with other runs.
+- **vs main's NVRTC:** not measured. Driver 610.62 rejects the PTX that CUDA 13.5 NVRTC emits (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`), so main's kernels do not run on this laptop. The Orin cells above are left for a run of `scripts/cuda-oxide/orin-test-bench.sh --base origin/main`.
+- **External GPU baselines (VPI / OpenCV CUDA / NPP):** not measured for this kernel. [`benchmark-cuda-color-conversions.md`](benchmark-cuda-color-conversions.md) has VPI times for `rgba_from_rgb_u8` next to the NVRTC kernel.
 
 ## `horizontal_flip_u8_c1`, `_c3` and `_c4`
 

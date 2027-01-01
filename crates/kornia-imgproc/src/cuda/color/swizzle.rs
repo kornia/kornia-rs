@@ -3,8 +3,8 @@
 //!
 //! Mirrors `color/rgb/kernels.rs` (u8/f32 swizzles) and the `alpha_blend`
 //! helper in `color/rgb/mod.rs` (f32 blend with `roundf`, matching Rust
-//! `f32::round` half-away-from-zero semantics). RGB8 ↔ BGR8 and the plain
-//! RGBA8/BGRA8 → RGB8 strips are cuda-oxide kernels
+//! `f32::round` half-away-from-zero semantics). RGB8 ↔ BGR8, RGB8 → RGBA8/BGRA8
+//! and the plain RGBA8/BGRA8 → RGB8 strips are cuda-oxide kernels
 //! (`kornia-oxide-kernels/device/src/color.rs`), with the NVRTC kernels below
 //! as fallbacks; the rest are NVRTC.
 
@@ -66,7 +66,8 @@ extern "C" __global__ void bgr_from_rgb_f32(
 }
 "#;
 
-// 3→4 expansions: copy (or swap) RGB and append an opaque alpha.
+// 3→4 expansions: copy (or swap) RGB and append an opaque alpha. These u8
+// kernels are the NVRTC twins of the cuda-oxide ones, one pixel per thread.
 static EXPAND_U8_SRC: &str = r#"
 extern "C" __global__ void rgba_from_rgb_u8(
     const unsigned char* __restrict__ src,
@@ -315,6 +316,41 @@ enum Expand {
     Bgra = 1,
 }
 
+/// The NVRTC u8 expansion (compiled once, cached) and the pixels each of its
+/// threads handles.
+fn expand_u8_nvrtc(
+    stream: &Arc<CudaStream>,
+    which: Expand,
+) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
+    let k = get_kernel_suite(
+        &EXPAND_U8,
+        stream,
+        EXPAND_U8_SRC,
+        EXPAND_U8_FNS,
+        which as usize,
+    )?;
+    Ok((k, PxPerThread::One))
+}
+
+/// The u8 expansion to launch and the pixels each of its threads handles: the
+/// cuda-oxide kernel if it loads, else [`expand_u8_nvrtc`]. Errors only if
+/// NVRTC fails.
+fn expand_u8_kernel(
+    stream: &Arc<CudaStream>,
+    which: Expand,
+) -> Result<(&'static CudaKernel, PxPerThread), CudaColorError> {
+    let entry = match which {
+        Expand::Rgba => oxide::entry::RGBA_FROM_RGB_U8,
+        Expand::Bgra => oxide::entry::BGRA_FROM_RGB_U8,
+    };
+    // Any oxide error (old GPU, stub PTX, failed load) means NVRTC; the loader
+    // caches a permanent failure, so after one this is a lookup.
+    match oxide::__private::kernel(stream, entry) {
+        Ok(k) => Ok((k, PxPerThread::FourAnyAlign)),
+        Err(_) => expand_u8_nvrtc(stream, which),
+    }
+}
+
 fn launch_expand_u8(
     which: Expand,
     stream: &Arc<CudaStream>,
@@ -322,14 +358,12 @@ fn launch_expand_u8(
     dst: &mut CudaSlice<u8>,
     npixels: usize,
 ) -> Result<(), CudaColorError> {
-    let kernel = get_kernel_suite(
-        &EXPAND_U8,
-        stream,
-        EXPAND_U8_SRC,
-        EXPAND_U8_FNS,
-        which as usize,
-    )?;
-    launch_map(kernel, stream, src, dst, npixels, 3, 4, PxPerThread::One)
+    // Before the kernel fetch, so zero pixels never loads or compiles one.
+    if npixels == 0 {
+        return Ok(());
+    }
+    let (kernel, px_per_thread) = expand_u8_kernel(stream, which)?;
+    launch_map(kernel, stream, src, dst, npixels, 3, 4, px_per_thread)
 }
 
 fn launch_expand_f32(
@@ -349,7 +383,31 @@ fn launch_expand_f32(
     launch_map(kernel, stream, src, dst, npixels, 3, 4, PxPerThread::One)
 }
 
-/// Launch RGB8 → RGBA8 (append opaque alpha 255).
+/// Launch RGB8 → RGBA8 (append opaque alpha 255), bit-exact vs the CPU path.
+///
+/// The kernel is written in Rust (`kornia-oxide-kernels/device/src/color.rs`)
+/// and expands 4 pixels per thread: in whole words, or byte by byte when `src`
+/// or `dst` is not 4-byte aligned (an alias at an odd offset). On a GPU older
+/// than sm_75, in a build without real PTX, or if that module fails to load,
+/// the NVRTC kernel (one pixel per thread) runs instead.
+///
+/// # Arguments
+///
+/// * `stream` - Stream to launch on.
+/// * `src` - Interleaved RGB bytes, at least `3 * npixels` long.
+/// * `dst` - Interleaved RGBA output, at least `4 * npixels` long.
+/// * `npixels` - Pixel count; zero is a no-op.
+///
+/// # Returns
+///
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+///
+/// Returns [`CudaColorError::Compile`] if neither kernel is available (the
+/// NVRTC fallback failed to compile), [`CudaColorError::TooManyPixels`] if
+/// `4 * npixels` exceeds `u32::MAX`, [`CudaColorError::SliceTooSmall`] if a
+/// buffer is short, or [`CudaColorError::Cuda`] if the launch fails.
 pub fn launch_rgba_from_rgb_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -359,7 +417,12 @@ pub fn launch_rgba_from_rgb_u8(
     launch_expand_u8(Expand::Rgba, stream, src, dst, npixels)
 }
 
-/// Launch RGB8 → BGRA8 (swap R/B, append opaque alpha 255).
+/// Launch RGB8 → BGRA8 (swap R/B, append opaque alpha 255). `dst` receives BGRA;
+/// everything else is as in [`launch_rgba_from_rgb_u8`].
+///
+/// # Errors
+///
+/// As [`launch_rgba_from_rgb_u8`].
 pub fn launch_bgra_from_rgb_u8(
     stream: &Arc<CudaStream>,
     src: &CudaSlice<u8>,
@@ -527,18 +590,17 @@ fn launch_rgb_from_rgba_u8_with(
     }
 
     let (kernel, px_per_thread) = strip_u8_kernel(stream, swapped, which)?;
-    let threads = match px_per_thread {
-        PxPerThread::One => n,
-        PxPerThread::Four => n.div_ceil(4),
-    };
     kernel
         .launch_builder(stream)
         .arg(src)
         .arg(dst)
         .arg(&n)
-        .launch_1d(threads)?;
+        .launch_1d(px_per_thread.threads(n))?;
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod expand_tests;
 
 #[cfg(all(test, feature = "cuda"))]
 mod strip_tests;

@@ -25,13 +25,16 @@ use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::enhance::adjust_brightness;
 use kornia_imgproc::{
     color::{
-        apply_colormap, bgr_from_rgb, gray_from_rgb_u8, rgb_from_bgra, rgb_from_rgba,
-        sepia_from_rgb_u8, ColormapType,
+        apply_colormap, bgr_from_rgb, bgra_from_rgb, gray_from_rgb_u8, rgb_from_bgra,
+        rgb_from_rgba, rgba_from_rgb, sepia_from_rgb_u8, ColormapType,
     },
     cuda::color::{
         gray::launch_gray_from_rgb_u8,
         misc::{launch_apply_colormap_u8, launch_sepia_from_rgb_u8},
-        swizzle::{launch_bgr_from_rgb_u8, launch_rgb_from_rgba_u8},
+        swizzle::{
+            launch_bgr_from_rgb_u8, launch_bgra_from_rgb_u8, launch_rgb_from_rgba_u8,
+            launch_rgba_from_rgb_u8,
+        },
         CudaColorError,
     },
     flip::{horizontal_flip, vertical_flip},
@@ -217,6 +220,32 @@ const fn rgb_from_bgra_case(size: (usize, usize)) -> Case {
     }
 }
 
+/// `rgba_from_rgb_u8` at `size`: 3 bytes read and 4 written per pixel.
+const fn rgba(size: (usize, usize)) -> Case {
+    Case {
+        op: "rgba_from_rgb_u8",
+        size,
+        in_ch: 3,
+        bytes_per_px: 7,
+        cpu: |size, input| cpu_op::<3, 4>(size, input, rgba_from_rgb),
+        gpu: |stream, src, dst, size| {
+            launch_rgba_from_rgb_u8(stream, src, dst, size.width * size.height)
+        },
+    }
+}
+
+/// `bgra_from_rgb_u8` at `size`, as [`rgba`].
+const fn bgra(size: (usize, usize)) -> Case {
+    Case {
+        op: "bgra_from_rgb_u8",
+        cpu: |size, input| cpu_op::<3, 4>(size, input, bgra_from_rgb),
+        gpu: |stream, src, dst, size| {
+            launch_bgra_from_rgb_u8(stream, src, dst, size.width * size.height)
+        },
+        ..rgba(size)
+    }
+}
+
 /// GPU arm of an op without a public launcher: `f` on images that borrow the
 /// device buffers.
 fn run_on_images<const C: usize>(
@@ -333,6 +362,12 @@ const CASES: &[Case] = &[
     rgb_from_bgra_case((320, 240)),
     rgb_from_bgra_case((1920, 1080)),
     rgb_from_bgra_case((3840, 2160)),
+    rgba((320, 240)),
+    rgba((1920, 1080)),
+    rgba((3840, 2160)),
+    bgra((320, 240)),
+    bgra((1920, 1080)),
+    bgra((3840, 2160)),
     hflip::<1>("horizontal_flip_u8_c1", (320, 240)),
     hflip::<1>("horizontal_flip_u8_c1", (1920, 1080)),
     hflip::<1>("horizontal_flip_u8_c1", (3840, 2160)),
@@ -482,6 +517,9 @@ fn main() {
         path("warp_affine_u8_nearest_c3"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
+    for name in ["rgba_from_rgb_u8", "bgra_from_rgb_u8"] {
+        println!("<!-- {name}: {} -->", path(name));
+    }
     // The A/B script also compiles this bench against revisions with host-only brightness.
     let brightness = "adjust_brightness_f32";
     let has_brightness = kornia_oxide_kernels::ENTRIES.contains(&brightness);

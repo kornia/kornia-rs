@@ -1,0 +1,1 @@
+`cuda::color::swizzle::launch_rgba_from_rgb_u8` and `launch_bgra_from_rgb_u8`, and with them device `ConvertColor` from `Rgb8` to `Rgba8` and `Bgra8`, now run cuda-oxide kernels, with the same bytes as the CPU path. The NVRTC kernels stay as the fallback for GPUs older than sm_75, builds without the PTX and a failed module load.
