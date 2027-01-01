@@ -26,6 +26,10 @@ off: L2 at 20, 200 and 1000 points, and Huber (4 px) at 200 points with 25 % out
 `two_camera` cases see every second observation through a second camera turned 0.5 rad and 12 cm
 to the side. Main ran only the `mono_*` cases, as a throwaway copy of the group; main and the
 branch ran interleaved, three rounds. Each cell is the criterion median in µs, per round.
+The bench also prints the fastest of 5 rounds of 200 calls per case next to Criterion's estimate,
+as `bench_linalg` does. One run on the branch after merging main `a1e3dd07` (2027-01-01, same
+machine and flags) gave 1.88, 15.00, 76.48 and 16.11 µs for the `mono_*` cases and 1.78, 13.94,
+67.78, 15.12, 16.73 and 17.95 µs for the `rig_*` cases, in table order.
 
 | Case | main | branch |
 |---|--:|--:|

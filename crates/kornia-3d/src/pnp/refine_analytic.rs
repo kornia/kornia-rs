@@ -380,7 +380,8 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// [`PnPError::InsufficientCorrespondences`] for fewer than 3 points,
 /// [`PnPError::InvalidInput`] if a world point, an image point, the initial
 /// pose or `fx`, `fy`, `cx`, `cy` is not finite, the robust kernel or scale
-/// fails [`refine_pose_lm_analytic_supports`], or a focal length is zero,
+/// fails [`refine_pose_lm_analytic_supports`], a focal length is zero, or the
+/// start rotation's SO(3) projection is not finite,
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
@@ -471,6 +472,13 @@ pub fn refine_pose_lm_analytic(
     // The quaternion of a scaled matrix is not unit: normalize it, or the
     // scale survives into the result and compounds through the motion model.
     let rotation = SO3F32::from_quaternion(SO3F32::from_matrix(rotation).q.normalize()).matrix();
+    // A finite matrix with huge entries can overflow its quaternion; the solve
+    // would then return the NaN start as a result or fail as a numerical error.
+    if !rotation.is_finite() {
+        return Err(PnPError::InvalidInput(
+            "the initial rotation does not project onto SO(3)".to_string(),
+        ));
+    }
     let start = Pose {
         r: Mat3F64::from(rotation),
         t: Vec3F64::from(*translation),
@@ -620,6 +628,7 @@ pub struct RigRefineResult {
 /// Returns [`PnPError::InsufficientCorrespondences`] for fewer than 3
 /// observations, [`PnPError::InvalidInput`] if a `point_world`, a `pixel`, an
 /// observing camera's `fx`, `fy`, `cx`, `cy` or the initial pose is not finite,
+/// if the initial rotation's SO(3) projection is not finite,
 /// if an observing camera's `fx` or `fy` is zero, if a `camera_from_primary` is not
 /// finite, has a determinant that is not positive or a [`Pose3d::rotation_defect`]
 /// above `1e-5`, or if the robust kernel or scale fails
@@ -710,8 +719,17 @@ pub fn refine_rig_pose_lm_analytic(
         data: observations,
         kernel: kernel_or_error(params)?,
     };
+    let rotation =
+        SO3F64::from_quaternion(SO3F64::from_matrix(&initial.rotation).q.normalize()).matrix();
+    // A finite matrix with huge entries can overflow its quaternion; the solve
+    // would then return the NaN start as a result or fail as a numerical error.
+    if !rotation.is_finite() {
+        return Err(PnPError::InvalidInput(
+            "the initial rotation does not project onto SO(3)".to_string(),
+        ));
+    }
     let start = Pose {
-        r: SO3F64::from_quaternion(SO3F64::from_matrix(&initial.rotation).q.normalize()).matrix(),
+        r: rotation,
         t: initial.translation,
     };
     // Every accepted step has a finite cost, so the final pose keeps every point in front.
@@ -1252,6 +1270,17 @@ mod tests {
             refine(&world, &image, Vec3AF32::new(0.0, f32::NAN, 0.0)),
             Err(PnPError::InvalidInput(r)) if r == "the initial pose is not finite"
         ));
+        let huge = Mat3AF32::IDENTITY * f32::MAX;
+        for max_iterations in [0, 10] {
+            let params = params().with_max_iterations(max_iterations);
+            let result =
+                refine_pose_lm_analytic(&world, &image, &k, &huge, &Vec3AF32::ZERO, &params, false);
+            assert!(
+                matches!(&result, Err(PnPError::InvalidInput(r))
+                    if r == "the initial rotation does not project onto SO(3)"),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
@@ -1983,6 +2012,12 @@ mod tests {
             invalid(&observations, &broken),
             "the initial pose is not finite"
         );
+        // Finite, but its quaternion overflows: without iterations the start would be returned.
+        let huge = Pose3d::new(Mat3F64::IDENTITY * f64::MAX, Vec3F64::ZERO);
+        assert!(matches!(
+            refine(&observations, &huge, &params().with_max_iterations(0)),
+            Err(PnPError::InvalidInput(m)) if m == "the initial rotation does not project onto SO(3)"
+        ));
         let tukey = LMRefineParams {
             robust: RobustKernelKind::Tukey,
             robust_scale_sq: -1.0,
