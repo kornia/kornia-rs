@@ -2,8 +2,9 @@
 //! per-value references.
 
 use crate::threshold::{
-    compute_otsu_threshold, in_range, in_range_pixels, threshold_binary, threshold_binary_inverse,
-    threshold_otsu, threshold_to_zero, threshold_to_zero_inverse, threshold_truncate,
+    compute_otsu_threshold, compute_otsu_threshold_with_separability, in_range, in_range_pixels,
+    threshold_binary, threshold_binary_inverse, threshold_otsu, threshold_to_zero,
+    threshold_to_zero_inverse, threshold_truncate,
 };
 use kornia_image::{Image, ImageError};
 use num_traits::Zero;
@@ -361,5 +362,64 @@ fn otsu_rejects_device_image_without_writing() -> Result<(), ImageError> {
         );
     }
     assert_eq!(dst.as_slice(), &[9, 9]);
+    Ok(())
+}
+
+#[test]
+fn separability_known_values() -> Result<(), ImageError> {
+    // (pixels, expected threshold, expected eta)
+    let cases = [
+        ([10u8, 10, 200, 200], 10, 1.0), // two clear groups
+        ([7, 7, 7, 7], 0, 0.0),          // all the same
+        ([10, 20, 30, 40], 20, 0.8),     // by hand: 100 / 125
+    ];
+    for (pixels, expected_threshold, expected_eta) in cases {
+        let src = Image::<u8, 1>::new([2, 2].into(), pixels.to_vec())?;
+        let (threshold, eta) = compute_otsu_threshold_with_separability(&src)?;
+        assert_eq!(threshold, expected_threshold);
+        assert!((eta - expected_eta).abs() < 1e-12, "eta was {eta}");
+    }
+    Ok(())
+}
+
+#[test]
+fn separability_of_empty_image() -> Result<(), ImageError> {
+    let src = Image::<u8, 1>::new([0, 0].into(), vec![])?;
+    assert_eq!(compute_otsu_threshold_with_separability(&src)?, (0, 0.0));
+    Ok(())
+}
+
+#[test]
+fn separability_edge_cases() -> Result<(), ImageError> {
+    for size in [[0, 5], [5, 0]] {
+        let src = Image::<u8, 1>::new(size.into(), vec![])?;
+        assert_eq!(compute_otsu_threshold_with_separability(&src)?, (0, 0.0));
+    }
+
+    let src = Image::<u8, 1>::new([1, 1].into(), vec![9])?;
+    assert_eq!(compute_otsu_threshold_with_separability(&src)?, (0, 0.0));
+
+    // Mean 30, total variance 1900/3, best between-class variance 4900/9.
+    let src = Image::<u8, 1>::new([6, 1].into(), vec![0, 0, 20, 40, 60, 60])?;
+    let (threshold, eta) = compute_otsu_threshold_with_separability(&src)?;
+    assert_eq!(threshold, 20);
+    assert!((eta - 49.0 / 57.0).abs() < 1e-12, "eta was {eta}");
+
+    // One pixel in 9 million is below the smallest class share.
+    let mut pixels = vec![0u8; 3000 * 3000];
+    pixels[0] = 255;
+    let src = Image::<u8, 1>::new([3000, 3000].into(), pixels)?;
+    assert_eq!(compute_otsu_threshold_with_separability(&src)?, (0, 0.0));
+    Ok(())
+}
+
+#[test]
+fn separability_stays_in_range() -> Result<(), ImageError> {
+    for step in [1usize, 3, 7, 31, 97] {
+        let pixels: Vec<u8> = (0..4096).map(|i| (i * step % 256) as u8).collect();
+        let src = Image::<u8, 1>::new([64, 64].into(), pixels)?;
+        let (_, eta) = compute_otsu_threshold_with_separability(&src)?;
+        assert!((0.0..=1.0).contains(&eta), "step {step}: eta was {eta}");
+    }
     Ok(())
 }
