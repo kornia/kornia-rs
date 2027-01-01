@@ -923,26 +923,48 @@ mod tests {
         let mut map = VoxelPointMap::new(1.0, 100).unwrap();
         map.add_points(&[[0.40, 0.5, 0.5], [0.60, 0.5, 0.5], [0.5, 0.9, 0.5]]);
         assert_eq!(map.num_points(), 3);
-        let mut reused = 0;
         for step in [1e-3, 1e-7, 1e-12] {
-            // Out and back with one cache, so the old nearest is met again.
             for dir in [1.0, -1.0] {
                 let mut cache = NeighbourIds::EMPTY;
-                let mut x = 0.5 - 0.01 * dir;
-                while (x - 0.5) * dir < 0.01 {
+                let mut previous = None;
+                let mut changes = 0;
+                let mut reused = false;
+                let mut check = |x: f64| {
                     let q = [x, 0.5, 0.5];
-                    assert_eq!(
-                        map.closest_within_cached(&q, 1.0, &mut cache),
-                        map.closest_within(&q, 1.0),
-                        "{q:?}"
-                    );
+                    let found = map.closest_within_cached(&q, 1.0, &mut cache);
+                    assert_eq!(found, map.closest_within(&q, 1.0), "{q:?}");
+                    let nearest = found.unwrap().0;
+                    if previous.replace(nearest).is_some_and(|p| p != nearest) {
+                        changes += 1;
+                    }
                     // A full search records its query; a reuse does not.
-                    reused += (cache.last != q) as usize;
-                    x += dir * if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
+                    reused |= cache.last != q;
+                };
+                if cfg!(debug_assertions) {
+                    // Sample both sides, including the tie and its immediate neighbours.
+                    let mut samples = vec![0.49, 0.5_f64.next_down(), 0.5, 0.5_f64.next_up(), 0.51];
+                    for i in 1..=128 {
+                        let offset = i as f64 * step;
+                        if offset < 0.01 {
+                            samples.extend([0.5 - offset, 0.5 + offset]);
+                        }
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    if dir < 0.0 {
+                        samples.reverse();
+                    }
+                    samples.into_iter().for_each(check);
+                } else {
+                    let mut x = 0.5 - 0.01 * dir;
+                    while (x - 0.5) * dir < 0.01 {
+                        check(x);
+                        x += dir * if (x - 0.5).abs() < 1e-6 { step } else { 1e-4 };
+                    }
                 }
+                assert_eq!(changes, 1, "step {step}, direction {dir}");
+                assert!(reused, "step {step}, direction {dir}");
             }
         }
-        assert!(reused > 0);
     }
 
     /// Squared distances that overflow to infinity give no bound: no reuse.

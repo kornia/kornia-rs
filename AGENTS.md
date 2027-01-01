@@ -92,10 +92,10 @@ kornia-cpp/         ← C++ bindings
 | `kornia-io` | `kornia::io` | Image/video I/O (turbojpeg, gstreamer, v4l) |
 | `kornia-3d` | `kornia::k3d` | 3D vision (ICP, point clouds) |
 | `kornia-algebra` | `kornia::linalg` | Linear algebra |
-| `kornia-vlm` | (direct) | Visual language model integration (candle) |
-| `kornia-apriltag` | (standalone) | AprilTag detection |
-| `kornia-calib` | (standalone) | Multi-camera extrinsic calibration (AprilTag BA) |
-| `kornia-bow` | (standalone) | Bag of words |
+| `kornia-vlm` | (standalone, not on crates.io) | Visual language model integration (candle) |
+| `kornia-apriltag` | `kornia::apriltag` | AprilTag detection |
+| `kornia-calib` | `kornia::calib` | Multi-camera extrinsic calibration (AprilTag BA) |
+| `kornia-bow` | `kornia::bow` | Bag of words |
 | `kornia-oxide-kernels` | (not re-exported; dependency of `kornia-3d` (shared TSDF core) and `kornia-imgproc` `cuda`) | CUDA kernels written in Rust (cuda-oxide), shipped as PTX, with its loader behind `cuda`; the shared no_std TSDF core |
 
 ### Feature Flags
@@ -105,7 +105,7 @@ kornia-cpp/         ← C++ bindings
 | `turbojpeg` | libjpeg-turbo I/O | Requires `nasm` |
 | `gstreamer` | GStreamer video | — |
 | `v4l` | Video4Linux camera | Requires `clang` |
-| `cuda` | CUDA for VLM + kornia-3d (stereo rectifier, via imgproc remap; depth projector; TSDF) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and the ported kernels run their NVRTC fallback, while the CUDA TSDF types (no fallback) return `KernelsUnavailable` (`docs/cuda-oxide.md`) |
+| `cuda` | CUDA for kornia-3d (stereo rectifier, via imgproc remap; depth projector; TSDF) | In a checkout, `cargo run -p kornia-oxide-kernels --example build_ptx` builds the cuda-oxide PTX; without it the build warns and the ported kernels run their NVRTC fallback, while the CUDA TSDF types (no fallback) return `KernelsUnavailable` (`docs/cuda-oxide.md`). `kornia-vlm` has its own `cuda` feature |
 | `ci` | All CI-compatible features | Excludes `cuda` |
 | `serde`, `bincode`, `arrow` | Serialization formats | — |
 | `rayon` | Data-parallel kernels in kornia-tensor, -image, -imgproc, -3d (and faer's) | On by default; without it the same code runs serially. Workspace members request it explicitly |

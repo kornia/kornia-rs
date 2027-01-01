@@ -14,7 +14,7 @@
 
 *   **Point Cloud I/O:** PLY read/write and PCD read support.
 *   **Geometric Transforms:** Apply rigid body transformations (rotation + translation) to point clouds.
-*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`) and `SE3F64` (`From<SE3F64>`/`to_se3`).
+*   **Rigid Poses:** `pose::Pose3d` is a world-to-camera `(R, t)`. `Pose3d::rotation_defect` reports how far a composed rotation has drifted off SO(3), and `Pose3d::orthonormalized` projects it back to the nearest proper rotation; `Pose3d::inverse` assumes a rigid pose, `Pose3d::camera_centre` returns the camera position in the world frame, and `Pose3d` converts to and from `Mat4F64` (`from_matrix`/`to_matrix`/`From`), `SE3F64` (`From<SE3F64>`/`to_se3`), and quaternion–translation pairs (`from_quat_translation`/`to_quat_translation`).
 *   **Lie Algebra Integration:** Built on `kornia-algebra` for robust SE(3) and SO(3) manipulations.
 *   **Registration:** Algorithms like Iterative Closest Point (ICP) for aligning point clouds.
 *   **Pose-Graph Optimization:** `pgo::pose_graph_optimize` solves SE(3) pose graphs in `f64` (analytic Jacobians, sparse Levenberg–Marquardt) and returns the cost before and after.
@@ -23,6 +23,7 @@
 *   **Budget-dependent refinement (opt-in):** Set `auto_refit: true` in `pose::RansacParams` or `pnp::RansacParams` (Python standalone estimators accept `auto_refit=True`). With refitting enabled, the requested `max_iterations` selects the schedule once, even if sampling stops early. E, F and H use two short fits at small budgets, then local optimization on the final winner. Both reduced F schedules skip DEGENSAC through 150 requested draws. Pinhole AP3P and P3P use two short Huber steps with increasing point caps. Larger budgets retain full refinement. Crossing a cutoff can change latency and accuracy abruptly. See each parameter type for the cutoffs.
 *   **PnP Solvers:** Solve for camera pose given 3D-2D point correspondences (`pnp::solve_pnp`, `pnp::solve_pnp_ransac`, `pnp::solve_pnp_ransac_normalized`), with optional distortion, periodic local optimization every `lo_every` accepted hypotheses (a non-minimal linear EPnP refit on the inliers, then LM from that pose) and a final Huber LM polish of the winner on the correspondences within 1.5× the threshold; without distortion the LM steps use `pnp::refine_pose_lm_analytic`. `pnp::up2p::solve_up2p_multi` returns the up to two poses that fit two correspondences when the vertical direction is known in the world and camera frames, e.g. from an accelerometer; `pnp::PnPMethod::UP2P` runs it inside `pnp::solve_pnp_ransac`. `pnp::refine_pose_lm_analytic` refines a pose by LM without distortion and without allocating on a successful solve (Identity or Huber; `refine_pose_lm` remains the general solver). `pnp::rig::ransac_lifted_ap3p` solves a multi-camera rig's pose from `camera::Ray` matches: AP3P on one camera's rays, lifted to the rig and scored on every camera. `pnp::rig::ransac_gp3p` draws its triples from every camera and solves them by generalized P3P (`pnp::rig::gp3p`).
 *   **Rolling-Shutter Cameras:** `rolling_shutter::Readout` gives the capture time of an image row, and `rolling_shutter::derotate_normalized` moves the matches of a frame to one time with a known rotation (e.g. from a gyro), for `pnp::solve_pnp_ransac_normalized`. `cargo run --release -p kornia-3d --example rolling_shutter_pnp -- dataset-seq1` compares the paths on a recording of TUM-RSVI.
+    Use `rolling_shutter::refine_pose_velocity` to refine the pose and estimate translation during readout. `PoseVelocity::pose_at` returns the camera-to-world pose at a row time.
 *   **Dense Linear Algebra:** `linalg::dense_llt::DenseLlt` is a reusable dense Cholesky factor on an explicit `faer::Par`, bit-identical to `Mat::llt` on the same parallelism. `linalg::schur::schur_complement` eliminates variables from a quadratic and returns the marginal prior with its gradient and cost.
 *   **Dense Linear Algebra:** `linalg::dense_llt::DenseLlt` is a reusable dense Cholesky factor on an explicit `faer::Par`, bit-identical to `Mat::llt` on the same parallelism.
 *   **Camera Models:** `camera::Fisheye624Camera` is Aria's radial-tangential thin-prism fisheye (projectaria-tools `FISHEYE624`), also as `Camera::Fisheye624`.
@@ -94,9 +95,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` colors are
-not decoded; for a binary OpenSplat file, use `read_ply_binary` with
-`PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
+`read_ply` skips unknown scalar properties, so OpenSplat's `f_dc_*` color
+coefficients are not decoded; for a binary OpenSplat file, use `read_ply_binary`
+with `PlyType::OpenSplat`. `read_ply_binary` supports only those fixed layouts;
 for an ASCII or differently laid-out file, use `read_ply`. It reads fixed
 records until EOF, so its file must not contain elements after `vertex`.
 

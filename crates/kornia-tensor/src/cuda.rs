@@ -1106,8 +1106,8 @@ where
         NonNull::dangling()
     } else {
         // SAFETY: a non-empty allocation has a non-null device pointer, and the
-        // caller guarantees `ptr` is that pointer.
-        NonNull::new_unchecked(ptr)
+        // caller guarantees `ptr` is that pointer (see `# Safety`).
+        unsafe { NonNull::new_unchecked(ptr) }
     };
     TensorStorage {
         ptr: nn_ptr,

@@ -6,7 +6,7 @@
 use crate::ransac::RobustKernelKind;
 use kornia_algebra::optim::{
     CauchyLoss, Factor, FactorError, FactorResult, HuberLoss, LevenbergMarquardt,
-    LinearizationResult, Problem, RobustLoss, Variable, VariableType,
+    LinearizationResult, Problem, RobustLoss, TukeyLoss, Variable, VariableType,
 };
 use kornia_algebra::{
     Mat3AF32, Mat3F64, QuatF32, QuatF64, Vec2F32, Vec3AF32, Vec3F64, SE3F32, SO3F32,
@@ -41,7 +41,8 @@ pub struct LMRefineParams {
     /// M-estimator kernel applied per-residual (pixel-space,
     /// this crate's `ReprojectionFactor` residual is raw pixel error,
     /// so `robust_scale_sq` is in px²).
-    /// `Identity` (the default) is plain L2.
+    /// `Identity` (the default) is plain L2. `Tukey` needs a good start,
+    /// for example from RANSAC, as it ignores residuals at or beyond the cutoff.
     pub robust: RobustKernelKind,
     /// Squared scale for `robust`; its square root is the linear delta fed
     /// to `HuberLoss::new`/`CauchyLoss::new`. Default `f32::INFINITY`
@@ -276,11 +277,11 @@ fn build_robust_loss(params: &LMRefineParams) -> Result<Option<Arc<dyn RobustLos
         RobustKernelKind::Cauchy => Arc::new(CauchyLoss::new(delta).map_err(|e| {
             PnPError::InvalidInput(format!("Invalid Cauchy robust loss parameters: {e}"))
         })?),
-        RobustKernelKind::Tukey => {
-            return Err(PnPError::InvalidInput(
-                "Tukey robust kernel is not supported for LM pose refinement".to_string(),
-            ));
-        }
+        RobustKernelKind::Tukey => Arc::new(
+            TukeyLoss::from_scale_sq(params.robust_scale_sq).map_err(|e| {
+                PnPError::InvalidInput(format!("Invalid Tukey robust loss parameters: {e}"))
+            })?,
+        ),
     };
 
     Ok(Some(loss))
@@ -452,10 +453,10 @@ pub(super) fn checked_intrinsics(k: &Mat3AF32) -> Result<(f32, f32, f32, f32), P
 /// Returns [`PnPError::InvalidInput`] if a world point, an image point, the initial pose
 /// or `fx`, `fy`, `cx`, `cy` is not finite, most points sit on the initial camera,
 /// or a focal length is zero.
-/// With a finite `robust_scale_sq`, this error also covers Tukey and non-positive
-/// scales for Huber or Cauchy.
+/// With a finite `robust_scale_sq`, this error also covers non-positive
+/// scales for Huber, Cauchy or Tukey.
 /// Returns [`PnPError::RefinementFailed`] if setting up the problem, optimizing it
-/// or retrieving the refined pose fails.
+/// or retrieving the refined pose fails, or if Tukey rejects every correspondence.
 /// Returns [`PnPError::CheiralityCheckFailed`] if no point lies in front of the
 /// refined camera when computing the reprojection RMSE.
 pub fn refine_pose_lm(
@@ -544,6 +545,27 @@ pub fn refine_pose_lm(
         .ok_or_else(|| PnPError::RefinementFailed("Pose variable not found in result".to_string()))?
         .values
         .clone();
+
+    // A flat Tukey plateau also has zero gradient. Check the actual factors
+    // in the solver's work frame, including distortion, before claiming success.
+    if params.robust == RobustKernelKind::Tukey && loss.is_some() {
+        let mut supported = false;
+        for (factor, _) in problem.get_factors() {
+            let result = factor
+                .linearize(&[&pose_values], false)
+                .map_err(|e| PnPError::RefinementFailed(e.to_string()))?;
+            let s: f32 = result.residual.iter().map(|r| r * r).sum();
+            if s < params.robust_scale_sq {
+                supported = true;
+                break;
+            }
+        }
+        if !supported {
+            return Err(PnPError::RefinementFailed(
+                "Tukey rejected every correspondence".into(),
+            ));
+        }
+    }
 
     // Normalize quaternion before creating SE3 (optimizer may have made it non-normalized)
     // pose_values is [qw, qx, qy, qz, tx, ty, tz] from to_params()
@@ -897,7 +919,7 @@ mod tests {
         ];
         let world = image.map(|p| Vec3AF32::new(p.x, p.y, 1.0));
         for (robust, robust_scale_sq) in [
-            (RobustKernelKind::Tukey, 1.0),
+            (RobustKernelKind::Tukey, 0.0),
             (RobustKernelKind::Huber, 0.0),
             (RobustKernelKind::Cauchy, -1.0),
         ] {

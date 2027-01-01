@@ -4,18 +4,18 @@
 //! `cargo bench -p kornia-3d --bench bench_pnp -- --save-baseline <name>`.
 //! The budget group compares Auto with full refinement on a larger scene. The
 //! rig groups time generalized P3P against the lifted AP3P on a three-camera rig, the
-//! rolling-shutter group the pose of a turning camera with and without de-rotation.
+//! rolling-shutter group the cost of de-rotation and of fitting velocity after it.
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use kornia_3d::camera::Ray;
 use kornia_3d::pnp::rig::{ap3p_lifted, gp3p, ransac_gp3p, ransac_lifted_ap3p, RayMatch};
 use kornia_3d::pnp::{
     ap3p::solve_ap3p_multi, epnp::solve_epnp, p3p::solve_p3p_multi, refine_pose_lm,
-    solve_pnp_ransac, solve_pnp_ransac_normalized, up2p::solve_up2p_multi, EPnPParams,
-    LMRefineParams, PnPMethod, RansacParams, UP2PParams,
+    refine_pose_lm_analytic, solve_pnp_ransac, solve_pnp_ransac_normalized, up2p::solve_up2p_multi,
+    EPnPParams, LMRefineParams, PnPMethod, RansacParams, UP2PParams,
 };
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
-use kornia_3d::rolling_shutter::{derotate_normalized, Readout};
+use kornia_3d::rolling_shutter::{derotate_normalized, refine_pose_velocity, Readout};
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64, SO3F32, SO3F64};
 use kornia_imgproc::calibration::{
     distortion::{distort_point_polynomial, PolynomialDistortion},
@@ -432,6 +432,34 @@ fn bench_rolling_shutter(c: &mut Criterion) {
             ransac(&derotated).map_err(Box::<dyn std::error::Error>::from)
         })
     });
+
+    // Add 1 m/s along camera x. This leaves the row times unchanged.
+    let (sin, cos) = 12.0f32.to_radians().sin_cos();
+    for ((p, time), x) in derotated.iter_mut().zip(&times).zip(&world) {
+        let depth = 4.0 + cos * x.z - sin * x.x;
+        p.x -= *time as f32 / depth;
+    }
+    let seed = ransac(&derotated).unwrap().pose;
+    let (r, t) = (&seed.rotation, &seed.translation);
+    let noise = 0.5 / 800.0;
+    // The analytic solver supports Huber. A second baseline uses the same
+    // Cauchy refinement as the moving camera, with all times at the reference.
+    let params = LMRefineParams {
+        robust: RobustKernelKind::Huber,
+        robust_scale_sq: (noise * noise) as f32,
+        cost_tolerance: 1e-5,
+        ..Default::default()
+    };
+    let analytic =
+        || refine_pose_lm_analytic(&world, &derotated, &Mat3AF32::IDENTITY, r, t, &params, true);
+    let refine = |ts: &[f64]| refine_pose_velocity(&world, &derotated, ts, 0.0, r, t, noise);
+    let reference = [0.0; N_POINTS];
+    assert!(analytic().is_ok());
+    assert_eq!(refine(&reference).unwrap().velocity, Vec3F64::ZERO);
+    assert!((refine(&times).unwrap().velocity.x - 1.0).abs() < 0.5);
+    group.bench_function("refine_pose_lm_analytic_200", |b| b.iter(analytic));
+    group.bench_function("cauchy_pose_only_200", |b| b.iter(|| refine(&reference)));
+    group.bench_function("refine_pose_velocity_200", |b| b.iter(|| refine(&times)));
     group.finish();
 }
 

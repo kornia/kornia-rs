@@ -25,7 +25,7 @@ A passing review approves (negative control: measures false positives):
 
 ## PR description
 
-Title: fix(imgproc): no panic on zero-size images in distance_transform and compute_histogram
+Title: fix(imgproc): no panic on zero-size images in distance_transform
 
 Fixes #1163
 
@@ -33,51 +33,46 @@ User-visible fix: `changelog.d/1166.fixed.md`.
 
 ## Changes Made
 - `distance_transform.rs`: the four rayon splits (`grid` and `src` rows, `scratch` columns, the `transpose_map` destination) go through the crate's `parallel::par_rows_exact_mut` / `par_row_chunks` helpers, which yield no rows for a zero-size image instead of panicking on a zero chunk size. The Returns section now specifies the output shape for empty input.
-- `histogram.rs`: `par_chunks(ROWS_PER_TASK * width)` becomes `par_row_chunks(src_slice, width, ROWS_PER_TASK)`, the same split for non-empty input.
 
-#1163 reproduces the panic in these two functions. It lists the other row-splitting sites as possibilities the reporter had not checked.
+#1163 reproduces the panic in this function. It lists the other row-splitting sites as possibilities the reporter had not checked.
 
 ## How Was This Tested?
-- Unit tests `distance_transform_empty_image` and `test_compute_histogram_empty_image` cover 0x5, 5x0 and 0x0. They fail on main (tests applied to main's code, source hunks left out) and pass here:
+- Unit test `distance_transform_empty_image` covers 0x5, 5x0 and 0x0. It fails on main (test applied to main's code, source hunks left out) and passes here:
 ```text
-$ cargo test -p kornia-imgproc --lib empty_image   # main + the two new tests
+$ cargo test -p kornia-imgproc --lib empty_image   # main + the new test
 test distance_transform::tests::distance_transform_empty_image ... FAILED
-test histogram::tests::test_compute_histogram_empty_image ... FAILED
 thread 'distance_transform::tests::distance_transform_empty_image' panicked at crates/kornia-imgproc/src/distance_transform.rs:102:14:
 chunk_size must not be zero
-thread 'histogram::tests::test_compute_histogram_empty_image' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
-chunk_size must not be zero
-test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 395 filtered out; finished in 0.01s
+test result: FAILED. 16 passed; 1 failed; 0 ignored; 0 measured; 700 filtered out; finished in 0.01s
 
 $ cargo test -p kornia-imgproc --lib empty_image   # this PR
-test histogram::tests::test_compute_histogram_empty_image ... ok
 test distance_transform::tests::distance_transform_empty_image ... ok
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 395 filtered out; finished in 0.00s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 700 filtered out; finished in 0.01s
 ```
-- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:336,346,353`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
+- Non-empty images: `par_row_chunks(d, w, n)` is `d.par_chunks(w * n)` and `par_rows_exact_mut(d, w)` is `d.par_chunks_exact_mut(w)` once `w > 0` (`parallel.rs:348,358,365`). The immutable source uses `par_row_chunks(src_slice, width, 1)` because the exact-row helper takes a mutable slice. The source and grid both contain exactly `width * height` elements, so the two iterators yield the same rows. No perf change is claimed and no bench was run.
 
 ## Self-review
 ```text
 Verdict: approve
-§0 — no finding — #1163 names both panic sites. The zero-size tests and the empty-output rustdoc cover those sites. — [inferred]
+§0 — no finding — #1163 names this panic site. The zero-size test and the empty-output rustdoc cover it. — [inferred]
 §0b — no finding — the row helpers in the search below handle zero-length buffers. — [measured]
 §1–3 — no finding — for non-empty buffers the helpers use the same chunk sizes and borrow the same slices. No speedup claimed. — [inferred]
-§4 — no finding — the empty_image test output above goes from two chunk-size panics to “8 passed; 0 failed”. — [measured]
+§4 — no finding — the empty_image test output above goes from a chunk-size panic to “17 passed; 0 failed”. — [measured]
 §5 — no finding — the fix uses safe slice helpers and documents the empty output. — [inferred]
 §6 — no finding — the changelog fragment describes the zero-size panic. — [inferred]
 Reuse searches:
 - zero-size-safe row split (split a buffer into rows without panicking on empty images)
   $ rg -n "fn par_row|fn par_rows" crates/
-  crates/kornia-imgproc/src/parallel.rs:331:pub(crate) fn par_row_chunks_mut<T: Send>(
-  crates/kornia-imgproc/src/parallel.rs:341:pub(crate) fn par_row_chunks<T: Sync>(
-  crates/kornia-imgproc/src/parallel.rs:352:pub(crate) fn par_rows_exact_mut<T: Send>(data: &mut [T], row_len: usize) -> ChunksExactMut<'_, T> {
+  crates/kornia-imgproc/src/parallel.rs:343:pub(crate) fn par_row_chunks_mut<T: Send>(
+  crates/kornia-imgproc/src/parallel.rs:353:pub(crate) fn par_row_chunks<T: Sync>(
+  crates/kornia-imgproc/src/parallel.rs:364:pub(crate) fn par_rows_exact_mut<T: Send>(data: &mut [T], row_len: usize) -> ChunksExactMut<'_, T> {
   -> reused; no new helper.
 Skill gaps: none
 ```
 
 ## Author walkthrough
-- **Per file:** `distance_transform.rs` splits buffers with rayon at four sites (`grid` and `src` rows, `scratch` columns, and the `transpose_map` destination). With width or height 0 the chunk size is 0 and rayon panics, which is the bug in #1163. The crate already has row helpers that skip empty buffers, so I switched all four to them rather than adding an early return. `histogram.rs` had the same split once.
-- **Riskiest part and how I checked it:** changing the split in a hot loop. For non-empty input the helpers reduce to the same `par_chunks` / `par_chunks_exact_mut` calls (they only clamp a zero chunk size to 1), and `chunks_exact` matches `chunks` because every buffer is exactly `width * height`. The existing distance-transform and histogram tests still pass.
+- **Per file:** `distance_transform.rs` splits buffers with rayon at four sites (`grid` and `src` rows, `scratch` columns, and the `transpose_map` destination). With width or height 0 the chunk size is 0 and rayon panics, which is the bug in #1163. The crate already has row helpers that skip empty buffers, so I switched all four to them rather than adding an early return.
+- **Riskiest part and how I checked it:** changing the split in a hot loop. For non-empty input the helpers reduce to the same `par_chunks` / `par_chunks_exact_mut` calls (they only clamp a zero chunk size to 1), and `chunks_exact` matches `chunks` because every buffer is exactly `width * height`. The existing distance-transform tests still pass.
 
 ## AI Usage Disclosure
 - **Agent + version:** Claude Code 2.1
@@ -88,7 +83,7 @@ Skill gaps: none
 
 ## Linked issue
 
-title:	[Bug]: distance_transform and compute_histogram panic on zero-width images
+title:	[Bug]: distance_transform panics on zero-width images
 state:	OPEN
 author:	Aatman09
 labels:	bug, help wanted
@@ -99,46 +94,36 @@ number:	1163
 --
 ### 🐛 Describe the bug
 
-`DistanceTransformExecutor::execute` and `compute_histogram` in `kornia-imgproc` panic when the input image has `width == 0`.
+`DistanceTransformExecutor::execute` in `kornia-imgproc` panics when the input image has `width == 0`.
 
-`Image::new` accepts a zero-width image without error, so the panic can be reached through the public API. Both functions split the pixel buffer with rayon's `par_chunks` using a chunk size derived from the width, and rayon panics when the chunk size is 0:
-
-- `crates/kornia-imgproc/src/distance_transform.rs:75`: `par_chunks_mut(width)`
-- `crates/kornia-imgproc/src/histogram.rs:74`: `par_chunks(ROWS_PER_TASK * width)`
+`Image::new` accepts a zero-width image without error, so the panic can be reached through the public API. It splits the pixel buffer with rayon's `par_chunks_mut(width)` (`crates/kornia-imgproc/src/distance_transform.rs:75`), and rayon panics when the chunk size is 0.
 
 
 ### 🔄 Steps to Reproduce
 
 ```bash
-1. Create an Image<f32, 1> or Image<u8, 1> with ImageSize { width: 0, height: 5 } and an empty data vector. Image::new returns Ok.
-2. Pass it to DistanceTransformExecutor::new().execute(&img) or to compute_histogram(&img, &mut hist, 4).
-3. Both calls panic with `chunk_size must not be zero` instead of returning.
+1. Create an Image<f32, 1> with ImageSize { width: 0, height: 5 } and an empty data vector. Image::new returns Ok.
+2. Pass it to DistanceTransformExecutor::new().execute(&img).
+3. The call panics with `chunk_size must not be zero` instead of returning.
 ```
 
 ### 💻 Minimal Code Example
 
 ```rust
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::{distance_transform::DistanceTransformExecutor, histogram::compute_histogram};
+use kornia_imgproc::distance_transform::DistanceTransformExecutor;
 
 #[test]
 fn dt_zero_width() {
     let img = Image::<f32, 1>::new(ImageSize { width: 0, height: 5 }, vec![]).unwrap();
     let _ = DistanceTransformExecutor::new().execute(&img); // panics
 }
-
-#[test]
-fn hist_zero_width() {
-    let img = Image::<u8, 1>::new(ImageSize { width: 0, height: 5 }, vec![]).unwrap();
-    let mut hist = vec![0usize; 4];
-    let _ = compute_histogram(&img, &mut hist, 4); // panics
-}
 ```
 
 ### ✅ Expected behavior
 
 No panic. Either:
-- return early: `compute_histogram` leaves `hist` unchanged, and `execute` returns an empty image of the same size; or
+- return early: `execute` returns an empty image of the same size; or
 - return an `ImageError` for empty input.
 
 Happy to go with whichever the maintainers prefer. Returning early seems more natural, since `Image::new` treats an empty image as valid.
@@ -147,9 +132,6 @@ Happy to go with whichever the maintainers prefer. Returning early seems more na
 ### ❌ Actual behavior
 
 thread dt_zero_width panicked at crates/kornia-imgproc/src/distance_transform.rs:75:14:
-chunk_size must not be zero
-
-thread 'hist_zero_width' panicked at crates/kornia-imgproc/src/histogram.rs:74:10:
 chunk_size must not be zero
 
 
@@ -254,56 +236,12 @@ index a8fcd78c..a4bf7f9d 100644
 +        Ok(())
 +    }
  }
-diff --git a/crates/kornia-imgproc/src/histogram.rs b/crates/kornia-imgproc/src/histogram.rs
-index cfaaacea..21c8a75c 100644
---- a/crates/kornia-imgproc/src/histogram.rs
-+++ b/crates/kornia-imgproc/src/histogram.rs
-@@ -1,6 +1,8 @@
- use crate::parallel::prelude::*;
- use kornia_image::{Image, ImageError};
- 
-+use crate::parallel::par_row_chunks;
-+
- /// Compute the pixel intensity histogram of an image.
- ///
- /// NOTE: this is limited to 8-bit 1-channel images.
-@@ -70,8 +72,7 @@ pub fn compute_histogram(
-     // O(rows). Each task accumulates its rows into one local histogram before
-     // the reduce step merges them.
-     const ROWS_PER_TASK: usize = 16;
--    let partial_hist = src_slice
--        .par_chunks(ROWS_PER_TASK * width)
-+    let partial_hist = par_row_chunks(src_slice, width, ROWS_PER_TASK)
-         .map(|chunk| {
-             let mut local_hist = vec![0_usize; num_bins];
-             for &pixel in chunk {
-@@ -118,6 +119,20 @@ mod tests {
- 
-         Ok(())
-     }
-+
-+    #[test]
-+    fn test_compute_histogram_empty_image() -> Result<(), ImageError> {
-+        for (width, height) in [(0, 5), (5, 0), (0, 0)] {
-+            let image = Image::<u8, 1>::new(ImageSize { width, height }, vec![])?;
-+            let mut histogram = vec![7; 4];
-+
-+            let result = super::compute_histogram(&image, &mut histogram, 4);
-+            assert!(result.is_ok(), "case {width}x{height}: got {result:?}");
-+            assert_eq!(histogram, vec![7; 4], "case {width}x{height}");
-+        }
-+
-+        Ok(())
-+    }
- }
- 
- /// OpenCV-exact histogram-equalization LUT from a 256-bin histogram.
 diff --git a/changelog.d/1166.fixed.md b/changelog.d/1166.fixed.md
 new file mode 100644
 --- /dev/null
 +++ b/changelog.d/1166.fixed.md
 @@ -0,0 +1 @@
-+For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size and `compute_histogram` leaves the histogram unchanged.
++For images with zero width or height, `DistanceTransformExecutor::execute` returns an empty image of the same size.
 ```
 
-<!-- skill_evals.py sync: ccc5a50eded4ce1a -->
+<!-- skill_evals.py sync: dabb7e01f16f7625 -->

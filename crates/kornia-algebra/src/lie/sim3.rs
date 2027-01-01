@@ -623,6 +623,62 @@ mod tests {
     }
 
     #[test]
+    fn test_sim3_from_scale_rotation_translation_non_unit_quaternion() {
+        let unit_rot = QuatF32::from_xyzw(0.1, -0.2, 0.3, 0.9).normalize();
+        let translation = Vec3AF32::new(1.5, -2.25, 0.75);
+        let point = Vec3AF32::new(0.8, -1.2, 2.4);
+
+        for scale in [0.75_f32, 3.0_f32] {
+            let scaled_rot = Mat3AF32::from_quat(unit_rot) * scale;
+            let expected_mat = Mat4F32::from_cols_array(&[
+                scaled_rot.x_axis.x,
+                scaled_rot.x_axis.y,
+                scaled_rot.x_axis.z,
+                0.0,
+                scaled_rot.y_axis.x,
+                scaled_rot.y_axis.y,
+                scaled_rot.y_axis.z,
+                0.0,
+                scaled_rot.z_axis.x,
+                scaled_rot.z_axis.y,
+                scaled_rot.z_axis.z,
+                0.0,
+                translation.x,
+                translation.y,
+                translation.z,
+                1.0,
+            ]);
+            let expected_point = scaled_rot * point + translation;
+
+            for norm_factor in [0.25_f32, 0.5_f32, 2.0_f32, 3.5_f32] {
+                let unnormalized = QuatF32::from(unit_rot.0 * norm_factor);
+                assert_relative_eq!(unnormalized.length(), norm_factor, epsilon = EPSILON);
+
+                let sim =
+                    Sim3F32::from_scale_rotation_translation(scale, unnormalized, translation);
+
+                assert_relative_eq!(sim.scale(), scale, epsilon = EPSILON);
+                assert_relative_eq!(sim.rotation().length(), 1.0, epsilon = EPSILON);
+                assert_relative_eq!(sim.rotation().dot(unit_rot.0), 1.0, epsilon = EPSILON);
+
+                for (got, want) in sim
+                    .matrix()
+                    .to_cols_array()
+                    .iter()
+                    .zip(expected_mat.to_cols_array())
+                {
+                    assert_relative_eq!(*got, want, epsilon = EPSILON);
+                }
+
+                let transformed = sim * point;
+                assert_relative_eq!(transformed.x, expected_point.x, epsilon = EPSILON);
+                assert_relative_eq!(transformed.y, expected_point.y, epsilon = EPSILON);
+                assert_relative_eq!(transformed.z, expected_point.z, epsilon = EPSILON);
+            }
+        }
+    }
+
+    #[test]
     fn test_sim3_exp_log_roundtrip() {
         // Test exp then log roundtrip for simpler inputs
         // Note: The exp/log implementation uses approximations that work well for

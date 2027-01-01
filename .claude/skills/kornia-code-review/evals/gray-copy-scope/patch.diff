@@ -1,11 +1,11 @@
 diff --git a/crates/kornia-imgproc/src/color/gray/mod.rs b/crates/kornia-imgproc/src/color/gray/mod.rs
-index 35c10ea..028cb18 100644
+index 93fa3218..5c194039 100644
 --- a/crates/kornia-imgproc/src/color/gray/mod.rs
 +++ b/crates/kornia-imgproc/src/color/gray/mod.rs
-@@ -24,8 +24,17 @@ pub trait GrayFromRgb: sealed::Sealed + Sized {
- 
- impl GrayFromRgb for u8 {
-     fn gray_from_rgb_impl(src: &Image<u8, 3>, dst: &mut Image<u8, 1>) -> Result<(), ImageError> {
+@@ -27,8 +27,17 @@ impl GrayFromRgb for u8 {
+         crate::try_metal!(src, dst, |ctx| crate::metal::color::gray::gray_from_rgb_u8(
+             src, dst, ctx
+         ));
 -        check_size(src, dst)?;
 -        kernels::gray_from_rgb_u8(src.as_slice(), dst.as_slice_mut(), src.rows() * src.cols());
 +        let npixels = src.rows() * src.cols();
@@ -23,10 +23,10 @@ index 35c10ea..028cb18 100644
      }
  }
 diff --git a/crates/kornia-imgproc/src/flip.rs b/crates/kornia-imgproc/src/flip.rs
-index 5630eaa..35cbe45 100644
+index 39e9a2e7..bafed705 100644
 --- a/crates/kornia-imgproc/src/flip.rs
 +++ b/crates/kornia-imgproc/src/flip.rs
-@@ -123,10 +123,10 @@ where
+@@ -141,10 +141,10 @@ where
  
  /// Portable scalar RGB u8 horizontal flip — fallback when SIMD isn't available.
  #[allow(dead_code)]

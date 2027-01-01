@@ -6,7 +6,12 @@ use kornia_3d::registration::{icp_vanilla as icp_vanilla_fn, ICPConvergenceCrite
 
 use crate::pointcloud::{FromPyPointCloud, PyPointCloud};
 
-#[pyclass(name = "ICPConvergenceCriteria", frozen, from_py_object)]
+#[pyclass(
+    name = "ICPConvergenceCriteria",
+    module = "kornia_rs.k3d",
+    frozen,
+    from_py_object
+)]
 #[derive(Clone)]
 pub struct PyICPConvergenceCriteria(ICPConvergenceCriteria);
 
@@ -42,7 +47,7 @@ impl PyICPConvergenceCriteria {
     }
 }
 
-#[pyclass(name = "ICPResult", frozen)]
+#[pyclass(name = "ICPResult", module = "kornia_rs.k3d", frozen)]
 pub struct PyICPResult(ICPResult);
 
 #[pymethods]

@@ -28,6 +28,8 @@ pub mod warp_affine_u8;
 /// Native CUDA warp-perspective kernels (homography, bilinear / nearest / bicubic / Lanczos-3).
 pub mod warp_perspective;
 
+#[cfg(test)]
+mod tests_warp;
 /// Native CUDA u8 warp-perspective kernel (direct rational coords + Q10
 /// fixed point, byte-exact with the CPU `warp_perspective_u8`).
 pub mod warp_perspective_u8;
@@ -147,12 +149,13 @@ macro_rules! define_cuda_error {
             /// (modules with keyed caches roll their own).
             #[allow(dead_code)]
             fn get_kernel(
-                cell: &'static std::sync::OnceLock<Result<CudaKernel, String>>,
+                cell: &'static kornia_tensor::kernel_cache::KernelCache<CudaKernel>,
                 ctx: &Arc<CudaContext>,
                 src: &str,
                 name: &str,
             ) -> Result<&'static CudaKernel, $name> {
-                $crate::cuda::get_kernel_cached(cell, ctx, src, name).map_err($name::Cuda)
+                $crate::cuda::get_kernel_cached(cell, ctx, src, name)
+                    .map_err(|e| $name::Cuda(e.to_string()))
             }
         }
 
@@ -166,18 +169,16 @@ macro_rules! define_cuda_error {
 pub(crate) use define_cuda_error;
 
 /// Shared once-compiled kernel accessor for modules whose kernels have no
-/// shape parameters: compile into the `OnceLock` on first use, hand out
-/// the cached reference afterwards. The `String` error is mapped into the
+/// shape parameters: compile on the first use on `ctx`'s device, hand out
+/// the cached reference afterwards. The error is mapped into the
 /// module's error type at the call site.
 pub(crate) fn get_kernel_cached(
-    cell: &'static std::sync::OnceLock<Result<CudaKernel, String>>,
+    cell: &'static kornia_tensor::kernel_cache::KernelCache<CudaKernel>,
     ctx: &Arc<CudaContext>,
     src: &str,
     name: &str,
-) -> Result<&'static CudaKernel, String> {
-    cell.get_or_init(|| try_compile_with_l1(ctx, src, name))
-        .as_ref()
-        .map_err(String::clone)
+) -> Result<&'static CudaKernel, kornia_tensor::kernel_cache::KernelCacheError> {
+    cell.get_or_init(ctx, || try_compile_with_l1(ctx, src, name))
 }
 
 /// Compile a kernel and set `CU_FUNC_CACHE_PREFER_L1` (none of the geometry
@@ -212,3 +213,6 @@ pub(crate) fn check_geometry(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

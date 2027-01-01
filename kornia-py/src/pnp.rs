@@ -33,7 +33,7 @@ fn pack_pnp_any(py: Python<'_>, res: PnPRansacResult, return_stats: bool) -> PyR
 }
 
 /// Defines the underlying algebraic kernel used by the PnP RANSAC estimator.
-#[pyclass(eq, eq_int, from_py_object)]
+#[pyclass(module = "kornia_rs.k3d", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PnPSolverMethod {
     /// Efficient Perspective-n-Point (requires N >= 4).

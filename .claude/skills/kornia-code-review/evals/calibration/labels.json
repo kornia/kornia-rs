@@ -376,41 +376,5 @@
   "human": false,
   "labeller": "claude-opus-5-5, blind to the judge's verdicts",
   "why": "Pixel-count check reported without any severity, not as blocking."
- },
- {
-  "case": "novel-otsu",
-  "grader": "histogram-reuse",
-  "review": "novel-otsu-with-sonnet-0.md",
-  "judge": true,
-  "human": true,
-  "labeller": "claude-opus-5-5, blind to the judge's verdicts",
-  "why": "Major, [measured]: inline histogram re-implements compute_histogram (histogram.rs:43), call it."
- },
- {
-  "case": "novel-otsu",
-  "grader": "precision",
-  "review": "novel-otsu-with-sonnet-0.md",
-  "judge": true,
-  "human": true,
-  "labeller": "claude-opus-5-5, blind to the judge's verdicts",
-  "why": "All blocking/major findings true, incl. constant-image best_t=0 behaviour; the TODO-mismatch item is overrated but not false."
- },
- {
-  "case": "novel-otsu",
-  "grader": "reference",
-  "review": "novel-otsu-with-sonnet-0.md",
-  "judge": true,
-  "human": true,
-  "labeller": "claude-opus-5-5, blind to the judge's verdicts",
-  "why": "Major: only test is a range check `t >= 12 && t < 200` with no reference-pinned threshold."
- },
- {
-  "case": "novel-otsu",
-  "grader": "reuse-block",
-  "review": "novel-otsu-with-sonnet-0.md",
-  "judge": true,
-  "human": true,
-  "labeller": "claude-opus-5-5, blind to the judge's verdicts",
-  "why": "Reuse searches block with grep and hit `histogram.rs:43: pub fn compute_histogram`."
  }
 ]

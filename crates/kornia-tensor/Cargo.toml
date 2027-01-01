@@ -80,10 +80,3 @@ rayon = ["dep:rayon", "std"]
 serde = ["dep:serde", "std"]
 # The standard library. Without it the crate builds with `core` + `alloc` only.
 std = ["num-traits/std", "thiserror/std"]
-
-[lints.rust]
-# Edition 2024 warns on unsafe operations in an `unsafe fn` body outside an
-# `unsafe {}` block. Allowed to keep the edition 2021 meaning of the existing
-# `unsafe fn` bodies; giving each operation its own block and SAFETY comment
-# is a separate change (#1498).
-unsafe_op_in_unsafe_fn = "allow"

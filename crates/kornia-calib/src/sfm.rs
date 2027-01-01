@@ -4372,11 +4372,14 @@ mod tests {
         (cams, gt, tracks)
     }
 
+    // More views than the ten-frame tracks, even on the shorter debug arc.
+    const LONG_ARC_VIEWS: usize = if cfg!(debug_assertions) { 16 } else { 40 };
+
     /// The defaults find no free point when neighbours are closer than the threshold. A longer arc does
-    /// not help: the second case spans 5.85 degrees, but its best-connected pairs are neighbours.
+    /// not help: the best-connected pairs are still neighbours.
     #[test]
     fn orbital_preset_solves_dense_frames_the_defaults_cannot() {
-        for (n_views, track_len) in [(8, 8), (40, 10)] {
+        for (n_views, track_len) in [(8, 8), (LONG_ARC_VIEWS, 10)] {
             let (cams, gt, tracks) = orbit_arc(n_views, track_len, 0.15, 0.0);
 
             let config = ReconstructionConfig::default();
@@ -4401,8 +4404,8 @@ mod tests {
     fn defaults_match_the_orbital_preset_where_noise_does_not_reach_the_threshold() {
         for (n_views, track_len, step_deg, noise_px) in [
             (8, 8, 0.5, 0.0),
-            (40, 10, 0.5, 0.0),
-            (40, 10, 2.0, 0.5),
+            (LONG_ARC_VIEWS, 10, 0.5, 0.0),
+            (LONG_ARC_VIEWS, 10, 2.0, 0.5),
             (12, 12, 30.0, 0.0), // a full circle, sparsely sampled
         ] {
             let (cams, gt, tracks) = orbit_arc(n_views, track_len, step_deg, noise_px);
@@ -5234,7 +5237,8 @@ mod tests {
     /// cannot pass on a change that does nothing.
     #[test]
     fn ranked_bootstrap_registers_more_views_than_the_most_shared_tracks_seed() {
-        let n_views = 14;
+        // Keep (0, 9), the first pair to clear the parallax floor.
+        let n_views = if cfg!(debug_assertions) { 10 } else { 14 };
         let (cams, tracks) = forward_walk(n_views);
         assert_eq!(
             tracks.len(),

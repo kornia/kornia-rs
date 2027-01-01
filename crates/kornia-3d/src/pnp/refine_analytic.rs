@@ -1,13 +1,13 @@
 //! Pose-only Levenberg-Marquardt that does not allocate.
 //!
 //! Same objective, closed-form Jacobian, damping, gradient test and step-size test as
-//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber or L2
+//! [`refine_pose_lm`](crate::pnp::refine_pose_lm) on kornia-algebra's LM (Huber, Tukey or L2
 //! reprojection cost), but each residual is accumulated straight into a 6x6 normal matrix in
 //! `f64`. The generic solver allocates per factor in every iteration and solves in `f32`; a
 //! tracker's per-frame hot path needs neither.
 //!
 //! Departures from [`refine_pose_lm`](crate::pnp::refine_pose_lm): no distortion model (pixels must
-//! be undistorted), no work-frame recentring, only the Identity and Huber
+//! be undistorted), no work-frame recentring, only the Identity, Tukey and Huber
 //! kernels, no allocation on a successful solve, and the cost test. Here any cost
 //! change within `cost_tolerance`, also an increase, ends the solve as converged,
 //! and `monotone` only selects whether an uphill last step is kept. The generic
@@ -22,7 +22,8 @@ use super::refine::{checked_intrinsics, validate_image_points};
 use super::{LMRefineParams, PnPError, PnPResult};
 use crate::ransac::{RobustKernel, RobustKernelKind};
 use kornia_algebra::{
-    Mat3AF32, Mat3F64, Mat6F64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64, SO3F32,
+    Mat3AF32, Mat3F64, Mat6F64, SMatF64, SVecF64, Vec2F32, Vec3AF32, Vec3F64, Vec6F64, SE3F64,
+    SO3F32,
 };
 
 const LAMBDA_FACTOR: f64 = 10.0;
@@ -36,8 +37,8 @@ fn kernel_from_params(params: &LMRefineParams) -> Option<(RobustKernelKind, f64)
         return Some((RobustKernelKind::Identity, 0.0));
     }
     match params.robust {
-        RobustKernelKind::Huber if params.robust_scale_sq > 0.0 => {
-            Some((RobustKernelKind::Huber, f64::from(params.robust_scale_sq)))
+        RobustKernelKind::Huber | RobustKernelKind::Tukey if params.robust_scale_sq > 0.0 => {
+            Some((params.robust, f64::from(params.robust_scale_sq)))
         }
         _ => None,
     }
@@ -82,22 +83,32 @@ struct Problem<'a> {
 }
 
 impl Problem<'_> {
-    /// Robust cost at `pose`; `None` when a point is not in front of the
-    /// camera, which the generic solver treats as an infeasible step.
+    /// Returns the pinhole reprojection residual in pixels.
+    /// Shared rounding keeps cost and normal equations consistent at Tukey's cutoff.
+    fn residual(&self, pc: Vec3F64, uv: &Vec2F32) -> [f64; 2] {
+        let iz = 1.0 / pc.z;
+        [
+            self.fx * pc.x * iz + self.cx - f64::from(uv.x),
+            self.fy * pc.y * iz + self.cy - f64::from(uv.y),
+        ]
+    }
+
+    /// A point behind the camera or zero Tukey support makes the step infeasible.
     fn cost(&self, pose: &Pose) -> Option<f64> {
         let (kernel, c_sq) = self.kernel;
+        let mut supported = kernel != RobustKernelKind::Tukey;
         let mut total = 0.0;
         for (p, uv) in self.points.iter().zip(self.pixels) {
             let pc = pose.transform(Vec3F64::from(*p));
-            let uv = [f64::from(uv.x), f64::from(uv.y)];
             if pc.z <= 0.0 {
                 return None;
             }
-            let ru = self.fx * pc.x / pc.z + self.cx - uv[0];
-            let rv = self.fy * pc.y / pc.z + self.cy - uv[1];
-            total += kernel.rho(ru * ru + rv * rv, c_sq);
+            let [ru, rv] = self.residual(pc, uv);
+            let s = ru * ru + rv * rv;
+            supported |= s < c_sq;
+            total += kernel.rho(s, c_sq);
         }
-        Some(total)
+        supported.then_some(total)
     }
 
     /// Whether every point is strictly in front of the camera at `pose`
@@ -131,13 +142,11 @@ impl Problem<'_> {
         for (p, uv) in self.points.iter().zip(self.pixels) {
             let p = Vec3F64::from(*p);
             let pc = pose.transform(p);
-            let uv = [f64::from(uv.x), f64::from(uv.y)];
-            let iz = 1.0 / pc.z;
-            let r = [
-                self.fx * pc.x * iz + self.cx - uv[0],
-                self.fy * pc.y * iz + self.cy - uv[1],
-            ];
+            let r = self.residual(pc, uv);
             let w = kernel.weight(r[0] * r[0] + r[1] * r[1], c_sq);
+            if w == 0.0 {
+                continue;
+            }
             let [ju, jv] =
                 pose_jacobian_rows(&pose.r, p, pinhole_point_jacobian(self.fx, self.fy, pc));
             for i in 0..6 {
@@ -158,7 +167,7 @@ impl Problem<'_> {
 
 /// Rows `d(u)/d(p_c)` and `d(v)/d(p_c)` of a pinhole projection at the camera-frame
 /// point `point_cam` (`z > 0`), in pixels per metre.
-pub(super) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
+pub(crate) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] {
     let iz = 1.0 / point_cam.z;
     [
         Vec3F64::new(fx * iz, 0.0, -fx * point_cam.x * iz * iz),
@@ -170,7 +179,7 @@ pub(super) fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [V
 /// order of `SE3F64::retract`), of the world-to-camera pose with rotation `rotation_cw`,
 /// at world point `point_world`. `point_rows` are the derivatives of the pixel with respect
 /// to the camera-frame point.
-pub(super) fn pose_jacobian_rows(
+pub(crate) fn pose_jacobian_rows(
     rotation_cw: &Mat3F64,
     point_world: Vec3F64,
     point_rows: [Vec3F64; 2],
@@ -185,8 +194,13 @@ pub(super) fn pose_jacobian_rows(
 
 /// The damped Gauss-Newton step `-(H + lambda I)^-1 g`; `None` when the damped
 /// system is not positive definite or the step is not finite.
-fn damped_step(h: &Mat6F64, g: &Vec6F64, lambda: f64) -> Option<Vec6F64> {
-    let step = (h + Mat6F64::identity() * lambda).cholesky()?.solve(&(-g));
+fn damped_step<const N: usize>(
+    h: &SMatF64<N, N>,
+    g: &SVecF64<N>,
+    lambda: f64,
+) -> Option<SVecF64<N>> {
+    let damping = SMatF64::<N, N>::identity() * lambda;
+    let step = (h + damping).cholesky()?.solve(&(-g));
     step.iter().all(|v| v.is_finite()).then_some(step)
 }
 
@@ -200,7 +214,7 @@ fn damped_step(h: &Mat6F64, g: &Vec6F64, lambda: f64) -> Option<Vec6F64> {
 ///
 /// `true` for the Identity kernel, for any kernel with a non-finite
 /// `robust_scale_sq` (plain L2, as in [`super::refine_pose_lm`]), and for Huber
-/// with a finite positive scale; `false` otherwise.
+/// or Tukey with a finite positive scale; `false` otherwise.
 ///
 /// # Errors
 ///
@@ -211,12 +225,13 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 
 /// Refine a PnP pose by Levenberg-Marquardt, without distortion and without allocating.
 ///
-/// Minimises the (Huber or L2) pinhole reprojection error over the
+/// Minimises the (Huber, Tukey or L2) pinhole reprojection error over the
 /// world-to-camera pose, like [`super::refine_pose_lm`] with the same damping
 /// schedule, tolerances and closed-form Jacobian, but with the pose and the
 /// normal equations in `f64`. A successful solve does not allocate; an error may
 /// (its message). The start rotation is projected onto SO(3) through its unit
-/// quaternion first, as the generic solver does.
+/// quaternion first, as the generic solver does. Tukey needs a good start
+/// (for example from RANSAC) with some residuals below the cutoff.
 ///
 /// # Arguments
 ///
@@ -246,7 +261,7 @@ pub fn refine_pose_lm_analytic_supports(params: &LMRefineParams) -> bool {
 /// [`PnPError::CheiralityCheckFailed`] if a point is not in front of the
 /// initial camera or of the refined pose rounded to `f32`, and
 /// [`PnPError::RefinementFailed`] if the damped system is not positive definite
-/// or the computed step is not finite.
+/// or the computed step is not finite, or if Tukey rejects every correspondence.
 ///
 /// # Example
 ///
@@ -335,11 +350,52 @@ pub fn refine_pose_lm_analytic(
     // The quaternion of a scaled matrix is not unit: normalize it, or the
     // scale survives into the result and compounds through the motion model.
     let rotation = SO3F32::from_quaternion(SO3F32::from_matrix(rotation).q.normalize()).matrix();
-    let mut pose = Pose {
+    let start = Pose {
         r: Mat3F64::from(rotation),
         t: Vec3F64::from(*translation),
     };
-    let mut cost = problem.cost(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
+    let (pose, iterations, converged) = minimize(
+        start,
+        |pose| problem.cost(pose),
+        |pose| problem.normal_equations(pose),
+        Pose::right_update,
+        params,
+        monotone,
+    )
+    // The shared loop reports an infeasible start as a depth failure.
+    // Only Tukey can also reject a start with every point in front.
+    .map_err(|err| match err {
+        PnPError::CheiralityCheckFailed
+            if kernel.0 == RobustKernelKind::Tukey && problem.in_front(&start) =>
+        {
+            PnPError::RefinementFailed("Tukey rejected every correspondence".into())
+        }
+        other => other,
+    })?;
+    let (rotation, translation) = problem.export(&pose)?;
+    Ok(PnPResult {
+        rotation,
+        translation,
+        rvec: SO3F32::from_matrix(&rotation).log(),
+        reproj_rmse: None,
+        num_iterations: Some(iterations),
+        converged: Some(converged),
+    })
+}
+
+/// The LM loop of [`refine_pose_lm_analytic`] for `N` unknowns: a pose and what is solved
+/// with it. The kernel of `params` belongs to `cost_at` and `equations_at`.
+///
+/// Returns the solution, the iterations run and whether a tolerance ended the solve.
+pub(crate) fn minimize<const N: usize, S: Copy>(
+    mut pose: S,
+    cost_at: impl Fn(&S) -> Option<f64>,
+    equations_at: impl Fn(&S) -> (SMatF64<N, N>, SVecF64<N>),
+    update: impl Fn(&S, &SVecF64<N>) -> S,
+    params: &LMRefineParams,
+    monotone: bool,
+) -> Result<(S, usize, bool), PnPError> {
+    let mut cost = cost_at(&pose).ok_or(PnPError::CheiralityCheckFailed)?;
     let mut lambda = params.initial_lambda as f64;
     let mut converged = false;
     let mut iterations = 0;
@@ -347,7 +403,7 @@ pub fn refine_pose_lm_analytic(
     let mut equations = None;
     for _ in 0..params.max_iterations {
         iterations += 1;
-        let (h, g) = equations.get_or_insert_with(|| problem.normal_equations(&pose));
+        let (h, g) = equations.get_or_insert_with(|| equations_at(&pose));
         if g.norm() < params.gradient_tolerance as f64 {
             converged = true;
             break;
@@ -362,8 +418,8 @@ pub fn refine_pose_lm_analytic(
             converged = true;
             break;
         }
-        let candidate = pose.right_update(&delta);
-        let new_cost = problem.cost(&candidate).unwrap_or(f64::INFINITY);
+        let candidate = update(&pose, &delta);
+        let new_cost = cost_at(&candidate).unwrap_or(f64::INFINITY);
         let relative_change = if cost > 0.0 {
             (cost - new_cost).abs() / cost
         } else {
@@ -390,19 +446,13 @@ pub fn refine_pose_lm_analytic(
             }
         }
     }
-    let (rotation, translation) = problem.export(&pose)?;
-    Ok(PnPResult {
-        rotation,
-        translation,
-        rvec: SO3F32::from_matrix(&rotation).log(),
-        reproj_rmse: None,
-        num_iterations: Some(iterations),
-        converged: Some(converged),
-    })
+    Ok((pose, iterations, converged))
 }
 
 #[cfg(test)]
 mod tests {
+    mod tukey;
+
     use super::*;
     use crate::pnp::refine_pose_lm;
     use kornia_algebra::SO3F64;
@@ -832,7 +882,7 @@ mod tests {
     fn invalid_robust_loss_is_invalid_input() {
         let (world, image, k, _) = scene(true);
         for (robust, robust_scale_sq) in [
-            (RobustKernelKind::Tukey, 25.0),
+            (RobustKernelKind::Tukey, -1.0),
             (RobustKernelKind::Cauchy, 25.0),
             (RobustKernelKind::Huber, 0.0),
             (RobustKernelKind::Huber, -1.0),

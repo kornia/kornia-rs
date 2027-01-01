@@ -51,8 +51,24 @@ pub(crate) enum WeightsError {
         expected: usize,
         got: usize,
     },
-    #[error("cannot read tensor `{name}` of dtype {dtype} as f32")]
-    InvalidDType { name: String, dtype: Dtype },
+    /// The stored shape differs from the one the model needs.
+    #[error("tensor `{name}` has shape {got:?}, expected {expected:?}")]
+    UnexpectedShape {
+        name: String,
+        expected: Vec<usize>,
+        got: Vec<usize>,
+    },
+    #[error("cannot read tensor `{name}` of dtype {dtype} as {target}")]
+    InvalidDType {
+        name: String,
+        dtype: Dtype,
+        target: &'static str,
+    },
+}
+
+/// Converts the bits of a bf16, which are the upper half of an `f32`.
+pub(super) fn f32_from_bf16(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
 }
 
 /// Attaches `path` to an I/O error.
@@ -204,11 +220,13 @@ impl Qwen35Weights {
     }
 
     /// Number of tensors.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.tensors.len()
     }
 
     /// Tensor names in lexicographic order.
+    #[cfg(test)]
     pub(crate) fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
     }
@@ -219,6 +237,7 @@ impl Qwen35Weights {
     }
 
     /// Whether the checkpoint has the optional multi-token prediction head (`mtp.*`).
+    #[cfg(test)]
     pub(crate) fn has_mtp(&self) -> bool {
         self.tensor_names().any(|name| name.starts_with("mtp."))
     }
@@ -230,6 +249,7 @@ impl Qwen35Weights {
     /// Returns [`WeightsError::MissingTensor`] for an unknown name and
     /// [`WeightsError::ShapeMismatch`] unless `dst` has [`TensorInfo::num_bytes`] bytes, both
     /// before writing. After [`WeightsError::Io`] the contents of `dst` are unspecified.
+    #[cfg(test)]
     pub(crate) fn read_bytes_into(&self, name: &str, dst: &mut [u8]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
         let mut file = info.open(name, 1, dst.len())?;
@@ -240,33 +260,52 @@ impl Qwen35Weights {
     ///
     /// # Errors
     ///
-    /// Returns [`WeightsError::InvalidDType`] for another dtype and otherwise the errors of
-    /// [`read_bytes_into`](Self::read_bytes_into), with lengths in elements.
+    /// Returns [`WeightsError::MissingTensor`], [`WeightsError::InvalidDType`] or, for a `dst` of
+    /// another length, [`WeightsError::ShapeMismatch`]. Only [`WeightsError::Io`] can change `dst`.
     pub(crate) fn read_f32_into(&self, name: &str, dst: &mut [f32]) -> Result<(), WeightsError> {
         let info = self.require(name)?;
-        let size = match info.dtype {
-            Dtype::BF16 => 2,
-            Dtype::F32 => 4,
-            dtype => {
-                let name = name.to_string();
-                return Err(WeightsError::InvalidDType { name, dtype });
-            }
-        };
-        let mut file = info.open(name, size, dst.len())?;
-        let mut chunk = [0; CHUNK_LEN];
-        for values in dst.chunks_mut(CHUNK_LEN / size) {
-            let bytes = &mut chunk[..values.len() * size];
-            file.read_exact(bytes).map_err(io_error(&info.shard))?;
-            if info.dtype == Dtype::F32 {
-                for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
-                    *value = f32::from_le_bytes(*b);
-                }
-            } else {
-                for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
-                    // bf16 is the upper half of an f32.
-                    *value = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
-                }
-            }
+        match info.dtype {
+            Dtype::BF16 => info.read_as(name, dst, |b| f32_from_bf16(u16::from_le_bytes(b))),
+            Dtype::F32 => info.read_as(name, dst, f32::from_le_bytes),
+            dtype => Err(WeightsError::InvalidDType {
+                name: name.to_string(),
+                dtype,
+                target: "f32",
+            }),
+        }
+    }
+
+    /// Reads a `BF16` tensor into `dst` as raw bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WeightsError::InvalidDType`] for another dtype and otherwise the errors of
+    /// [`read_f32_into`](Self::read_f32_into).
+    pub(crate) fn read_bf16_into(&self, name: &str, dst: &mut [u16]) -> Result<(), WeightsError> {
+        let info = self.require(name)?;
+        if info.dtype != Dtype::BF16 {
+            return Err(WeightsError::InvalidDType {
+                name: name.to_string(),
+                dtype: info.dtype,
+                target: "bf16",
+            });
+        }
+        info.read_as(name, dst, u16::from_le_bytes)
+    }
+
+    /// Checks that a tensor exists and has exactly the `expected` shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WeightsError::MissingTensor`] or [`WeightsError::UnexpectedShape`].
+    pub(crate) fn require_shape(&self, name: &str, expected: &[usize]) -> Result<(), WeightsError> {
+        let info = self.require(name)?;
+        if info.shape != expected {
+            return Err(WeightsError::UnexpectedShape {
+                name: name.to_string(),
+                expected: expected.to_vec(),
+                got: info.shape.clone(),
+            });
         }
         Ok(())
     }
@@ -292,6 +331,25 @@ impl TensorInfo {
         file.seek(SeekFrom::Start(self.offset))
             .map_err(io_error(&self.shard))?;
         Ok(file)
+    }
+
+    /// Reads the tensor into `dst`, converting each element from its `N` stored bytes.
+    fn read_as<const N: usize, T>(
+        &self,
+        name: &str,
+        dst: &mut [T],
+        convert: impl Fn([u8; N]) -> T,
+    ) -> Result<(), WeightsError> {
+        let mut file = self.open(name, N, dst.len())?;
+        let mut chunk = [0; CHUNK_LEN];
+        for values in dst.chunks_mut(CHUNK_LEN / N) {
+            let bytes = &mut chunk[..values.len() * N];
+            file.read_exact(bytes).map_err(io_error(&self.shard))?;
+            for (value, b) in values.iter_mut().zip(bytes.as_chunks().0) {
+                *value = convert(*b);
+            }
+        }
+        Ok(())
     }
 }
 

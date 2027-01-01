@@ -100,7 +100,6 @@ kornia-image = "0.1"
 kornia-imgproc = "0.1"
 kornia-3d = "0.1"
 kornia-apriltag = "0.1"
-kornia-vlm = "0.1"
 kornia-bow = "0.1"
 kornia-algebra = "0.1"
 ```
@@ -316,6 +315,13 @@ resized_img = K.imgproc.resize(img, (128, 128), interpolation="bilinear")
 
 assert resized_img.shape == (128, 128, 3)
 ```
+
+### Euclidean distance transform
+
+`K.imgproc.distance_transform(image)` returns a new two-dimensional float32
+array of distances in pixels to the nearest positive value. It runs on the
+CPU and accepts strided float32 views. NaN counts as background. With no
+foreground pixels the result is filled with `1e10`.
 
 ### GPU / CUDA
 

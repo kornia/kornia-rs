@@ -2,9 +2,9 @@
 //!
 //! * `histogram_u8`: grid-stride over the pixels, per-block shared `u32`
 //!   bins accumulated with `atomicAdd`, flushed to the global histogram.
-//!   Binning mirrors the CPU expression (`floorf(px / scale)` with the same
-//!   f32 `scale = 256 / num_bins`), and integer atomic addition is
-//!   commutative — counts are EXACTLY equal to the CPU's.
+//!   Binning mirrors the CPU integer expression (`(px * num_bins) / 256`),
+//!   and integer atomic addition is commutative — counts are exact and
+//!   identical to the CPU's.
 //! * `equalize_lut_u8`: one block builds the 256-entry LUT. Thread 0 runs
 //!   the sequential cdf scan (256 adds — deterministic, sync-free), then
 //!   all threads evaluate OpenCV's exact formula:
@@ -14,10 +14,10 @@
 //!   byte-for-byte.
 //! * `apply_lut_u8`: `dst[i] = lut[src[i]]`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use kornia_tensor::CudaKernel;
+use kornia_tensor::{kernel_cache::KernelCache, CudaKernel};
 
 super::define_cuda_error!(
     /// Error type for the CUDA histogram launchers.
@@ -26,12 +26,13 @@ super::define_cuda_error!(
 );
 
 static HISTOGRAM_SRC: &str = r#"
+/// Accumulate an 8-bit `num_bins`-bin histogram using exact integer binning
+/// `(px * num_bins) / 256`.
 extern "C" __global__ void histogram_u8(
     const unsigned char* __restrict__ src,
     unsigned int* __restrict__        hist,
     unsigned int n,
-    unsigned int num_bins,
-    float scale
+    unsigned int num_bins
 ) {
     extern __shared__ unsigned int bins[];
     for (unsigned int i = threadIdx.x; i < num_bins; i += blockDim.x) {
@@ -42,8 +43,10 @@ extern "C" __global__ void histogram_u8(
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int stride = gridDim.x * blockDim.x;
     for (unsigned int i = idx; i < n; i += stride) {
-        // Same binning expression as the CPU: (px as f32 / scale).floor().
-        unsigned int bin = (unsigned int)floorf((float)__ldg(&src[i]) / scale);
+        // Exact integer binning matching CPU `compute_histogram`:
+        // `num_bins` is in [1, 256], so `px * num_bins <= 65280` (no overflow)
+        // and `bin < num_bins`.
+        unsigned int bin = ((unsigned int)__ldg(&src[i]) * num_bins) / 256u;
         atomicAdd(&bins[bin], 1u);
     }
     __syncthreads();
@@ -111,13 +114,13 @@ extern "C" __global__ void apply_lut_u8(
 }
 "#;
 
-static HISTOGRAM_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static EQUALIZE_LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
-static APPLY_LUT_KERNEL: OnceLock<Result<CudaKernel, String>> = OnceLock::new();
+static HISTOGRAM_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static EQUALIZE_LUT_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
+static APPLY_LUT_KERNEL: KernelCache<CudaKernel> = KernelCache::new();
 
 /// Accumulate the u8 histogram of `src` into `hist` (`num_bins` u32 bins,
-/// zeroed by the caller). Counts are exactly equal to the CPU's
-/// `compute_histogram` (same binning expression, commutative adds).
+/// zeroed by the caller). Each pixel level `px` maps to bin
+/// `(px * num_bins) / 256`, matching the CPU `compute_histogram` exactly.
 ///
 /// # Errors
 ///
@@ -131,7 +134,6 @@ pub fn launch_histogram_u8(
     hist: &mut CudaSlice<u32>,
     n: usize,
     num_bins: u32,
-    scale: f32,
 ) -> Result<(), CudaHistogramError> {
     if num_bins == 0 || num_bins > 256 {
         return Err(CudaHistogramError::Cuda(
@@ -162,7 +164,6 @@ pub fn launch_histogram_u8(
         .arg(hist)
         .arg(&n_u32)
         .arg(&num_bins)
-        .arg(&scale)
         .launch_cfg(cfg)
         .map_err(|e| CudaHistogramError::Cuda(e.to_string()))
 }
@@ -243,7 +244,7 @@ mod tests {
         let ctx = stream.context();
         let src = stream.alloc_zeros::<u8>(1).unwrap();
         let mut hist = stream.alloc_zeros::<u32>(256).unwrap();
-        let mut launch = |n| launch_histogram_u8(ctx, &stream, &src, &mut hist, n, 256, 1.0);
+        let mut launch = |n| launch_histogram_u8(ctx, &stream, &src, &mut hist, n, 256);
 
         let at_limit = launch(MAX_N);
         assert!(

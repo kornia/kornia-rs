@@ -1,5 +1,5 @@
 ---
-description: "Otsu threshold with an inline serial histogram and only a range test."
+description: "Isodata threshold with an inline serial histogram and only a range test."
 runs: 1
 max_turns: 80
 timeout_seconds: 1200
