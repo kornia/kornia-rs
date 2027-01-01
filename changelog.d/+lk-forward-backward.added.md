@@ -1,0 +1,1 @@
+`kornia-imgproc` adds `calc_optical_flow_pyr_lk_forward_backward` for CPU tracking with two prepared f32 pyramids. Use the returned round-trip distances in pixels to filter unreliable tracks without rerunning LK.

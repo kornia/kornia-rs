@@ -5,6 +5,8 @@
 //! The f32 tracker defaults to [`BorderMode::Clamp`]. Select [`BorderMode::Reflect101`]
 //! for reflected image samples and zero padding outside the derivative planes.
 //! The same prepared pyramids can be used with either mode.
+//! Use [`calc_optical_flow_pyr_lk_forward_backward`] to measure round-trip
+//! distances with gradients on both pyramids.
 
 use crate::filter::scharr_spatial_gradient_float;
 use crate::interpolation::{interpolate_pixel_fast, InterpolationMode};
@@ -19,8 +21,10 @@ mod device;
 #[cfg(all(test, feature = "cuda"))]
 mod device_tests;
 mod fixed_point;
+mod forward_backward;
 mod window;
 pub use fixed_point::{calc_optical_flow_pyr_lk_u8, LkPyramidU8, PyrLkU8Error};
+pub use forward_backward::{calc_optical_flow_pyr_lk_forward_backward, PyrLKForwardBackwardResult};
 pub use window::{extract_template, track_template, LkFrame, LkTemplate, LkTrack, LkWindowError};
 
 /// Map CUDA failures from either LK implementation to the image error type.
