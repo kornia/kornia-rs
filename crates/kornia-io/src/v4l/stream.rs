@@ -71,7 +71,8 @@ impl MmapBuffer {
     /// the mmap'd memory alive for the lifetime of the buffer.
     pub(crate) unsafe fn new(ptr: *const u8, length: usize, mmap_info: Arc<MmapInfo>) -> Self {
         Self {
-            ptr: NonNull::new_unchecked(ptr as *mut u8),
+            // SAFETY: the caller guarantees `ptr` is non-null (see `# Safety`).
+            ptr: unsafe { NonNull::new_unchecked(ptr as *mut u8) },
             length,
             _mmap_info: mmap_info,
         }
