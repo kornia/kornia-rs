@@ -920,7 +920,8 @@ fn generalized_dlt_error_under_noise_is_bounded() {
 }
 
 /// Moving the world frame by a rigid motion, or changing units, moves the
-/// pose with it; the directions' lengths do not matter.
+/// pose with it; direction lengths from 1e-150 to 1e150 do not matter, and
+/// one whose square overflows gives no pose.
 #[test]
 fn generalized_dlt_does_not_depend_on_the_world_frame_or_units() {
     let mut rng = ChaCha12Rng::seed_from_u64(32);
@@ -950,7 +951,7 @@ fn generalized_dlt_does_not_depend_on_the_world_frame_or_units() {
         );
 
         let scale = [1e-9, 1e3, 1e9][trial % 3];
-        let length = [1e-100, 7.0, 1e100][trial % 3];
+        let length = [1e-150, 1e-100, 7.0, 1e100, 1e150][trial % 5];
         let rescaled: Vec<RayMatch> = matches
             .iter()
             .map(|m| {
@@ -969,6 +970,11 @@ fn generalized_dlt_does_not_depend_on_the_world_frame_or_units() {
             turn < 1e-12 && shift < 1e-12 * scale,
             "trial {trial}: {turn} rad, {shift}"
         );
+
+        // A direction whose squared length overflows is refused, not dropped.
+        let mut overflowing = matches.clone();
+        overflowing[trial % 30].ray.direction *= 1e155;
+        assert!(generalized_dlt(&overflowing).is_none(), "trial {trial}");
     }
 }
 

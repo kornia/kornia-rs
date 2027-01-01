@@ -584,9 +584,12 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// # Arguments
 ///
 /// * `matches` - At least 6 matches from any cameras of the rig, in the rig
-///   frame. The ray directions need not be unit: lengths from about 1e-160 to
-///   1e150 give the same pose. Points and origins in units that put their
-///   values beyond about 1e150 or below about 1e-160 give `None`.
+///   frame. The ray directions need not be unit: lengths from 1e-150 to
+///   1e150 give the same pose. A length whose square overflows (above about
+///   1.3e154) gives `None`; below about 1e-154 the square is subnormal and
+///   the rays' weights lose digits, down to about 2e-162, where it is zero and
+///   gives `None`. Points and origins in units that put their values beyond
+///   about 1e150 or below about 1e-160 give `None`.
 ///
 /// # Returns
 ///
@@ -594,10 +597,10 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// `None` when:
 ///
 /// - there are fewer than 6 matches;
-/// - a value is not finite, a direction has zero length, or the world points
-///   coincide;
-/// - the rotation system has more than one null direction (coplanar or
-///   collinear world points, all rays parallel);
+/// - a value is not finite, or a direction's length is zero or not finite in
+///   `f64`;
+/// - the rotation system has more than one null direction (coincident,
+///   collinear or coplanar world points, all rays parallel);
 /// - the pose is not finite;
 /// - the pose, which fits lines, puts half of the points or more behind their
 ///   rays.
@@ -634,7 +637,9 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     let (centre, size) = centroid_and_rms(matches.iter().map(|m| m.point_world));
     let (origin_centre, _) = centroid_and_rms(matches.iter().map(|m| m.ray.origin));
     // Only finite and nonzero here: the degeneracy checks below are relative.
-    if !(size.is_finite() && size > 0.0) {
+    // A direction whose length overflows would normalize to zero and drop its ray.
+    let usable = |length: f64| length.is_finite() && length > 0.0;
+    if !usable(size) || matches.iter().any(|m| !usable(m.ray.direction.length())) {
         return None;
     }
 
@@ -658,7 +663,6 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
             normal.ger(1.0, &row, &row, 1.0);
         }
     }
-    // Also catches a zero-length direction, which normalizes to NaN.
     if !normal.iter().all(|v| v.is_finite()) {
         return None;
     }
