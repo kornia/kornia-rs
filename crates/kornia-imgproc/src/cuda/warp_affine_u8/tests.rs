@@ -28,6 +28,12 @@ fn check<const C: usize>(
 
 fn check_bit_exact<const C: usize>(build: Build) {
     for_each_affine_case(|src, dst, m| check::<C>(build, src, dst, m, None));
+    // Coincident boundary quotients, then a right angle whose first row
+    // rounds to the excluded edge for hundreds of columns.
+    let downscale = [1.0 / 16_777_216.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+    check::<C>(build, (1, 1), (3, 1), &downscale, None);
+    let rotation = crate::warp::get_rotation_matrix2d((512.0, 512.0), 90.0, 1.0);
+    check::<C>(build, (1024, 1024), (1024, 1), &rotation, None);
     // Steps on both sides of the 1e-12 below which the CPU's span ignores the column.
     for step in [4e-13, -4e-13, 2e-12, -2e-12, 1e-6, -1e-6] {
         let transpose = [0.0, 1.0, 0.0, 1.0, step, 0.0];
