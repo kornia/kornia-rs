@@ -13,7 +13,7 @@
 //!   the constant bank cost zero registers and broadcast warp-wide, so the
 //!   register footprint of a chain depends on the exec bodies, not on how
 //!   much state the stages carry;
-//! - the composed kernel is compiled once per (pipeline shape) and cached.
+//! - the composed kernel is compiled once per (device, pipeline shape) and cached.
 //!
 //! # Value flow
 //!
@@ -212,12 +212,13 @@ pub struct FusedPipeline {
     out_elems: usize,
 }
 
-type PipelineKernelCache = Mutex<HashMap<String, Arc<CudaKernel>>>;
+/// Keyed by device ordinal too: a kernel runs only in the context that loaded it.
+type PipelineKernelCache = Mutex<HashMap<(usize, String), Arc<CudaKernel>>>;
 static PIPELINE_KERNELS: OnceLock<PipelineKernelCache> = OnceLock::new();
 const PIPELINE_CACHE_CAP: usize = 64;
 
 impl FusedPipeline {
-    /// Compose and compile (cached per generated-source hash).
+    /// Compose and compile (cached per device and generated source).
     ///
     /// `stages` must be source, maps..., sink. The kernel is launched over
     /// the `dst_w x dst_h` output grid.
@@ -344,7 +345,7 @@ extern "C" __global__ void {kernel_name}(
         // Cache by full source (shape + baked constants that live in code;
         // blob values do NOT enter the source, so same-shape pipelines with
         // different parameters share one kernel).
-        let key = format!("{}|{source}", names.join("+"));
+        let key = (ctx.ordinal(), format!("{}|{source}", names.join("+")));
         let cache = PIPELINE_KERNELS.get_or_init(Default::default);
         let cached = cache
             .lock()

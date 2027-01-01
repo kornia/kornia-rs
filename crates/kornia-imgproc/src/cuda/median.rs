@@ -118,7 +118,8 @@ extern "C" __global__ void {name}(
     (name, src)
 }
 
-type KernelMap = Mutex<HashMap<(&'static str, usize, usize), Arc<CudaKernel>>>;
+/// Keyed by device ordinal too: a kernel runs only in the context that loaded it.
+type KernelMap = Mutex<HashMap<(usize, &'static str, usize, usize), Arc<CudaKernel>>>;
 static KERNELS: OnceLock<KernelMap> = OnceLock::new();
 
 fn get_kernel<T: CudaMedianPixel>(
@@ -127,18 +128,14 @@ fn get_kernel<T: CudaMedianPixel>(
     channels: usize,
 ) -> Result<Arc<CudaKernel>, CudaMedianError> {
     let map = KERNELS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(k) = map.lock().unwrap().get(&(T::TAG, ksize, channels)).cloned() {
+    let key = (ctx.ordinal(), T::TAG, ksize, channels);
+    if let Some(k) = map.lock().unwrap().get(&key).cloned() {
         return Ok(k);
     }
     // Build outside the lock (scoped-guard idiom, like the sibling caches).
     let (name, src) = median_src::<T>(ksize, channels);
     let kernel = Arc::new(try_compile_with_l1(ctx, &src, &name).map_err(CudaMedianError::Cuda)?);
-    Ok(map
-        .lock()
-        .unwrap()
-        .entry((T::TAG, ksize, channels))
-        .or_insert(kernel)
-        .clone())
+    Ok(map.lock().unwrap().entry(key).or_insert(kernel).clone())
 }
 
 /// Median blur on device. `ksize` must be 3 or 5; borders replicate;

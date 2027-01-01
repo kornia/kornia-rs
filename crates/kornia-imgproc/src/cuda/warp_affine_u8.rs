@@ -167,17 +167,19 @@ extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
     )
 }
 
-type PerCKernelCache = Mutex<HashMap<u32, Arc<CudaKernel>>>;
+/// Keyed by `(device ordinal, channels)`: a kernel runs only in the context that loaded it.
+type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
 static AFFINE_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 
 /// The NVRTC kernel for `channels`, compiled on first use.
 fn nvrtc_kernel(ctx: &Arc<CudaContext>, channels: u32) -> Result<Arc<CudaKernel>, CudaWarpU8Error> {
     // Per-C specialized kernel (scoped-guard cache lookup).
     let cache = AFFINE_U8_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), channels);
     let cached = cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&channels)
+        .get(&key)
         .cloned();
     if let Some(hit) = cached {
         return Ok(hit);
@@ -189,7 +191,7 @@ fn nvrtc_kernel(ctx: &Arc<CudaContext>, channels: u32) -> Result<Arc<CudaKernel>
     Ok(cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .entry(channels)
+        .entry(key)
         .or_insert(built)
         .clone())
 }
