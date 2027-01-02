@@ -9,17 +9,11 @@
 //!
 //! Reference: Sophus library (https://github.com/strasdat/Sophus)
 
-use crate::{Mat3AF32, Mat4F32, QuatF32, Vec3AF32};
+use crate::{Mat3AF32, Mat3F64, Mat4F32, QuatF32, Vec3AF32, Vec3F64, SO3F64};
 // `dev-dependencies` link `std` during `--tests`, exposing inherent `f32`/`f64` float methods.
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use num_traits::Float;
-
-/// Small angle threshold for Taylor series approximations.
-/// Must be large enough that f32 catastrophic cancellation is avoided in the
-/// `(1 - sin(θ)/θ) / θ²` formula: sin(θ)/θ rounds to 1.0 for θ < ~1e-4, so
-/// any θ below ~1e-3 must take the small-angle path.
-const SMALL_ANGLE_EPSILON: f32 = 1.0e-3;
 
 use super::rxso3::RxSO3F32;
 use super::so3::SO3F32;
@@ -138,124 +132,57 @@ impl Sim3F32 {
         ])
     }
 
-    /// Inverse transformation
+    /// Invert the transformation, rotating the translation before rescaling it.
     pub fn inverse(&self) -> Self {
-        let rxso3_inv = self.rxso3.inverse();
-        let scale = rxso3_inv.scale();
-        let rot_inv = rxso3_inv.rotation_matrix();
-
-        // t_inv = -R^T * s * t
-        let t_inv = rot_inv * (-scale * self.translation);
-
-        Self {
-            rxso3: rxso3_inv,
-            translation: t_inv,
-        }
+        let inverse = self.rxso3.inverse();
+        // Either the rotated or the scaled intermediate may exceed f32::MAX
+        // even when the three final coordinates fit.
+        let rotated = Mat3F64::from(inverse.rotation_matrix()) * Vec3F64::from(self.translation);
+        Self::new(inverse, (-rotated / f64::from(self.scale())).as_vec3af32())
     }
 
-    /// The Sim(3) translation matrix `W(sigma, omega)`, shared by [`Self::exp`] and [`Self::log`].
-    ///
-    /// Sim(3) is NOT SE(3) with a scale bolted on. Its translation block is
-    /// `W = A*Omega + B*Omega^2 + C*I` whose coefficients depend on BOTH the rotation angle
-    /// `theta = |omega|` AND the scale rate `sigma` — the two are coupled because a point being
-    /// rotated is simultaneously being scaled, so the swept arc is a logarithmic spiral rather than
-    /// a circle. Using SE(3)'s `V` (which has no sigma in it at all) and dividing by the scale
-    /// afterwards, as this file previously did, is a different function; it agrees only when
-    /// sigma or theta is zero, which is why the existing tests passed — every one of them exercises
-    /// a translation-only, rotation-only or scale-only case.
-    ///
-    /// Returning ONE matrix used by both directions is the point: `log` inverts exactly what `exp`
-    /// applied, so the two are mutual inverses by construction rather than by two derivations
-    /// agreeing. They previously did not: measured round-trip tangent error was ~1.2 on a general
-    /// input, and ~1.2 even on a pure-SE(3) case with `s = 1`.
-    ///
-    /// Follows Strasdat's Sim(3) derivation (the formulation Sophus implements).
-    fn w_matrix(omega: Vec3AF32, sigma: f32) -> Mat3AF32 {
-        let omega_hat = SO3F32::hat(omega);
-        let omega_hat_sq = omega_hat * omega_hat;
-        let (a, b, c) = Self::w_coefficients(omega.length() as f64, sigma as f64);
-        omega_hat * (a as f32) + omega_hat_sq * (b as f32) + Mat3AF32::IDENTITY * (c as f32)
+    /// Integral of exp(sigma * t) R(t * omega) over the unit interval.
+    /// Keep W in f64 through both maps. Its determinant grows cubically
+    /// and can exceed f32::MAX even for a well-conditioned scaled identity.
+    fn w_matrix(omega: Vec3AF32, sigma: f32) -> Mat3F64 {
+        let axis = Vec3F64::from(omega);
+        let skew = SO3F64::hat(axis);
+        let (a, b, c) = Self::w_coefficients(axis.length(), f64::from(sigma));
+        Mat3F64::IDENTITY * c + skew * a + (skew * skew) * b
     }
 
-    /// `(A, B, C)` for [`Self::w_matrix`], in f64.
-    ///
-    /// # Why f64, and why series near zero
-    ///
-    /// All three coefficients are formed from differences whose leading parts cancel: `A`'s
-    /// numerator is `~sigma^2/2` and `B`'s is `~sigma^3/6`, both assembled from terms of size ~1.
-    /// Evaluated in f32 just above a branch threshold that is catastrophic — at `sigma = 1.1e-3`
-    /// the direct f32 expressions give `A = 0.443` against a true `0.5006`, and `B = 33.6` against
-    /// a true `0.1668`, i.e. wrong by 200x. These are three scalars per call, so the wider type
-    /// costs nothing and removes the cancellation instead of hiding it behind more branches.
-    ///
-    /// Below `SERIES_EPS` even f64 loses the difference, so the Taylor series is used there. Its
-    /// truncation error at the crossover is ~1e-12 relative, far below f32 resolution, so the
-    /// coefficients are continuous across the switch to the precision the caller can observe.
+    /// Integrated Rodrigues coefficients of Omega, Omega^2 and I, respectively.
     fn w_coefficients(theta: f64, sigma: f64) -> (f64, f64, f64) {
-        /// Below this the direct quotients lose their leading term even in f64.
-        const SERIES_EPS: f64 = 1.0e-3;
-
-        // C = (e^s - 1)/s. `exp_m1` keeps this accurate on its own; the series covers s -> 0,
-        // where the quotient is 0/0. C is 1 only in the limit -- pinning it to 1 across the whole
-        // small-sigma branch (as this once did) drops the s/2 term and puts a ~5e-4 RELATIVE step
-        // in every translation at the threshold, which no round-trip test can see because `log`
-        // inverts the same wrong W.
-        let c = if sigma.abs() < SERIES_EPS {
-            1.0 + sigma / 2.0 + sigma * sigma / 6.0 + sigma * sigma * sigma / 24.0
+        let c = if sigma == 0.0 {
+            1.0
         } else {
             sigma.exp_m1() / sigma
         };
+        let angle_sq = theta * theta;
+        let rate_sq = sigma * sigma;
+        let norm_sq = angle_sq + rate_sq;
 
-        let theta_small = theta < SMALL_ANGLE_EPSILON as f64;
-        let sigma_small = sigma.abs() < SERIES_EPS;
+        // At the joint origin the quotient for B loses both leading terms.
+        // Integrate the series through degree two in both rates. The omitted
+        // terms below a norm of 1e-3 are smaller than 1e-10.
+        const SERIES_NORM_SQ: f64 = 1e-6;
+        if norm_sq < SERIES_NORM_SQ {
+            let a = 0.5 + sigma / 3.0 + rate_sq / 8.0 - angle_sq / 24.0;
+            let b = 1.0 / 6.0 + sigma / 8.0 + rate_sq / 20.0 - angle_sq / 120.0;
+            return (a, b, c);
+        }
 
-        let (a, b) = match (theta_small, sigma_small) {
-            // Both vanish: the SE(3) limits.
-            (true, true) => (0.5, 1.0 / 6.0),
-            // Rotation only. A and B take their sigma -> 0 limits, which are SE(3)'s V.
-            (false, true) => {
-                let th2 = theta * theta;
-                (
-                    (1.0 - theta.cos()) / th2,
-                    (theta - theta.sin()) / (th2 * theta),
-                )
-            }
-            // Scale only. The theta -> 0 limits, which are NOT the sigma -> 0 limits above.
-            // A = sum_{m>=2} s^(m-2) (m-1)/m!, B likewise; both are the cancelling quotients, so
-            // the series runs to the order that leaves the residual under f64 noise at SERIES_EPS.
-            (true, false) => {
-                let s = sigma;
-                let e = sigma.exp();
-                if s.abs() < SERIES_EPS {
-                    (
-                        0.5 + s / 3.0 + s * s / 8.0 + s * s * s / 30.0,
-                        1.0 / 6.0 + s / 8.0 + s * s / 20.0,
-                    )
-                } else {
-                    let s2 = s * s;
-                    (
-                        (s * e - sigma.exp_m1()) / s2,
-                        (e * 0.5 * s2 - s * e + sigma.exp_m1()) / (s2 * s),
-                    )
-                }
-            }
-            // Coupled: both free. This is the branch the old code lacked entirely -- it applied
-            // SE(3)'s V and scaled separately, which is right only when one of the two is zero.
-            (false, false) => {
-                let th2 = theta * theta;
-                let s2 = sigma * sigma;
-                let scale = sigma.exp();
-                let sin_t = scale * theta.sin();
-                let cos_t = scale * theta.cos();
-                let denom = th2 + s2;
-                (
-                    (sin_t * sigma + (1.0 - cos_t) * theta) / (theta * denom),
-                    (c - ((cos_t - 1.0) * sigma + sin_t * theta) / denom) / th2,
-                )
-            }
-        };
-
-        (a, b, c)
+        // Equate the Omega and Omega^2 coefficients of
+        // (sigma I + Omega) W = exp(sigma) R - I, using Omega^3 = -theta^2 Omega.
+        // Half angles keep (1 - cos(theta)) / theta^2 accurate near zero.
+        let half = theta * 0.5;
+        let (sin, cos) = half.sin_cos();
+        let sinc = if half == 0.0 { 1.0 } else { sin / half };
+        let scale = sigma.exp();
+        let a_plus_sigma_b = 0.5 * scale * sinc * sinc;
+        let sigma_a_minus_angle_sq_b = scale * sinc * cos - c;
+        let b = (sigma * a_plus_sigma_b - sigma_a_minus_angle_sq_b) / norm_sq;
+        (a_plus_sigma_b - sigma * b, b, c)
     }
 
     /// Exponential map from Lie algebra to group
@@ -267,8 +194,7 @@ impl Sim3F32 {
     pub fn exp(upsilon: Vec3AF32, omega: Vec3AF32, sigma: f32) -> Self {
         Self {
             rxso3: RxSO3F32::exp(omega, sigma),
-            // `W * upsilon`, with NO division by scale: the scale is already inside W through C.
-            translation: Self::w_matrix(omega, sigma) * upsilon,
+            translation: (Self::w_matrix(omega, sigma) * Vec3F64::from(upsilon)).as_vec3af32(),
         }
     }
 
@@ -288,8 +214,9 @@ impl Sim3F32 {
         // matrix: `RxSO3::log` flips the quaternion when w < 0, so the omega it returns always has
         // |omega| <= pi. Anyone reusing `w_matrix(..).inverse()` on an EXP-side tangent, which is
         // unbounded, must handle the singularity themselves — glam does not check the determinant.
-        let upsilon = Self::w_matrix(omega, sigma).inverse() * self.translation;
-        (upsilon, omega, sigma)
+        let w_inv = Self::w_matrix(omega, sigma).inverse();
+        let velocity = w_inv * Vec3F64::from(self.translation);
+        (velocity.as_vec3af32(), omega, sigma)
     }
 
     /// Adjoint representation for computing Jacobians
@@ -419,13 +346,17 @@ mod tests {
     #[test]
     fn sim3_exp_matches_matrix_exponential() {
         // (upsilon, omega, sigma) spanning every branch of `w_coefficients`.
-        let cases: [([f32; 3], [f32; 3], f32); 6] = [
+        let cases: [([f32; 3], [f32; 3], f32); 9] = [
             ([0.4, -0.2, 0.7], [0.3, 0.5, -0.2], 0.35), // coupled: both free
             ([1.0, 2.0, -0.5], [0.0, 0.0, 0.0], 0.6),   // scale only
             ([0.4, -0.2, 0.7], [0.3, 0.5, -0.2], 0.0),  // rotation only
             ([1.0, -2.0, 0.5], [0.0, 0.0, 0.0], 0.0),   // both vanish
-            ([10.0, 0.0, 0.0], [0.0, 0.0, 0.0], 9e-4),  // just INSIDE the sigma series branch
-            ([1.0, 2.0, 3.0], [0.0, 0.0, 0.5], 1.1e-3), // just OUTSIDE it: pins continuity
+            ([10.0, 0.0, 0.0], [0.0, 0.0, 0.0], 9e-4),
+            ([1.0, 2.0, 3.0], [0.0, 0.0, 0.5], 1.1e-3),
+            // A small scale rate still affects translation during rotation.
+            ([1.5, -0.4, 2.0], [-0.3, 0.8, 0.4], 9e-4),
+            ([1.5, -0.4, 2.0], [-0.3, 0.8, 0.4], -9e-4),
+            ([0.0, 1.0, 0.5], [4e-4, -2e-4, 0.0], 8e-4),
         ];
         for (u, w, sig) in cases {
             // 4x4 generator [[Omega + sigma*I, upsilon], [0, 0]], row-major in f64.
@@ -514,6 +445,33 @@ mod tests {
     use approx::assert_relative_eq;
 
     const EPSILON: f32 = 1e-5;
+
+    #[test]
+    fn sim3_inverse_narrows_only_the_final_coordinates() {
+        // A 45-degree rotation splits the first coordinate between two axes.
+        let q = SO3F32::exp(Vec3AF32::new(0.0, 0.0, core::f32::consts::FRAC_PI_4)).q;
+        let t = Vec3AF32::new(4e26, 0.0, -1e26);
+        let pose = Sim3F32::from_scale_rotation_translation(1e-12, q, t);
+        let expected = 4.0 * core::f32::consts::FRAC_1_SQRT_2;
+        let scaled = pose.inverse().translation / 1e38;
+        assert_relative_eq!(scaled.x, -expected, epsilon = EPSILON);
+        assert_relative_eq!(scaled.y, expected, epsilon = EPSILON);
+        assert_relative_eq!(scaled.z, 1.0, epsilon = EPSILON);
+    }
+
+    #[test]
+    fn sim3_log_recovers_velocity_across_large_dilations() {
+        let t = Vec3AF32::new(1.0, -2.0, 0.5);
+        for scale in [1e15, 1e30, 1e37] {
+            let pose = Sim3F32::from_scale_rotation_translation(scale, QuatF32::IDENTITY, t);
+            let (velocity, _, sigma) = pose.log();
+            // For pure dilation, multiplying by expm1(sigma) / sigma
+            // must recover each coordinate, even for very small velocities.
+            let recovered =
+                Vec3F64::from(velocity) * (f64::from(sigma).exp_m1() / f64::from(sigma));
+            assert!((recovered - Vec3F64::from(t)).length() < 1e-5);
+        }
+    }
 
     #[test]
     fn test_sim3_identity() {

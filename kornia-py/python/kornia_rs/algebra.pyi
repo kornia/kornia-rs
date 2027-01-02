@@ -180,3 +180,109 @@ class SE3F64:
     def matrix(self) -> npt.NDArray[np.float64]: ...
     def inverse(self) -> "SE3F64": ...
     def __matmul__(self, other: "SE3F64") -> "SE3F64": ...
+
+
+class Sim3F32:
+    """Immutable single-precision 3D similarity acting on column vectors."""
+
+    @staticmethod
+    def identity() -> Sim3F32:
+        """Returns:
+            A unit-scale transform that leaves every point unchanged.
+        """
+
+    @staticmethod
+    def from_scale_rotation_translation(
+        scale: float, rotation: QuatF32, translation: Vec3F32
+    ) -> Sim3F32:
+        """Args:
+            scale: Uniform magnification stored as a positive, normal float32.
+            rotation: A QuatF32, normalized to remove length drift.
+            translation: A finite Vec3F32 added after scaling and rotation.
+
+        Returns:
+            The similarity mapping p to scale * rotation(p) + translation.
+
+        Raises:
+            ValueError: Invalid components, overflow or a stored scale below 2**-126.
+        """
+
+    @staticmethod
+    def from_matrix(matrix: npt.NDArray[np.float32]) -> Sim3F32:
+        """Args:
+            matrix: An aligned (4, 4) float32 array with last row [0, 0, 0, 1].
+                Strided and read-only views are accepted.
+
+        Returns:
+            A similarity whose upper-left block is a positive multiple of
+            a proper rotation, with tolerance 2e-6 after removing scale.
+
+        Raises:
+            TypeError: Wrong dtype or number of dimensions.
+            ValueError: Invalid shape, alignment, borrow or similarity matrix,
+                or a stored scale below 2**-126.
+        """
+
+    @staticmethod
+    def exp(upsilon: Vec3F32, omega: Vec3F32, sigma: float) -> Sim3F32:
+        """Args:
+            upsilon: Three translation velocity components, before integration.
+            omega: Three rotation velocity components in radians.
+            sigma: Natural logarithm of the scale.
+
+        Returns:
+            The exponential of these seven tangent coordinates in that order.
+
+        Raises:
+            ValueError: Non-finite input or output, or stored scale below 2**-126.
+        """
+
+    def log(self) -> tuple[Vec3F32, Vec3F32, float]:
+        """Returns:
+            (upsilon, omega, sigma) for exp, with the translation velocity,
+            rotation velocity in radians and natural log of scale, in that order.
+
+        Raises:
+            ValueError: A tangent component exceeds the finite float32 range.
+        """
+
+    def scale(self) -> float:
+        """Returns:
+            The uniform scale encoded by the transform.
+        """
+
+    def matrix(self) -> npt.NDArray[np.float32]:
+        """Returns:
+            An independent C-contiguous (4, 4) float32 matrix for column vectors.
+        """
+
+    def inverse(self) -> Sim3F32:
+        """Returns:
+            The similarity that maps transformed points back to their input frame.
+
+        Raises:
+            ValueError: Non-finite inverse or stored scale below 2**-126.
+        """
+
+    @overload
+    def __matmul__(self, other: Vec3F32) -> Vec3F32:
+        """Args:
+            other: A point in the input frame.
+
+        Returns:
+            The point after rotation, scaling and translation.
+
+        Raises:
+            ValueError: A transformed coordinate is non-finite.
+        """
+    @overload
+    def __matmul__(self, other: Sim3F32) -> Sim3F32:
+        """Args:
+            other: The similarity to apply first.
+
+        Returns:
+            A new similarity representing both operations.
+
+        Raises:
+            ValueError: The result is non-finite or the product scale is below 1e-6.
+        """

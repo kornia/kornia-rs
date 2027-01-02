@@ -552,3 +552,228 @@ def test_so3_rejects_bad_arrays_vectors_and_operands():
     ):
         with pytest.raises(TypeError):
             _ = SO3F64.identity() @ wrong
+
+
+def _similarity(scale, translation=(0, 0, 0), rotation=None):
+    a = kornia_rs.algebra
+    if rotation is None:
+        rotation = a.QuatF32.identity()
+    return a.Sim3F32.from_scale_rotation_translation(
+        scale, rotation, a.Vec3F32(*translation)
+    )
+
+
+def test_sim3_identity_and_operator_dispatch():
+    a = kornia_rs.algebra
+    identity = a.Sim3F32.identity()
+    assert identity.scale() == 1
+    np.testing.assert_array_equal(identity.matrix(), np.eye(4))
+    with pytest.raises(AttributeError):
+        identity.scale = 2
+    for wrong in (a.Vec3F64(1, 2, 3), a.QuatF32.identity(), 0.5):
+        assert identity.__matmul__(wrong) is NotImplemented
+        with pytest.raises(TypeError):
+            _ = identity @ wrong
+
+
+@pytest.mark.parametrize("scale", [1e-12, 1e-6, 1e-3, 1, 1e3, 1e6, 1e12])
+def test_sim3_matrix_layout_and_scale(scale):
+    a = kornia_rs.algebra
+    xyzw = _distinct_unit_quat_xyzw(np.float32)
+    rotation = _quat_xyzw_to_matrix(xyzw)
+    pose = _similarity(scale, (5, 2, -3), a.QuatF32.from_numpy(xyzw))
+    matrix = pose.matrix()
+    assert matrix.shape == (4, 4) and matrix.dtype == np.float32
+    assert matrix.flags.c_contiguous
+    view = np.empty((8, 8), dtype=np.float32)[::-2, 1::2]
+    view[:] = matrix
+    view.flags.writeable = False
+    copies = [a.Sim3F32.from_matrix(m) for m in (matrix, view)]
+    matrix.fill(0)
+    for result in (pose, *copies):
+        out = result.matrix()
+        assert result.scale() == pytest.approx(scale, rel=2e-6, abs=0)
+        np.testing.assert_allclose(out[:3, :3] / scale, rotation, atol=2e-6)
+        np.testing.assert_array_equal(out[:, 3], [5, 2, -3, 1])
+        np.testing.assert_array_equal(out[3], [0, 0, 0, 1])
+
+
+def test_sim3_action_and_composition_apply_the_right_operand_first():
+    a = kornia_rs.algebra
+    first = _similarity(0.75, (1, 2, 3), a.QuatF32.from_xyzw(0.6, 0, 0, 0.8))
+    last = _similarity(2, (-2, 4, 1), a.QuatF32.from_xyzw(0, -0.8, 0, 0.6))
+    expected = last.matrix().astype(np.float64) @ first.matrix()
+    combined = last @ first
+    np.testing.assert_allclose(combined.matrix(), expected, atol=3e-6)
+    np.testing.assert_allclose(
+        combined.inverse().matrix(), np.linalg.inv(expected), atol=3e-6
+    )
+    point = combined @ a.Vec3F32(1, -3, 2)
+    assert isinstance(point, a.Vec3F32)
+    np.testing.assert_allclose(
+        point.as_numpy(), (expected @ [1, -3, 2, 1])[:3], atol=4e-6
+    )
+
+
+@pytest.mark.parametrize("sigma", [-0.0009, 0.0, 0.0009, 0.0011])
+def test_sim3_exp_integrates_rotation_and_scale_together(sigma):
+    a = kornia_rs.algebra
+    pose = a.Sim3F32.exp(a.Vec3F32(2, -1, 0.5), a.Vec3F32(0, 0, 1), sigma)
+    # In the xy plane, integrate (2 - i) * exp((sigma + i) * t) from 0 to 1.
+    rate = sigma + 1j
+    xy = (2 - 1j) * np.expm1(rate) / rate
+    z = 0.5 if sigma == 0 else 0.5 * np.expm1(sigma) / sigma
+    np.testing.assert_allclose(pose.matrix()[:3, 3], [xy.real, xy.imag, z], atol=2e-7)
+
+
+@pytest.mark.parametrize(
+    ("omega", "sigma"),
+    [((0, 0, 0), 0), ((-0.1, 0.6, 0.8), -0.35), ((0, np.pi - 1e-4, 0), 0.2)],
+)
+def test_sim3_log_order_and_principal_rotation(omega, sigma):
+    a = kornia_rs.algebra
+    velocity = a.Vec3F32(0.5, 1.25, -2)
+    pose = a.Sim3F32.exp(velocity, a.Vec3F32(*omega), sigma)
+    u, w, s = pose.log()
+    assert (
+        isinstance(u, a.Vec3F32) and isinstance(w, a.Vec3F32) and isinstance(s, float)
+    )
+    np.testing.assert_allclose(u.as_numpy(), velocity.as_numpy(), atol=2e-6)
+    np.testing.assert_allclose(w.as_numpy(), omega, atol=2e-6)
+    assert s == pytest.approx(sigma, abs=2e-6)
+    np.testing.assert_allclose(
+        a.Sim3F32.exp(*pose.log()).matrix(), pose.matrix(), atol=2e-6
+    )
+
+
+@pytest.mark.parametrize("scale", [1e15, 1e30, 1e37])
+def test_sim3_large_scale_log_recovers_all_translation_components(scale):
+    a = kornia_rs.algebra
+    t = np.array([1, -2, 0.5])
+    pose = _similarity(scale, t)
+    expected = t * np.log(scale) / (scale - 1)
+    np.testing.assert_allclose(pose.log()[0].as_numpy(), expected, rtol=1e-5, atol=0)
+    q = a.QuatF32.from_numpy(_distinct_unit_quat_xyzw(np.float32))
+    for transform in (pose, _similarity(scale, t, q)):
+        rebuilt = a.Sim3F32.exp(*transform.log())
+        np.testing.assert_allclose(rebuilt.matrix()[:3, 3], t, rtol=1e-5, atol=0)
+
+
+def test_sim3_inverse_range_is_decided_after_rotation():
+    q = kornia_rs.algebra.QuatF32.from_wxyz(np.cos(np.pi / 8), 0, 0, np.sin(np.pi / 8))
+    pose = _similarity(1e-12, (4e26, 0, 0), q)
+    inverse = pose.inverse().matrix()
+    expected = np.linalg.inv(pose.matrix().astype(np.float64))
+    np.testing.assert_allclose(inverse, expected, rtol=2e-6, atol=0)
+    with pytest.raises(ValueError, match="non-finite"):
+        _similarity(1e-12, (1e27, 0, 0)).inverse()
+
+
+def test_sim3_normalizes_rotation_drift_before_applying_scale():
+    a = kornia_rs.algebra
+    q = a.QuatF32.from_xyzw(0, 0, 0, 1.0000008)
+    for rotation in (q, q @ q):
+        pose = _similarity(4, rotation=rotation)
+        np.testing.assert_array_equal(
+            (pose @ a.Vec3F32(1, 2, 3)).as_numpy(), [4, 8, 12]
+        )
+    with pytest.raises(TypeError):
+        _similarity(1, rotation=a.QuatF64.identity())
+
+
+@pytest.mark.parametrize(
+    ("row", "col", "value"),
+    [
+        (0, 0, -1),
+        (1, 1, 0),
+        (0, 1, 1e-4),
+        (2, 2, 1.01),
+        (3, 0, 1e-12),
+        (3, 3, 0),
+        (2, 3, np.inf),
+        (1, 2, np.nan),
+    ],
+)
+def test_sim3_rejects_non_similarity(row, col, value):
+    matrix = np.eye(4, dtype=np.float32)
+    matrix[row, col] = value
+    with pytest.raises(ValueError):
+        kornia_rs.algebra.Sim3F32.from_matrix(matrix)
+
+
+def test_sim3_matrix_requires_shape_dtype_and_alignment():
+    read = kornia_rs.algebra.Sim3F32.from_matrix
+    for wrong in (np.eye(4), np.zeros(16, dtype=np.float32)):
+        with pytest.raises(TypeError):
+            read(wrong)
+    with pytest.raises(ValueError, match="shape"):
+        read(np.ones((2, 8), dtype=np.float32))
+    for offset, strides in [(1, (16, 4)), (0, (17, 4))]:
+        with pytest.raises(ValueError, match="aligned"):
+            read(np.ndarray((4, 4), np.float32, bytearray(80), offset, strides))
+
+
+def test_sim3_rejects_subnormal_component_scale():
+    # The squared quaternion components round independently at this scale.
+    q = kornia_rs.algebra.QuatF32.from_xyzw(0.5, 0.5, 0.5, 0.5)
+    with pytest.raises(ValueError, match="scale"):
+        _similarity(1e-44, rotation=q)
+
+
+def test_sim3_rejects_subnormal_matrix_scale():
+    matrix = np.eye(4, dtype=np.float32)
+    matrix[:3, :3] *= np.finfo(np.float32).tiny / 2
+    with pytest.raises(ValueError, match="scale"):
+        kornia_rs.algebra.Sim3F32.from_matrix(matrix)
+
+
+def test_sim3_rejects_subnormal_exp_scale():
+    a = kornia_rs.algebra
+    with pytest.raises(ValueError, match="scale"):
+        a.Sim3F32.exp(a.Vec3F32(0, 0, 0), a.Vec3F32(1, 1, 1), -100)
+
+
+def test_sim3_rejects_subnormal_inverse_scale():
+    large = _similarity(2.0**127)
+    with pytest.raises(ValueError, match="scale"):
+        large.inverse()
+
+
+def test_sim3_smallest_normal_scale_preserves_rotation():
+    q = kornia_rs.algebra.QuatF32.from_xyzw(0.5, 0.5, 0.5, 0.5)
+    scale = np.finfo(np.float32).tiny
+    pose = _similarity(scale, rotation=q)
+    assert pose.scale() == scale
+    np.testing.assert_array_equal(pose.matrix()[:3, :3] / scale, _quat_xyzw_to_matrix(q.as_numpy()))
+
+
+def test_sim3_invalid_components_and_out_of_range_results():
+    a = kornia_rs.algebra
+    zero = a.Vec3F32(0, 0, 0)
+    bad = a.Vec3F32(1, np.nan, np.inf)
+    for scale in (0, -0.5, np.inf, np.nan):
+        with pytest.raises(ValueError):
+            _similarity(scale)
+    with pytest.raises(ValueError):
+        _similarity(1, bad.as_numpy())
+    for args in (
+        (bad, zero, 0),
+        (zero, bad, 0),
+        (zero, zero, np.nan),
+        (zero, zero, 100),
+        (zero, zero, -150),
+        (zero, a.Vec3F32(1e30, 0, 0), 0),
+    ):
+        with pytest.raises(ValueError):
+            a.Sim3F32.exp(*args)
+    with pytest.raises(ValueError):
+        _ = _similarity(1e30) @ a.Vec3F32(1e20, 0, 0)
+    with pytest.raises(ValueError):
+        _ = _similarity(1e30) @ _similarity(1e20)
+
+
+@pytest.mark.parametrize("left,right", [(1e-4, 1e-4), (1e-3, 1e-4), (1e-2, 1e-5)])
+def test_sim3_composition_reports_scale_saturation(left, right):
+    with pytest.raises(ValueError, match="saturate"):
+        _ = _similarity(left) @ _similarity(right)
+    assert (_similarity(left) @ _similarity(1)).scale() == pytest.approx(left)
