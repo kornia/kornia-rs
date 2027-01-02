@@ -8859,6 +8859,7 @@ dependencies = [
  "kornia-oxide-kernels",
  "kornia-tensor",
  "libc",
+ "libm",
  "ndarray 0.17.2",
  "num-traits",
  "opencv",

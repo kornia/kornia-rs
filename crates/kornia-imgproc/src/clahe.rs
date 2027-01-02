@@ -13,15 +13,17 @@
 //! * Blend: the f32 bilinear tile blend is evaluated with fused
 //!   multiply-adds: weights `txf = fma(x, 1/tw, -0.5)`, blend
 //!   `fma(i1, ya1, i2·ya)` with `i_k = fma(l_k0, xa1, l_k1·xa)`.
-//!   `f32::mul_add` is a true fused multiply-add on every platform (libm
-//!   fallback where there is no FMA unit), so the output does not depend on
-//!   the platform. An implementation that rounds each product separately
+//!   The crate's `fused::mul_add` is a true fused multiply-add on every
+//!   platform (the libm fallback where there is no FMA unit, and `libm::fmaf`
+//!   on windows-gnu x86, whose C library `fmaf` does not fuse), so the output
+//!   does not depend on the platform. An implementation that rounds each product separately
 //!   differs from it by 1 on some pixels, most on smooth gradients.
 //!
 //! The CUDA path (`cuda/clahe.rs`) is the textual twin of the two host
 //! stages below (NVRTC `fmad=false`, mirrored expression trees), so device
 //! output is byte-identical to the CPU's.
 
+use crate::fused::mul_add;
 use crate::parallel::prelude::*;
 use kornia_image::{Image, ImageError};
 
@@ -242,7 +244,7 @@ pub fn clahe(
     let mut xa = vec![0f32; w];
     let mut xa1 = vec![0f32; w];
     for x in 0..w {
-        let txf = (x as f32).mul_add(g.inv_tw, -0.5f32);
+        let txf = mul_add(x as f32, g.inv_tw, -0.5f32);
         let tx1 = txf.floor() as i32;
         let tx2 = tx1 + 1;
         xa[x] = txf - tx1 as f32;
@@ -281,7 +283,7 @@ pub fn clahe(
             || (vec![0u32; n_spans * 256], usize::MAX),
             |(tt, cached_band), (y, drow)| {
                 let srow = &s[y * w..y * w + w];
-                let tyf = (y as f32).mul_add(g.inv_th, -0.5f32);
+                let tyf = mul_add(y as f32, g.inv_th, -0.5f32);
                 let ty1 = tyf.floor() as i32;
                 let ya = tyf - ty1 as f32;
                 let ya1 = 1.0f32 - ya;
@@ -340,9 +342,9 @@ fn interpolate_span_scalar(
         let (l10, l11) = (((t >> 16) & 0xFF) as f32, (t >> 24) as f32);
         // The fused-multiply-add blend (see module docs);
         // the CUDA kernel mirrors this expression textually.
-        let i1 = l00.mul_add(xa1[x], l01 * xa[x]);
-        let i2 = l10.mul_add(xa1[x], l11 * xa[x]);
-        let res = i1.mul_add(ya1, i2 * ya);
+        let i1 = mul_add(l00, xa1[x], l01 * xa[x]);
+        let i2 = mul_add(l10, xa1[x], l11 * xa[x]);
+        let res = mul_add(i1, ya1, i2 * ya);
         *d = (res.round_ties_even() as i32).clamp(0, 255) as u8;
     }
 }

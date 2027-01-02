@@ -6,6 +6,9 @@ use kornia_image::{Image, ImageError, ImageSize};
 use super::extractor::{
     brief_descriptor_u8_at, ic_moments_u8_at, orientation_simd_enabled, OrbFeatures,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::fused::Native;
+use crate::fused::{Exact, MulAdd};
 use crate::resize::{resize_linear_exact_u8_c1, LinearExactScratch};
 
 /// `edgeThreshold` (and `patchSize`) of `cv::ORB::create()`: keypoints are
@@ -805,7 +808,7 @@ unsafe fn blur_row_pass_avx2(line: &[u8], out: &mut [f32]) {
         _mm256_storeu_ps(out.as_mut_ptr().add(i), s);
         i += 8;
     }
-    blur_row_pass(&line[i..], &mut out[i..]);
+    blur_row_pass::<Native>(&line[i..], &mut out[i..]);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -832,7 +835,7 @@ unsafe fn blur_column_pass_avx2(rows: [&[f32]; 7], out: &mut [u8]) {
         i += 8;
     }
     let tail = rows.map(|r| &r[i..n]);
-    blur_column_pass(tail, &mut out[i..]);
+    blur_column_pass::<Native>(tail, &mut out[i..]);
 }
 
 fn blur_7x7_sigma2_cv_body(
@@ -850,8 +853,8 @@ fn blur_7x7_sigma2_cv_body(
         margin,
         dst,
         rows,
-        blur_row_pass,
-        blur_column_pass,
+        blur_row_pass::<Exact>,
+        blur_column_pass::<Exact>,
     );
 }
 
@@ -901,12 +904,12 @@ fn blur_7x7_sigma2_cv_rows(
 /// `RowVec_8u32f`: `s = fma(p[x + k], K[k], s)` for `k = 0..7`, from 0;
 /// `line` holds the row's pixels from 3 before to 3 after `out`.
 #[inline(always)]
-fn blur_row_pass(line: &[u8], out: &mut [f32]) {
+fn blur_row_pass<M: MulAdd>(line: &[u8], out: &mut [f32]) {
     out.fill(0.0);
     for (k, &kk) in GAUSS_7_SIGMA_2.iter().enumerate() {
         let taps = &line[k..k + out.len()];
         for (o, &p) in out.iter_mut().zip(taps) {
-            *o = (p as f32).mul_add(kk, *o);
+            *o = M::mul_add(p as f32, kk, *o);
         }
     }
 }
@@ -914,15 +917,15 @@ fn blur_row_pass(line: &[u8], out: &mut [f32]) {
 /// `SymmColumnVec_32f8u`: `s = K[3] * c`, then `s = fma(K[3 + k], up_k +
 /// down_k, s)` for `k = 1..=3`, rounded half to even and saturated.
 #[inline(always)]
-fn blur_column_pass(rows: [&[f32]; 7], out: &mut [u8]) {
+fn blur_column_pass<M: MulAdd>(rows: [&[f32]; 7], out: &mut [u8]) {
     const K: [f32; 7] = GAUSS_7_SIGMA_2;
     let n = out.len();
     let [u3, u2, u1, c, d1, d2, d3] = rows.map(|r| &r[..n]);
     for i in 0..n {
-        let mut s = K[3].mul_add(c[i], 0.0);
-        s = K[4].mul_add(d1[i] + u1[i], s);
-        s = K[5].mul_add(d2[i] + u2[i], s);
-        s = K[6].mul_add(d3[i] + u3[i], s);
+        let mut s = M::mul_add(K[3], c[i], 0.0);
+        s = M::mul_add(K[4], d1[i] + u1[i], s);
+        s = M::mul_add(K[5], d2[i] + u2[i], s);
+        s = M::mul_add(K[6], d3[i] + u3[i], s);
         out[i] = s.round_ties_even().clamp(0.0, 255.0) as u8;
     }
 }
