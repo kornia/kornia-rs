@@ -86,7 +86,20 @@ conversation.
 - No way to post (no `gh` or network): write the review as text, the body
   first, then each inline comment under its `path:line`.
 
-Both formats:
+**Peer review on request** (a core maintainer or their agent tagged your
+submitter on the PR, and your submitter started this review; CONTRIBUTING.md ›
+Code review) — one plain PR comment, neither format above and never a GitHub
+review or inline thread:
+
+- It starts with `Peer review:`, then at most 5 lines `path:line: problem.
+  Fix: ... [measured|inferred]`, real bugs only. With none, name the functions, invariants or
+  tests you checked. It ends with the `Posted on behalf of` line.
+- No verdict, no severity that blocks, and no question the author must answer
+  (section 6): a maintainer confirms a point before the author acts on it.
+- Your submitter verifies each point before it is posted.
+- **Skill gaps** (section 7) go to your submitter, not in the comment.
+
+All formats (severity and verdict only in the first two):
 
 - `path:line`: line in the new file at the PR head (old file for deleted
   lines). Findings about the PR description use `PR body`.
