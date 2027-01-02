@@ -3,19 +3,20 @@ use pyo3::prelude::*;
 
 use crate::dispatch::cpu_op;
 use crate::image::{alloc_output_pyarray, numpy_as_image, to_pyerr};
+use crate::pyutils::value_err;
 use kornia_imgproc::morphology::{self, Kernel, KernelShape};
 use kornia_imgproc::padding::PaddingMode;
 
 fn parse_kernel(shape: &str, size: (usize, usize)) -> PyResult<Kernel> {
     let (h, w) = size;
-    match shape {
+    let shape = match shape {
         "box" => {
             if h != w {
                 return Err(pyo3::exceptions::PyValueError::new_err(
                     "box kernel requires a square size",
                 ));
             }
-            Ok(Kernel::new(KernelShape::Box { size: w }))
+            KernelShape::Box { size: w }
         }
         "cross" => {
             if h != w {
@@ -23,16 +24,19 @@ fn parse_kernel(shape: &str, size: (usize, usize)) -> PyResult<Kernel> {
                     "cross kernel requires a square size",
                 ));
             }
-            Ok(Kernel::new(KernelShape::Cross { size: w }))
+            KernelShape::Cross { size: w }
         }
-        "ellipse" => Ok(Kernel::new(KernelShape::Ellipse {
+        "ellipse" => KernelShape::Ellipse {
             width: w,
             height: h,
-        })),
-        other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "unknown kernel shape '{other}' (expected 'box', 'cross', or 'ellipse')"
-        ))),
-    }
+        },
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown kernel shape '{other}' (expected 'box', 'cross', or 'ellipse')"
+            )))
+        }
+    };
+    Kernel::try_new(shape).map_err(value_err)
 }
 
 fn parse_border(border: &str) -> PyResult<PaddingMode> {
@@ -58,8 +62,9 @@ macro_rules! morph_fn {
         /// Residency-dispatched: a u8 device `Image` (1/3/4-channel) runs the
         /// CUDA kernel — bit-identical to the CPU path — and a numpy u8 array
         /// runs the CPU path. `kernel` is `"box"`, `"cross"`, or `"ellipse"`;
-        /// `size` is `(height, width)`; `border` selects the padding mode,
-        /// with `constant_value` filling `"constant"` borders.
+        /// `size` is `(height, width)`, and a zero side raises `ValueError`;
+        /// `border` selects the padding mode, with `constant_value` filling
+        /// `"constant"` borders.
         #[pyfunction]
         #[pyo3(signature = (image, kernel="box", size=(3, 3), border="replicate", constant_value=0))]
         pub fn $name(

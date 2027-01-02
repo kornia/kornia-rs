@@ -515,6 +515,46 @@ mod tests {
         }
     }
 
+    /// An empty element gives the error of the host path on a device pair, and
+    /// `dst` keeps its content instead of turning zero.
+    #[test]
+    fn empty_kernel_device_errors_like_host() {
+        let stream = default_stream();
+        let size = ImageSize {
+            width: 8,
+            height: 6,
+        };
+        let src = Image::<u8, 1>::new(size, pattern_u8(8 * 6)).unwrap();
+        let before = Image::<u8, 1>::from_size_val(size, 7).unwrap();
+        let d_src = src.to_cuda(&stream).unwrap();
+        let mut d_dst = before.to_cuda(&stream).unwrap();
+        let ops: [(&str, MorphFn<u8, 1>); 4] = [
+            ("dilate", dilate),
+            ("erode", erode),
+            ("open", open),
+            ("close", close),
+        ];
+        for shape in [
+            KernelShape::Box { size: 0 },
+            KernelShape::Cross { size: 0 },
+            KernelShape::Ellipse {
+                width: 0,
+                height: 0,
+            },
+        ] {
+            let kernel = Kernel::new(shape);
+            for (name, op) in ops {
+                let err = op(&d_src, &mut d_dst, &kernel, PaddingMode::Constant, [9]).unwrap_err();
+                assert!(
+                    matches!(err, ImageError::InvalidKernelLength(0, 0)),
+                    "{name}: got {err:?}"
+                );
+                let after = d_dst.to_host(&stream).unwrap();
+                assert_eq!(after.as_slice(), before.as_slice(), "{name}: dst changed");
+            }
+        }
+    }
+
     /// Unsupported `open`/`close` calls return a typed error: a host/device
     /// pair in either order, a non-u8 device pair, mismatched sizes, more than
     /// 4 channels, and an element above the tap limit.

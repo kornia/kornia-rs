@@ -144,7 +144,8 @@ def dilate(
     constant_value: int = ...,
 ) -> np.ndarray | Image:
     """Neighborhood maximum over a ``"box"`` / ``"cross"`` / ``"ellipse"``
-    structuring element of ``size`` ``(height, width)``. ``border`` is one of
+    structuring element of ``size`` ``(height, width)``; a zero side raises
+    ``ValueError``. ``border`` is one of
     ``"constant"`` / ``"replicate"`` / ``"reflect101"`` / ``"reflect"`` /
     ``"wrap"``. A u8 device ``Image`` (1/3/4-channel) runs on the GPU,
     bit-identical to the numpy CPU path."""
