@@ -33,6 +33,13 @@ mod ops;
 #[cfg(test)]
 mod tests;
 mod tokenizer;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the vision encoder (#1950)")
+)]
+mod vision_ops;
+#[cfg(test)]
+mod vision_ops_tests;
 mod weights;
 
 use std::path::{Path, PathBuf};
