@@ -41,7 +41,7 @@ pub(crate) fn constrain_span(a: f32, b: f32, ge: bool, eps: f32, lo: &mut i64, h
         }
         return;
     }
-    // Limited so that the `+ 1` below cannot wrap. NaN stays NaN.
+    // Limited, or the `+ 1` below can wrap. The two device copies do the same.
     let k = (-b / a).clamp(-1e18, 1e18);
     // Inclusive bound ⇔ (ge XOR a<0): see the table in the module doc.
     match (ge, a > 0.0) {

@@ -576,7 +576,7 @@ unsafe fn warp_perspective_bilinear<const C: usize>(
     let slot = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SPAN).add(row) };
 
     let (src_w, src_h) = (src_w as u32, src_h as u32);
-    // The CPU's f32 expressions: do not regroup.
+    // The CPU's f32 expressions, and its limit of 1e-6 below: do not regroup.
     let yf = y as f32;
     let (nx0, ny0, w0) = (m1 * yf + m2, m4 * yf + m5, m7 * yf + m8);
     if thread::threadIdx_x() == 0 && y < dst_h {
