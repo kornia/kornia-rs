@@ -660,8 +660,7 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     }
     // The point nearest to every line in least squares, from Σ Q (c − ō) = Σ Q (o − ō)
     // with Q = I − d dᵀ: it depends on the lines only, not on where the origins sit
-    // along them. Σ Q, the translation block of the system below, is positive definite
-    // unless every ray is parallel; its factor serves both.
+    // along them. Σ Q is positive definite unless every ray is parallel.
     let (mut lines_sum, mut moments_sum) = (Matrix3::<f64>::zeros(), Vector3::<f64>::zeros());
     for m in matches {
         let d = Vector3::from(m.ray.direction.normalize());
@@ -669,8 +668,7 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         lines_sum += across;
         moments_sum += across * Vector3::from(m.ray.origin - origin_centre);
     }
-    let translation_solve = lines_sum.cholesky()?;
-    let line_centre = origin_centre + Vec3F64::from(translation_solve.solve(&moments_sum));
+    let line_centre = origin_centre + Vec3F64::from(lines_sum.cholesky()?.solve(&moments_sum));
 
     // Each ray adds the rows of [d]ₓ [I | −o | I ⊗ Xᵀ] over y = [u, κ, A by rows],
     // with o its line's offset from the line centre (the foot of the perpendicular).
@@ -702,7 +700,9 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         return None;
     }
 
-    // Eliminate u with the factor of Σ (I − d dᵀ) from above.
+    // Σ (I − d dᵀ) again, but factored from this system's own block, so the
+    // elimination below carries one matrix's rounding.
+    let translation_solve = normal.fixed_view::<3, 3>(0, 0).into_owned().cholesky()?;
     let coupling = normal.fixed_view::<3, 10>(0, 3).into_owned();
     let reduced = normal.fixed_view::<10, 10>(3, 3).into_owned()
         - coupling.transpose() * translation_solve.solve(&coupling);
