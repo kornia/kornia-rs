@@ -1,9 +1,11 @@
-//! Tests of [`gp3p`] and [`ransac_gp3p`] on synthetic rigs.
+//! Tests of [`gp3p`], [`ransac_gp3p`] and [`generalized_dlt`] on synthetic rigs.
 
 use super::gp3p::{polish, residual_size, Pair};
 use super::*;
+use crate::pnp::epnp::solve_epnp;
 use crate::pnp::p3p::solve_p3p_multi;
-use kornia_algebra::{Mat3AF32, Vec2F32, SO3F64};
+use crate::pnp::EPnPParams;
+use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, SO3F64};
 use rand::{rngs::ChaCha12Rng, RngExt, SeedableRng};
 use std::f64::consts::PI;
 
@@ -769,4 +771,464 @@ fn residual_size_counts_non_finite_residuals_as_infinite() {
     ] {
         assert_eq!(residual_size(r), f64::INFINITY, "{r:?}");
     }
+}
+
+/// The rotation and translation error of [`generalized_dlt`] on each of
+/// `trials` scenes of `n` matches over three random cameras with `noise_px`
+/// of pixel noise, `f64::INFINITY` where it returns `None`.
+fn dlt_errors(rng: &mut ChaCha12Rng, n: usize, noise_px: f64, trials: usize) -> Vec<(f64, f64)> {
+    (0..trials)
+        .map(|_| {
+            let rig = random_rig(rng, 3);
+            let truth = random_pose(rng);
+            let matches = rig_scene(rng, &rig, &truth, n, noise_px, |_| false);
+            generalized_dlt(&matches).map_or((f64::INFINITY, f64::INFINITY), |pose| {
+                pose_error(&pose, &truth)
+            })
+        })
+        .collect()
+}
+
+/// The `p` quantile of the larger of each pair, `p` in `[0, 1]`.
+fn quantile(errors: &[(f64, f64)], p: f64) -> f64 {
+    let mut worst: Vec<f64> = errors
+        .iter()
+        .map(|&(turn, shift)| turn.max(shift))
+        .collect();
+    worst.sort_by(f64::total_cmp);
+    worst[((worst.len() - 1) as f64 * p).round() as usize]
+}
+
+/// Noise-free rays over three cameras: the exact pose from 50 rays on every
+/// scene, and from the minimal 6 on all but rare near-degenerate ones. Over
+/// 2000 scenes 6 rays gave a median error of 3e-13, 99 % within 2e-9, the
+/// worst 1.3e-6, and 2 ill-conditioned scenes refused; 50 rays at most 2e-14.
+#[test]
+fn generalized_dlt_recovers_the_pose_on_three_cameras() {
+    let mut rng = ChaCha12Rng::seed_from_u64(1477);
+    let six = dlt_errors(&mut rng, 6, 0.0, 500);
+    let (median, p98, refused) = (
+        quantile(&six, 0.5),
+        quantile(&six, 0.98),
+        six.iter().filter(|e| e.0.is_infinite()).count(),
+    );
+    println!("generalized_dlt, 6 rays: median {median:.1e}, 98 % {p98:.1e}, {refused} refused");
+    assert!(median < 1e-11 && p98 < 1e-8, "{median}, {p98}");
+    assert!(refused <= 5, "{refused} of 500 refused");
+    let fifty = dlt_errors(&mut rng, 50, 0.0, 500);
+    let worst = quantile(&fifty, 1.0);
+    println!("generalized_dlt, 50 rays: worst {worst:.1e}");
+    assert!(worst < 1e-12, "{worst}");
+}
+
+#[test]
+fn generalized_dlt_needs_six_matches() {
+    let mut rng = ChaCha12Rng::seed_from_u64(2);
+    let rig = random_rig(&mut rng, 3);
+    let truth = random_pose(&mut rng);
+    let matches = rig_scene(&mut rng, &rig, &truth, 6, 0.0, |_| false);
+    for n in 0..6 {
+        assert!(generalized_dlt(&matches[..n]).is_none(), "{n} matches");
+    }
+    let (turn, shift) = pose_error(&generalized_dlt(&matches).unwrap(), &truth);
+    assert!(turn < 1e-9 && shift < 1e-9, "{turn} rad, {shift} m");
+}
+
+/// Central rays, whose lines all pass through one point, are solved as the
+/// central DLT: one camera at the rig origin or off it, rays whose origins
+/// slide along the lines, and origins that differ by rounding alone. A rig
+/// whose cameras are 1 µm apart is solved as a rig.
+#[test]
+fn generalized_dlt_solves_central_rays() {
+    let mut rng = ChaCha12Rng::seed_from_u64(3);
+    let (mut worst_six, mut worst_twenty) = (0.0f64, 0.0f64);
+    for trial in 0..300 {
+        let off_centre = random_rig(&mut rng, 1)[0];
+        let at_origin = Pose3d::new(off_centre.rotation, Vec3F64::ZERO);
+        let truth = random_pose(&mut rng);
+        for n in [6, 20] {
+            for camera in [at_origin, off_centre] {
+                let matches = rig_scene(&mut rng, &[camera], &truth, n, 0.0, |_| false);
+                let slid: Vec<RayMatch> = matches
+                    .iter()
+                    .map(|m| {
+                        let mut m = *m;
+                        m.ray.origin += m.ray.direction * rng.random_range(-3.0..3.0);
+                        m
+                    })
+                    .collect();
+                let rounded: Vec<RayMatch> = matches
+                    .iter()
+                    .map(|m| {
+                        let mut m = *m;
+                        m.ray.origin += unit(&mut rng) * 1e-15;
+                        m
+                    })
+                    .collect();
+                for (label, matches) in [
+                    ("one origin", &matches),
+                    ("slid", &slid),
+                    ("rounded", &rounded),
+                ] {
+                    let Some(pose) = generalized_dlt(matches) else {
+                        // Only a minimal set can be ill-conditioned enough to be refused.
+                        assert_eq!(n, 6, "trial {trial}, {label}");
+                        continue;
+                    };
+                    let (turn, shift) = pose_error(&pose, &truth);
+                    let worst = if n == 6 {
+                        &mut worst_six
+                    } else {
+                        &mut worst_twenty
+                    };
+                    *worst = worst.max(turn).max(shift);
+                }
+            }
+        }
+    }
+    println!("generalized_dlt, central rays: worst {worst_six:.1e} (6), {worst_twenty:.1e} (20)");
+    assert!(
+        worst_six < 1e-6 && worst_twenty < 1e-12,
+        "{worst_six}, {worst_twenty}"
+    );
+
+    let mut rig = random_rig(&mut rng, 3);
+    for camera in &mut rig {
+        camera.translation = camera.translation.normalize() * 1e-6;
+    }
+    let truth = random_pose(&mut rng);
+    let matches = rig_scene(&mut rng, &rig, &truth, 20, 0.0, |_| false);
+    let (turn, shift) = pose_error(&generalized_dlt(&matches).unwrap(), &truth);
+    assert!(turn < 1e-12 && shift < 1e-12, "{turn} rad, {shift} m");
+}
+
+/// 1 px of noise on 50 rays over three cameras, points 1 to 10 m away. Over
+/// 2000 scenes the worst error was 0.17° and 21 mm (99 % within 0.11° and
+/// 11 mm); with 200 rays 0.063° and 8.7 mm.
+#[test]
+fn generalized_dlt_error_under_noise_is_bounded() {
+    let mut rng = ChaCha12Rng::seed_from_u64(31);
+    let errors = dlt_errors(&mut rng, 50, 1.0, 500);
+    let worst_turn = errors.iter().fold(0.0f64, |m, e| m.max(e.0));
+    let worst_shift = errors.iter().fold(0.0f64, |m, e| m.max(e.1));
+    println!(
+        "generalized_dlt, 50 rays, 1 px: worst {:.3}° and {:.1} mm over 500 scenes",
+        worst_turn.to_degrees(),
+        worst_shift * 1e3
+    );
+    assert!(worst_turn.to_degrees() < 0.25 && worst_shift < 0.03);
+}
+
+/// Moving the world frame by a rigid motion, or changing units, moves the
+/// pose with it; direction lengths from 1e-150 to 1e150 do not matter, and
+/// one whose square overflows gives no pose.
+#[test]
+fn generalized_dlt_does_not_depend_on_the_world_frame_or_units() {
+    let mut rng = ChaCha12Rng::seed_from_u64(32);
+    for trial in 0..200 {
+        let rig = random_rig(&mut rng, 3);
+        let truth = random_pose(&mut rng);
+        let matches = rig_scene(&mut rng, &rig, &truth, 30, 1.0, |_| false);
+        let pose = generalized_dlt(&matches).unwrap();
+        let world_from_other = Pose3d::new(
+            rotation(&mut rng),
+            unit(&mut rng) * rng.random_range(0.0..100.0),
+        );
+        let other: Vec<RayMatch> = matches
+            .iter()
+            .map(|m| RayMatch {
+                point_world: world_from_other.inverse().transform_point(&m.point_world),
+                ..*m
+            })
+            .collect();
+        let (turn, shift) = pose_error(
+            &generalized_dlt(&other).unwrap(),
+            &pose.compose(&world_from_other),
+        );
+        assert!(
+            turn < 1e-12 && shift < 1e-10,
+            "trial {trial}: {turn} rad, {shift} m"
+        );
+
+        let scale = [1e-9, 1e3, 1e9][trial % 3];
+        let length = [1e-150, 1e-100, 7.0, 1e100, 1e150][trial % 5];
+        let rescaled: Vec<RayMatch> = matches
+            .iter()
+            .map(|m| {
+                let mut m = *m;
+                m.ray.origin *= scale;
+                m.ray.direction *= length;
+                m.point_world *= scale;
+                m
+            })
+            .collect();
+        let (turn, shift) = pose_error(
+            &generalized_dlt(&rescaled).unwrap(),
+            &Pose3d::new(pose.rotation, pose.translation * scale),
+        );
+        assert!(
+            turn < 1e-12 && shift < 1e-12 * scale,
+            "trial {trial}: {turn} rad, {shift}"
+        );
+
+        // A direction whose squared length overflows is refused, not dropped.
+        let mut overflowing = matches.clone();
+        overflowing[trial % 30].ray.direction *= 1e155;
+        assert!(generalized_dlt(&overflowing).is_none(), "trial {trial}");
+    }
+}
+
+/// Every pose is finite and rigid, on noisy rig scenes and on unrelated rays and points.
+#[test]
+fn generalized_dlt_poses_are_finite_and_rigid() {
+    let mut rng = ChaCha12Rng::seed_from_u64(33);
+    let mut poses = 0;
+    for trial in 0..4000 {
+        let matches = if trial % 2 == 0 {
+            let rig = random_rig(&mut rng, 3);
+            let truth = random_pose(&mut rng);
+            let n = rng.random_range(6..40);
+            rig_scene(&mut rng, &rig, &truth, n, 5.0, |i| i % 4 == 0)
+        } else {
+            (0..rng.random_range(6..40))
+                .map(|_| RayMatch {
+                    ray: Ray {
+                        origin: unit(&mut rng) * rng.random_range(0.0..1.0),
+                        direction: unit(&mut rng),
+                    },
+                    axis: Vec3F64::new(0.0, 0.0, 1.0),
+                    point_world: unit(&mut rng) * rng.random_range(0.0..10.0),
+                    pixel_scale: FX,
+                })
+                .collect()
+        };
+        let Some(pose) = generalized_dlt(&matches) else {
+            continue;
+        };
+        poses += 1;
+        assert!(
+            pose.rotation_defect() < 1e-12
+                && (pose.rotation.determinant() - 1.0).abs() < 1e-12
+                && pose.translation.to_array().iter().all(|v| v.is_finite()),
+            "trial {trial}: {pose:?}"
+        );
+    }
+    println!("generalized_dlt: {poses} of 4000 scenes gave a pose, all rigid");
+    assert!(poses > 2000);
+}
+
+/// Degenerate or broken input gives no pose, never a panic or a NaN.
+#[test]
+fn generalized_dlt_degenerate_input_gives_no_pose() {
+    let mut rng = ChaCha12Rng::seed_from_u64(34);
+    let rig = random_rig(&mut rng, 3);
+    let truth = random_pose(&mut rng);
+    let good = rig_scene(&mut rng, &rig, &truth, 12, 0.0, |_| false);
+    assert!(generalized_dlt(&good).is_some());
+    let edit = |f: &dyn Fn(usize, &mut RayMatch)| -> Vec<RayMatch> {
+        let mut matches = good.clone();
+        for (i, m) in matches.iter_mut().enumerate() {
+            f(i, m);
+        }
+        matches
+    };
+    // Points moved onto a plane or a line, each seen along its new ray.
+    let reseen = |project: &dyn Fn(Vec3F64) -> Vec3F64| {
+        edit(&|_, m| {
+            m.point_world = project(m.point_world);
+            let seen = truth.transform_point(&m.point_world) - m.ray.origin;
+            m.ray.direction = seen.normalize();
+        })
+    };
+    let normal = unit(&mut rng);
+    let anchor = good[0].point_world;
+    let coplanar = reseen(&|p| p - normal * (p - anchor).dot(normal));
+    let collinear = reseen(&|p| anchor + normal * (p - anchor).dot(normal));
+    let central_coplanar: Vec<RayMatch> = coplanar
+        .iter()
+        .map(|m| {
+            let mut m = *m;
+            let seen = truth.transform_point(&m.point_world);
+            m.ray = Ray {
+                origin: Vec3F64::ZERO,
+                direction: seen.normalize(),
+            };
+            m
+        })
+        .collect();
+    let parallel = edit(&|i, m| {
+        m.ray.direction = normal;
+        m.point_world = truth
+            .inverse()
+            .transform_point(&(m.ray.origin + normal * (2.0 + i as f64)));
+    });
+    let cases = [
+        ("coplanar points", coplanar),
+        ("coplanar points, one camera", central_coplanar),
+        ("collinear points", collinear),
+        ("parallel rays", parallel),
+        // Ten equations for the pose's eleven or twelve: caught by the rank test.
+        (
+            "five rays, one seen twice",
+            [&good[..5], &good[..1]].concat(),
+        ),
+        ("coincident points", edit(&|_, m| m.point_world = anchor)),
+        (
+            "zero direction",
+            edit(&|i, m| {
+                if i == 3 {
+                    m.ray.direction = Vec3F64::ZERO
+                }
+            }),
+        ),
+        (
+            "NaN point",
+            edit(&|i, m| {
+                if i == 0 {
+                    m.point_world.y = f64::NAN
+                }
+            }),
+        ),
+        (
+            "infinite origin",
+            edit(&|i, m| {
+                if i == 2 {
+                    m.ray.origin.x = f64::INFINITY
+                }
+            }),
+        ),
+        (
+            "NaN direction",
+            edit(&|i, m| {
+                if i == 1 {
+                    m.ray.direction.z = f64::NAN
+                }
+            }),
+        ),
+        (
+            "overflowing point",
+            edit(&|i, m| {
+                if i == 0 {
+                    m.point_world.x = 1e300
+                }
+            }),
+        ),
+        // The same lines, but every point behind its ray.
+        (
+            "reversed rays",
+            edit(&|_, m| m.ray.direction = -m.ray.direction),
+        ),
+    ];
+    for (label, matches) in cases {
+        assert!(generalized_dlt(&matches).is_none(), "{label}");
+    }
+}
+
+/// EPnP of the same observations, as pixels of the camera, lifted to the rig.
+fn epnp_on_rig(matches: &[RayMatch], camera: &Pose3d) -> Pose3d {
+    let k = Mat3AF32::from_cols_array(&[FX as f32, 0.0, 0.0, 0.0, FX as f32, 0.0, 0.0, 0.0, 1.0]);
+    let world: Vec<Vec3AF32> = matches
+        .iter()
+        .map(|m| m.point_world.as_vec3af32())
+        .collect();
+    let image: Vec<Vec2F32> = matches
+        .iter()
+        .map(|m| {
+            let b = camera.rotation.transpose() * m.ray.direction;
+            Vec2F32::new((FX * b.x / b.z) as f32, (FX * b.y / b.z) as f32)
+        })
+        .collect();
+    let fit = solve_epnp(&world, &image, &k, None, &EPnPParams::default()).unwrap();
+    camera.compose(&Pose3d::new(
+        Mat3F64::from(fit.rotation),
+        Vec3F64::from(fit.translation),
+    ))
+}
+
+/// The rays of one off-centre camera against EPnP on the same observations:
+/// the two agree where both apply. Over 500 scenes, noise-free with 20 rays
+/// they were at most 7e-7 rad and 5.1e-6 m apart (EPnP's `f32`; the DLT was
+/// within 6e-15 rad of the truth); with 1 px on 50 rays at most 0.39° and
+/// 83 mm apart, 0.05° at the median, about the size of each one's own error.
+#[test]
+fn generalized_dlt_agrees_with_epnp_on_one_camera() {
+    let mut rng = ChaCha12Rng::seed_from_u64(35);
+    for (noise_px, n, max_turn, max_shift, max_median_turn) in [
+        (0.0, 20, 1e-5, 2e-5, 1e-5),
+        (1.0, 50, 0.6f64.to_radians(), 0.125, 0.1f64.to_radians()),
+    ] {
+        let mut apart: Vec<(f64, f64)> = (0..500)
+            .map(|_| {
+                let camera = random_rig(&mut rng, 1)[0];
+                let truth = random_pose(&mut rng);
+                let matches = rig_scene(&mut rng, &[camera], &truth, n, noise_px, |_| false);
+                pose_error(
+                    &generalized_dlt(&matches).unwrap(),
+                    &epnp_on_rig(&matches, &camera),
+                )
+            })
+            .collect();
+        apart.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let worst_turn = apart[apart.len() - 1].0;
+        let worst_shift = apart.iter().fold(0.0f64, |m, e| m.max(e.1));
+        let median_turn = apart[apart.len() / 2].0;
+        println!(
+            "generalized_dlt against EPnP, {n} rays, {noise_px} px: at most {worst_turn:.2e} rad \
+             and {worst_shift:.2e} m apart, median {median_turn:.2e} rad"
+        );
+        assert!(
+            worst_turn < max_turn && worst_shift < max_shift && median_turn < max_median_turn,
+            "{noise_px} px: {worst_turn} rad, {worst_shift} m, median {median_turn} rad"
+        );
+    }
+}
+
+/// The solve sees lines: sliding the origins back along their rays, all by
+/// 3e5 spreads or each by its own amount up to that, gives the pose of the
+/// unslid rays, on three cameras and on one. Over 300 noisy scenes each the
+/// poses were at most 2e-10 apart, the rounding of lines whose origins sit
+/// that far away. Sliding origins past the points turns the rays around.
+#[test]
+fn generalized_dlt_depends_only_on_the_lines() {
+    const SLIDE: f64 = 3e5;
+    let mut rng = ChaCha12Rng::seed_from_u64(36);
+    let mut worst = 0.0f64;
+    for cameras in [3, 1] {
+        for trial in 0..300 {
+            let rig = random_rig(&mut rng, cameras);
+            let truth = random_pose(&mut rng);
+            let matches = rig_scene(&mut rng, &rig, &truth, 30, 1.0, |_| false);
+            let size = crate::ba_affine::centroid_and_rms(matches.iter().map(|m| m.point_world)).1;
+            let pose = generalized_dlt(&matches).unwrap();
+            let slide_by = |slide: &mut dyn FnMut() -> f64| -> Vec<RayMatch> {
+                matches
+                    .iter()
+                    .map(|m| {
+                        let mut m = *m;
+                        m.ray.origin += m.ray.direction.normalize() * (slide() * size);
+                        m
+                    })
+                    .collect()
+            };
+            for slid in [
+                slide_by(&mut || -SLIDE),
+                slide_by(&mut || -SLIDE * rng.random_range(0.0..1.0)),
+            ] {
+                let (turn, shift) = pose_error(&generalized_dlt(&slid).unwrap(), &pose);
+                assert!(
+                    turn < 1e-9 && shift < 1e-9,
+                    "{cameras} cameras, trial {trial}: {turn} rad, {shift} m"
+                );
+                worst = worst.max(turn).max(shift);
+            }
+            let past = slide_by(&mut || 2.0 * SLIDE);
+            assert!(
+                generalized_dlt(&past).is_none(),
+                "{cameras} cameras, trial {trial}"
+            );
+        }
+    }
+    println!(
+        "generalized_dlt with origins slid up to {SLIDE:e} spreads: at most {worst:.1e} apart"
+    );
 }

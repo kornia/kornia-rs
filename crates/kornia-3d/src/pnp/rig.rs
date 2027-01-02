@@ -1,7 +1,7 @@
 //! Absolute pose of a multi-camera rig from 2D-3D matches given as rays.
 //!
 //! Each match is a ray of one rig camera (origin and unit direction in the rig
-//! frame) and the world point it sees. Two minimal solvers:
+//! frame) and the world point it sees. Two minimal solvers and a linear one:
 //!
 //! - [`ap3p_lifted`](crate::pnp::rig::ap3p_lifted) solves AP3P (Ke and Roumeliotis, CVPR 2017, through
 //!   [`solve_ap3p_multi`](crate::pnp::ap3p::solve_ap3p_multi)) in a virtual pinhole at the shared
@@ -9,6 +9,8 @@
 //!   RANSAC driver draws hypotheses from a prefix of the matches (one camera's).
 //! - [`gp3p`](crate::pnp::rig::gp3p) (generalized P3P) solves three rays with any origins, and
 //!   [`ransac_gp3p`](crate::pnp::rig::ransac_gp3p) draws them from every camera.
+//! - [`generalized_dlt`](crate::pnp::rig::generalized_dlt) solves six or more rays
+//!   with any origins linearly, one camera's included.
 //!
 //! Both RANSAC drivers score hypotheses on every camera of the rig, in pixels
 //! on each camera's image plane.
@@ -25,7 +27,7 @@ mod gp3p;
 #[cfg(test)]
 mod tests_gp3p;
 
-pub use gp3p::{gp3p, ransac_gp3p, Gp3pEstimator};
+pub use gp3p::{generalized_dlt, gp3p, ransac_gp3p, Gp3pEstimator};
 
 /// A 2D-3D match as a ray of a multi-camera rig, everything in the rig frame.
 #[derive(Debug, Clone, Copy)]
@@ -95,7 +97,7 @@ pub fn ap3p_lifted(matches: &[RayMatch; 3]) -> Vec<Pose3d> {
         *pixel = Vec2F32::new((b.x / b.z) as f32, (b.y / b.z) as f32);
     }
     // kornia's AP3P is f32: centre and scale the points so its rounding is relative.
-    let (centre, scale) = centroid_and_rms(&matches.map(|m| m.point_world));
+    let (centre, scale) = centroid_and_rms(matches.map(|m| m.point_world));
     if !spread_enough(scale) {
         return Vec::new();
     }

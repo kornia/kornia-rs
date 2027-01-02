@@ -21,6 +21,7 @@
 use crate::camera::AffineCamera;
 use kornia_algebra::{Vec2F64, Vec3F64};
 use nalgebra::{DMatrix, DVector, SMatrix, SVector};
+use std::borrow::Borrow;
 
 const CAMERA_DIM: usize = 8;
 const POINT_DIM: usize = 3;
@@ -122,14 +123,25 @@ fn invalid(message: impl Into<String>) -> AffineBaError {
     AffineBaError::InvalidInput(message.into())
 }
 
-/// Centroid and root-mean-square distance from it.
-pub(crate) fn centroid_and_rms(points: &[Vec3F64]) -> (Vec3F64, f64) {
-    let center = points.iter().copied().fold(Vec3F64::ZERO, |a, b| a + b) / points.len() as f64;
+/// Centroid and root-mean-square distance from it, over two passes of `points`
+/// (a slice, or an iterator that can be cloned, so callers need not collect).
+pub(crate) fn centroid_and_rms<I>(points: I) -> (Vec3F64, f64)
+where
+    I: IntoIterator,
+    I::Item: Borrow<Vec3F64>,
+    I::IntoIter: Clone,
+{
+    let points = points.into_iter();
+    let (sum, count) = points
+        .clone()
+        .fold((Vec3F64::ZERO, 0usize), |(sum, count), x| {
+            (sum + *x.borrow(), count + 1)
+        });
+    let center = sum / count as f64;
     let squared = points
-        .iter()
-        .map(|x| (*x - center).dot(*x - center))
+        .map(|x| (*x.borrow() - center).dot(*x.borrow() - center))
         .sum::<f64>();
-    (center, (squared / points.len() as f64).sqrt())
+    (center, (squared / count as f64).sqrt())
 }
 
 /// Whether the fixed points define an affine frame, conditioned in their own coordinates so
