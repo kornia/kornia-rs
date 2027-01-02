@@ -520,14 +520,22 @@ const DLT_MIN_MATCHES: usize = 6;
 /// Unknowns of the stacked system: the translation (3), the homogenizing
 /// scale (1) and the 9 entries of the rotation, row by row.
 const DLT_UNKNOWNS: usize = 13;
-/// Sum of squared distances from the ray lines to their nearest common point,
-/// relative to the sum of squared distances of the given origins from that
-/// point, at or below which the rays count as central. A line is only known
-/// to about `ε` times the distance of its origin, so lines through one point
-/// give at most 1.2e-32 (measured with one origin, origins jittered by
-/// 1e-15, and origins slid up to 3e9 spreads back along the rays); a rig
-/// counted central by this lies within about 3e-15 of its origins' distance
-/// of one point, so the pose moves by about that much.
+/// Sum over the rays of the squared distances from their lines to the lines'
+/// nearest common point, relative to the sum over the rays of the squared
+/// distances of their given origins from that point, at or below which the
+/// rays count as central. A line is only known to about `ε` times the
+/// distance of its origin, so lines through one point give at most 1.2e-32
+/// (measured with one origin, origins jittered by 1e-15, and origins slid up
+/// to 3e9 spreads back along the rays). A rig counted central by this lies
+/// within about 3e-15 of one point, as a root mean square over its origins'
+/// distances, and the pose moves by about that much.
+///
+/// Both sums pool every ray, so one origin far along its ray raises the
+/// budget for all the lines. With one of 30 origins of a three-camera rig slid
+/// back 1e13 spreads, 0 of 100 rigs counted central (the pose off by up to
+/// 1.8e-4 rad, from that line's own rounding); at 3e13, 13; at 1e14, 98 (off
+/// by up to 4.9e-2 rad); at 1e15, all. A test per ray would instead count
+/// central rays with slid origins as not central.
 const DLT_CENTRAL_REL_TOL: f64 = 1e-29;
 /// Mean squared distance from the ray lines to their nearest common point, in
 /// units of the world points' squared spread, at which the rays count as
@@ -652,7 +660,8 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     }
     // The point nearest to every line in least squares, from Σ Q (c − ō) = Σ Q (o − ō)
     // with Q = I − d dᵀ: it depends on the lines only, not on where the origins sit
-    // along them. Σ Q is positive definite unless every ray is parallel.
+    // along them. Σ Q, the translation block of the system below, is positive definite
+    // unless every ray is parallel; its factor serves both.
     let (mut lines_sum, mut moments_sum) = (Matrix3::<f64>::zeros(), Vector3::<f64>::zeros());
     for m in matches {
         let d = Vector3::from(m.ray.direction.normalize());
@@ -660,7 +669,8 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         lines_sum += across;
         moments_sum += across * Vector3::from(m.ray.origin - origin_centre);
     }
-    let line_centre = origin_centre + Vec3F64::from(lines_sum.cholesky()?.solve(&moments_sum));
+    let translation_solve = lines_sum.cholesky()?;
+    let line_centre = origin_centre + Vec3F64::from(translation_solve.solve(&moments_sum));
 
     // Each ray adds the rows of [d]ₓ [I | −o | I ⊗ Xᵀ] over y = [u, κ, A by rows],
     // with o its line's offset from the line centre (the foot of the perpendicular).
@@ -692,8 +702,7 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         return None;
     }
 
-    // Σ (I − d dᵀ): positive definite unless every ray is parallel.
-    let translation_solve = normal.fixed_view::<3, 3>(0, 0).into_owned().cholesky()?;
+    // Eliminate u with the factor of Σ (I − d dᵀ) from above.
     let coupling = normal.fixed_view::<3, 10>(0, 3).into_owned();
     let reduced = normal.fixed_view::<10, 10>(3, 3).into_owned()
         - coupling.transpose() * translation_solve.solve(&coupling);
