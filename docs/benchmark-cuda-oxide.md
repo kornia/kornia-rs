@@ -25,6 +25,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.504, 0.649, 0.785 | not recorded | 0.99, 0.99, 1.02 median (unlocked) |
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 3.289, 3.988, 4.773 | not recorded | 0.98, 0.99, 1.00 min (unlocked) |
 | `warp_perspective_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.114, 0.436, 0.517 | 23.9-25.8, 29.6-31.0, 24.6-26.8 (2 threads) | 0.98, 1.00, 1.00 median (unlocked) |
+| `warp_perspective_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.309, 0.561, 0.711 | 15.8-17.5, 22.6-24.3, 33.1-33.7 (2 threads, lowest per run) | 0.44, 0.77, 0.87 median (unlocked) |
 | `hamming_nearest_two` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.478 (4096 x 4096 descriptors, whole call) | 9.59 (the same, 4 threads) | new op, no kernel on main |
 
 ## System
@@ -497,6 +498,13 @@ Replaces main's NVRTC kernels of the same names, which stay as the fallback.
   | 4 | 0.0543 / 0.0532 | 0.5177 / 0.5168 |
 
 - **Not measured:** Jetson Orin and other libraries.
+
+## `warp_perspective_u8_bilinear_c1`, `_c3` and `_c4`
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 27, 30 and 32 registers, 0 bytes stack, 0 spills.
+- **Against main's NVRTC kernels**, the fallback (2027-01-02, RTX 4050 Laptop, driver clocks, main at
+  `b509baee`): as for nearest. 1080p, ms, NVRTC / cuda-oxide for 1, 3 and 4 channels:
+  0.177 / 0.077, 0.180 / 0.121 and 0.194 / 0.157. Not measured: Jetson Orin and other libraries.
 
 ## `hamming_nearest_two`
 

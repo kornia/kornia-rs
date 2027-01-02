@@ -33,7 +33,7 @@ use kornia_imgproc::{
         CudaColorError,
     },
     flip::{horizontal_flip, vertical_flip},
-    interpolation::InterpolationMode,
+    interpolation::InterpolationMode::{self, Bilinear, Nearest},
     warp::{get_rotation_matrix2d, warp_affine_u8, warp_perspective_u8},
 };
 use kornia_oxide_kernels::ENTRIES;
@@ -262,16 +262,17 @@ fn rotate_bilinear<const C: usize>(
     rotate(src, dst, InterpolationMode::Bilinear)
 }
 
-/// `warp_perspective_u8` with nearest sampling: [`rotate`] and a tilt that moves the
-/// divisor by up to a tenth along each axis.
-fn tilt_nearest<const C: usize>(
+/// `warp_perspective_u8`: [`rotate`] and a tilt that moves the divisor by up to a tenth
+/// along each axis.
+fn tilt<const C: usize>(
     src: &Image<u8, C>,
     dst: &mut Image<u8, C>,
+    mode: InterpolationMode,
 ) -> Result<(), ImageError> {
     let (w, h) = (src.width() as f32, src.height() as f32);
     let [a, b, c, d, e, f] = get_rotation_matrix2d((w / 2.0, h / 2.0), 30.0, 1.0);
     let m = [a, b, c, d, e, f, 0.1 / w, 0.1 / h, 1.0];
-    warp_perspective_u8(src, dst, &m, InterpolationMode::Nearest)
+    warp_perspective_u8(src, dst, &m, mode)
 }
 
 /// [`rotate_nearest`] at `size`: `C` bytes written and at most `C` read per pixel.
@@ -295,10 +296,18 @@ const fn warp_bilinear<const C: usize>(op: &'static str, size: (usize, usize)) -
     }
 }
 
-/// [`tilt_nearest`] at `size`, as [`warp_nearest`].
+/// [`tilt`] with nearest sampling at `size`, as [`warp_nearest`].
 const fn perspective_nearest<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     Case {
-        cpu: |size, input| cpu_op::<C, C>(size, input, tilt_nearest),
+        cpu: |size, input| cpu_op::<C, C>(size, input, |s, d| tilt(s, d, Nearest)),
+        ..warp_nearest::<C>(op, size)
+    }
+}
+
+/// [`tilt`] with bilinear sampling at `size`, as [`warp_bilinear`].
+const fn perspective_bilinear<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
+    Case {
+        cpu: |size, input| cpu_op::<C, C>(size, input, |s, d| tilt(s, d, Bilinear)),
         ..warp_nearest::<C>(op, size)
     }
 }
@@ -367,6 +376,12 @@ const CASES: &[Case] = &[
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (320, 240)),
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (1920, 1080)),
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (3840, 2160)),
+    perspective_bilinear::<1>("warp_perspective_u8_bilinear_c1", (1920, 1080)),
+    perspective_bilinear::<1>("warp_perspective_u8_bilinear_c1", (3840, 2160)),
+    perspective_bilinear::<3>("warp_perspective_u8_bilinear_c3", (1920, 1080)),
+    perspective_bilinear::<3>("warp_perspective_u8_bilinear_c3", (3840, 2160)),
+    perspective_bilinear::<4>("warp_perspective_u8_bilinear_c4", (1920, 1080)),
+    perspective_bilinear::<4>("warp_perspective_u8_bilinear_c4", (3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.

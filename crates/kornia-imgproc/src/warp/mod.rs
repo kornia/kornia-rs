@@ -8,6 +8,8 @@ mod span;
 
 #[cfg(test)]
 mod nearest_tests;
+#[cfg(test)]
+mod perspective_tests;
 
 pub use affine::{get_rotation_matrix2d, invert_affine_transform, warp_affine, warp_affine_u8};
 #[cfg(target_arch = "x86_64")]

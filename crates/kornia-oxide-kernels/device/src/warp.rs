@@ -263,7 +263,7 @@ pub unsafe fn warp_perspective_u8_nearest_c4(
     unsafe { warp_nearest::<4>(src, dst, (src_w, src_h), (dst_w, dst_h), map) }
 }
 
-/// Rows of a thread block that [`warp_affine_bilinear`] has room for.
+/// Rows of a thread block that the bilinear kernels have room for.
 const ROWS: usize = 8;
 
 /// `v as i64`, without the range checks the compiler adds: the instruction
@@ -322,6 +322,42 @@ fn taps(q: i64, len: i32) -> (u32, u32, u32) {
     let weight = if i < 0 { 0 } else { weight };
     let i = i.max(0);
     (i as u32, (i + 1).min(len - 1) as u32, weight)
+}
+
+/// The Q10 blend of `warp::common::bilinear_sample_u8`, with the output of [`taps`] per axis.
+///
+/// # Safety
+///
+/// The taps are inside `src`, whose rows have `src_w` pixels of `C` bytes.
+#[inline(always)]
+unsafe fn blend<const C: usize>(
+    src: *const u8,
+    src_w: u32,
+    (x0, x1, fx): (u32, u32, u32),
+    (y0, y1, fy): (u32, u32, u32),
+) -> [u8; C] {
+    let src = src as *const [u8; C];
+    let (row0, row1) = (y0 as usize * src_w as usize, y1 as usize * src_w as usize);
+    let (x0, x1) = (x0 as usize, x1 as usize);
+    // SAFETY: this function's contract.
+    let (p00, p01, p10, p11) = unsafe {
+        (
+            *src.add(row0 + x0),
+            *src.add(row0 + x1),
+            *src.add(row1 + x0),
+            *src.add(row1 + x1),
+        )
+    };
+    let lerp = |a: u32, b: u32, f: u32| a * (1024 - f) + b * f;
+    let mut pixel = [0; C];
+    let mut c = 0;
+    while c < C {
+        let top = lerp(p00[c] as u32, p01[c] as u32, fx);
+        let bottom = lerp(p10[c] as u32, p11[c] as u32, fx);
+        pixel[c] = ((lerp(top, bottom, fy) + (1 << 19)) >> 20) as u8;
+        c += 1;
+    }
+    pixel
 }
 
 /// Write one pixel per thread: the Q10 bilinear sample of
@@ -390,32 +426,11 @@ unsafe fn warp_affine_bilinear<const C: usize>(
     let mut pixel = [0u8; C];
     if x >= lo && x < hi {
         let step = (x - lo) as i64;
-        let (x0, x1, fx) = taps(sx + step * dsx_q as i64, src_w);
-        let (y0, y1, fy) = taps(sy + step * dsy_q as i64, src_h);
-        let src = src as *const [u8; C];
-        let (row0, row1) = (
-            y0 as usize * src_w as u32 as usize,
-            y1 as usize * src_w as u32 as usize,
-        );
-        let (x0, x1) = (x0 as usize, x1 as usize);
+        let x_taps = taps(sx + step * dsx_q as i64, src_w);
+        let y_taps = taps(sy + step * dsy_q as i64, src_h);
         // SAFETY: the taps are inside the source, which has pixels: the span of
         // an empty one is empty.
-        let (p00, p01, p10, p11) = unsafe {
-            (
-                *src.add(row0 + x0),
-                *src.add(row0 + x1),
-                *src.add(row1 + x0),
-                *src.add(row1 + x1),
-            )
-        };
-        let lerp = |a: u32, b: u32, f: u32| a * (1024 - f) + b * f;
-        let mut c = 0;
-        while c < C {
-            let top = lerp(p00[c] as u32, p01[c] as u32, fx);
-            let bottom = lerp(p10[c] as u32, p11[c] as u32, fx);
-            pixel[c] = ((lerp(top, bottom, fy) + (1 << 19)) >> 20) as u8;
-            c += 1;
-        }
+        pixel = unsafe { blend(src, src_w as u32, x_taps, y_taps) };
     }
     // SAFETY: `x < dst_w` and `y < dst_h`, and no other thread has this pixel.
     unsafe { *(dst as *mut [u8; C]).add(y as usize * dst_w as usize + x as usize) = pixel };
@@ -503,4 +518,189 @@ pub unsafe fn warp_affine_u8_bilinear_c4(
     let (m, step) = ([m0, m1, m2, m3, m4, m5], (dsx_q, dsy_q));
     // SAFETY: this kernel's contract.
     unsafe { warp_affine_bilinear::<4>(src, dst, m, step, (src_w, src_h), (dst_w, dst_h)) }
+}
+
+/// `warp::span::constrain_span` with `eps` 0: the columns of `lo..hi` with
+/// `a * x + b >= 0` if `ge`, else those with `a * x + b < 0`.
+#[inline(always)]
+fn constrain_span((lo, hi): (u32, u32), a: f32, b: f32, ge: bool) -> (u32, u32) {
+    if a == 0.0 {
+        let feasible = if ge { b >= 0.0 } else { b < 0.0 };
+        return if feasible { (lo, hi) } else { (0, 0) };
+    }
+    let (k, rising) = (-b / a, a > 0.0);
+    // `ceil(k)` if rising, else `floor(k) + 1`; 0 for a negative one. Both instructions
+    // saturate, and give 0 for NaN as the CPU's casts do.
+    let column = if rising {
+        let t: u32;
+        // SAFETY: register-only arithmetic, no memory or side effects.
+        unsafe {
+            ptx_asm!("cvt.rpi.u32.f32 %0, %1;", out("=r") t, in("f") k, options(register_only))
+        };
+        t
+    } else if k < 0.0 {
+        0
+    } else {
+        truncate(k).saturating_add(1)
+    };
+    if rising == ge {
+        (lo.max(column), hi)
+    } else {
+        (lo, hi.min(column))
+    }
+}
+
+/// Write one pixel per thread: the Q10 bilinear sample of
+/// `warp::perspective::warp_perspective_u8_bilinear`, or zeros outside the source.
+///
+/// Every pixel checks its own coordinate. A row whose divisor keeps its sign also has the
+/// CPU's valid span, which can be narrower; the first thread of each block row derives it.
+///
+/// # Safety
+///
+/// As [`warp_nearest`], with blocks of at most [`ROWS`] rows.
+#[inline(always)]
+unsafe fn warp_perspective_bilinear<const C: usize>(
+    src: *const u8,
+    dst: *mut u8,
+    [m0, m1, m2, m3, m4, m5, m6, m7, m8]: [f32; 9],
+    (src_w, src_h): (i32, i32),
+    (dst_w, dst_h): (u32, u32),
+) {
+    static mut SPAN: SharedArray<[u32; 2], ROWS> = SharedArray::UNINIT;
+
+    let x = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+    let y = thread::blockIdx_y() * thread::blockDim_y() + thread::threadIdx_y();
+    let row = thread::threadIdx_y() as usize;
+    // SAFETY: `row < ROWS`. A raw pointer, because indexing the array adds a check.
+    let slot = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SPAN).add(row) };
+
+    let (src_w, src_h) = (src_w as u32, src_h as u32);
+    // The CPU's f32 expressions, and its limit of 1e-6 below: do not regroup.
+    let yf = y as f32;
+    let (nx0, ny0, w0) = (m1 * yf + m2, m4 * yf + m5, m7 * yf + m8);
+    if thread::threadIdx_x() == 0 && y < dst_h {
+        let w_end = w0 + m6 * (dst_w as f32 - 1.0);
+        let positive = w0 > 1e-6 && w_end > 1e-6;
+        let mut span = (0, dst_w);
+        if positive || (w0 < -1e-6 && w_end < -1e-6) {
+            let s = if positive { 1.0 } else { -1.0 };
+            let (w0, dw) = (s * w0, s * m6);
+            let (w, h) = (src_w as f32, src_h as f32);
+            for (n0, dn, len) in [(s * nx0, s * m0, w), (s * ny0, s * m3, h)] {
+                span = constrain_span(span, dn, n0, true);
+                span = constrain_span(span, dn - len * dw, n0 - len * w0, false);
+            }
+        }
+        // SAFETY: only this thread writes the row's slot, before the barrier.
+        unsafe { *slot = [span.0, span.1] };
+    }
+    thread::sync_threads();
+    if x >= dst_w || y >= dst_h {
+        return;
+    }
+
+    // SAFETY: `y < dst_h`, so the slot was written before the barrier.
+    let [lo, hi] = unsafe { *slot };
+    let xf = x as f32;
+    let inv_w = 1.0 / (w0 + m6 * xf);
+    let (sx, sy) = ((nx0 + m0 * xf) * inv_w, (ny0 + m3 * xf) * inv_w);
+    let (x0, y0) = (truncate(sx), truncate(sy));
+    let mut pixel = [0; C];
+    // A divisor of 0 gives an infinity or a NaN, which both fail a test.
+    if x >= lo && x < hi && sx >= 0.0 && sy >= 0.0 && x0 < src_w && y0 < src_h {
+        let fx = truncate((sx - x0 as f32) * 1024.0);
+        let fy = truncate((sy - y0 as f32) * 1024.0);
+        let x_taps = (x0, (x0 + 1).min(src_w - 1), fx);
+        let y_taps = (y0, (y0 + 1).min(src_h - 1), fy);
+        // SAFETY: both first taps are inside the source, and the second ones are clamped.
+        pixel = unsafe { blend(src, src_w, x_taps, y_taps) };
+    }
+    // SAFETY: `x < dst_w` and `y < dst_h`, and no other thread has this pixel.
+    unsafe { *(dst as *mut [u8; C]).add(y as usize * dst_w as usize + x as usize) = pixel };
+}
+
+/// Bilinear [`warp_perspective_u8_nearest_c1`], with the same arguments.
+///
+/// # Safety
+///
+/// As [`warp_perspective_bilinear`]; `launch_warp_perspective_u8_bilinear_cuda` checks the
+/// sizes, the lengths and the block, and sizes the grid.
+#[kernel]
+pub unsafe fn warp_perspective_u8_bilinear_c1(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let m = [m0, m1, m2, m3, m4, m5, m6, m7, m8];
+    // SAFETY: this kernel's contract.
+    unsafe { warp_perspective_bilinear::<1>(src, dst, m, (src_w, src_h), (dst_w, dst_h)) }
+}
+
+/// As [`warp_perspective_u8_bilinear_c1`], for 3 interleaved channels.
+///
+/// # Safety
+///
+/// As [`warp_perspective_u8_bilinear_c1`], with 3 bytes per pixel.
+#[kernel]
+pub unsafe fn warp_perspective_u8_bilinear_c3(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let m = [m0, m1, m2, m3, m4, m5, m6, m7, m8];
+    // SAFETY: this kernel's contract.
+    unsafe { warp_perspective_bilinear::<3>(src, dst, m, (src_w, src_h), (dst_w, dst_h)) }
+}
+
+/// As [`warp_perspective_u8_bilinear_c1`], for 4 interleaved channels.
+///
+/// # Safety
+///
+/// As [`warp_perspective_u8_bilinear_c1`], with 4 bytes per pixel.
+#[kernel]
+pub unsafe fn warp_perspective_u8_bilinear_c4(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let m = [m0, m1, m2, m3, m4, m5, m6, m7, m8];
+    // SAFETY: this kernel's contract.
+    unsafe { warp_perspective_bilinear::<4>(src, dst, m, (src_w, src_h), (dst_w, dst_h)) }
 }
