@@ -486,7 +486,11 @@ The automated PR validation checks that an issue is linked and that the Self-rev
 
 **Code review:**
 - Copilot reviews the PR against the coding standards and the linked issue. AI review is advisory; it judges the change, not whether AI was used.
-- Code is reviewed by maintainers (code owners in CODEOWNERS), who decide on the quality of the PR. Unless you are a maintainer, please do not post reviews or approvals on other contributors' pull requests; if you found a problem in one, describe it on the linked issue instead.
+- Code is reviewed by maintainers (code owners in CODEOWNERS), who decide on the quality of the PR. Unless you are a maintainer, please do not post reviews or approvals on other contributors' pull requests, except when a core maintainer or their agent asks you by name in a comment on that PR (next point); if you found a problem in one, describe it on the linked issue instead.
+- **Peer review, on request.** When the first review of a `risk:high` PR leaves nothing open, a core maintainer or their agent may tag one or two people, usually an active contributor and a maintainer, for a short second look before the approval. The agent waits about a day for an answer; answering is optional.
+  - Answer in one comment that starts with `Peer review:`: at most 5 points, real bugs only, one line each. If you found nothing, name the functions, invariants or tests you checked.
+  - If you use AI, use a top-tier model at high effort with the `kornia-code-review` skill. Start it yourself, verify each finding, be able to explain it, and end the comment with the line from [AI_POLICY.md](AI_POLICY.md) section 2.
+  - The comment is advice: it carries no approval and blocks nothing, and the author acts on a point only once a maintainer confirms it. A tagged maintainer keeps their normal review rights.
 - The project owners have the final say on whether the PR is accepted or not.
 
 **Note:** Tickets may be closed during cleanup. Feel free to reopen if you plan to finish the work.
