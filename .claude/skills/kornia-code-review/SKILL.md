@@ -97,6 +97,7 @@ review or inline thread:
 - No verdict, no severity that blocks, and no question the author must answer
   (section 6): a maintainer confirms a point before the author acts on it.
 - Your submitter verifies each point before it is posted.
+- **Skill gaps** (section 7) go to your submitter, not in the comment.
 
 All formats (severity and verdict only in the first two):
 
