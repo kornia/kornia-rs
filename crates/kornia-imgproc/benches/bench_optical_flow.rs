@@ -13,7 +13,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kornia_image::{Image, ImageSize};
 use kornia_imgproc::optical_flow_pyr_lk::{
-    build_lk_precomputed, build_lk_pyramid, calc_optical_flow_pyr_lk, calc_optical_flow_pyr_lk_u8,
+    build_lk_precomputed, build_lk_pyramid, calc_optical_flow_pyr_lk,
+    calc_optical_flow_pyr_lk_forward_backward, calc_optical_flow_pyr_lk_u8,
     calc_optical_flow_pyr_lk_with_precomputed, calc_optical_flow_pyr_lk_with_pyramids, BorderMode,
     LkPyramidU8, PyrLKParams, PyrLKPrecomputed,
 };
@@ -231,10 +232,44 @@ fn bench_optical_flow(c: &mut Criterion) {
         let mut prev = build_lk_pyramid(&f1, case.level).expect("f32 prev pyramid");
         prev.compute_gradients().expect("f32 prev gradients");
         let mut spare = build_lk_pyramid(&f2, case.level).expect("f32 spare pyramid");
-        let t_out =
-            calc_optical_flow_pyr_lk_with_pyramids(&prev, &spare, &points, None, &float_params)
-                .expect("f32 tracker LK");
+        spare.compute_gradients().expect("f32 spare gradients");
+        let forward = || {
+            calc_optical_flow_pyr_lk_with_pyramids(
+                &prev,
+                &spare,
+                black_box(&points),
+                None,
+                &float_params,
+            )
+            .expect("f32 tracker LK")
+        };
+        let both = || {
+            calc_optical_flow_pyr_lk_forward_backward(
+                &prev,
+                &spare,
+                black_box(&points),
+                &float_params,
+            )
+            .expect("f32 forward-backward LK")
+        };
+        let t_out = forward();
         check_tracks(case, "f32 tracker", &points, &t_out.next_pts, &t_out.status);
+        let consistent = both()
+            .round_trip_error
+            .iter()
+            .filter(|&&e| e <= 0.1)
+            .count();
+        assert!(
+            consistent * 100 >= 95 * points.len(),
+            "{}: {consistent} consistent tracks",
+            case.name
+        );
+        group.bench_function(BenchmarkId::new("f32_forward", case.name), |b| {
+            b.iter(forward)
+        });
+        group.bench_function(BenchmarkId::new("f32_forward_backward", case.name), |b| {
+            b.iter(both)
+        });
         group.bench_function(BenchmarkId::new("f32_tracker_frame", case.name), |b| {
             b.iter(|| {
                 spare.rebuild(&f2, case.level).expect("f32 rebuild");
