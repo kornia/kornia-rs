@@ -14,6 +14,7 @@ pub use affine::{get_rotation_matrix2d, invert_affine_transform, warp_affine, wa
 pub(crate) use common::bilinear_sample_u8_valid_c3_avx2;
 pub(crate) use common::{
     bilinear_sample_u8_valid, bilinear_sample_u8_valid_unchecked, is_packed, nearest_sample_u8,
+    round_to_index,
 };
 #[cfg(feature = "cuda")]
 pub(crate) use perspective::invert_homography;
