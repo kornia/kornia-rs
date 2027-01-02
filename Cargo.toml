@@ -101,6 +101,7 @@ reqwest = { version = "0.13", default-features = false, features = [
   "native-tls"
 ] }
 rerun = "0.47"
+ron = "0.12"
 rustc-hash = "2"
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
