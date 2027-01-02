@@ -1,0 +1,1 @@
+`warp::warp_perspective_u8` with bilinear sampling now runs a cuda-oxide kernel for device images with 1, 3 or 4 channels, with the same bytes as the CPU path. At 4K on an RTX 4050 Laptop it takes 0.44, 0.77 and 0.87 times as long as the NVRTC kernel, which stays as the fallback and for other channel counts.

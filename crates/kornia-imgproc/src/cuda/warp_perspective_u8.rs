@@ -23,15 +23,18 @@
 //!
 //! The launcher takes the ALREADY-INVERTED homography: the adapter inverts
 //! with the same `inverse_perspective_matrix` the CPU path calls.
+//!
+//! As for [`super::warp_affine_u8`], the kernels for 1, 3 and 4 channels are
+//! written in Rust, and the NVRTC kernel below is their fallback.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use kornia_oxide_kernels as oxide;
 use kornia_tensor::CudaKernel;
 
 use super::resize::CudaResizeError as CudaWarpU8Error;
-use super::{make_config, try_compile_with_l1};
+use super::{make_config, warp_affine_u8::nvrtc_kernel};
 
 fn perspective_u8_src(channels: usize) -> String {
     format!(
@@ -47,6 +50,7 @@ __device__ __forceinline__ void constrain_span(
         return;
     }}
     float k = -b / a;
+    if (k != k) k = 0.0f; // as the CPU's cast of NaN
     if (ge) {{
         if (a > 0.0f) {{ long long v = (long long)ceilf(k);      if (v > *lo) *lo = v; }}
         else          {{ long long v = (long long)floorf(k) + 1; if (v < *hi) *hi = v; }}
@@ -172,9 +176,17 @@ extern "C" __global__ void warp_perspective_u8_bilinear_c{channels}(
     )
 }
 
-/// Keyed by `(device ordinal, channels)`: a kernel runs only in the context that loaded it.
-type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
-static PERSPECTIVE_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
+/// The cuda-oxide kernel for `channels`, or `None` if there is none or it does not load.
+fn oxide_kernel(stream: &Arc<CudaStream>, channels: u32) -> Option<&'static CudaKernel> {
+    let entry = match channels {
+        1 => oxide::entry::WARP_PERSPECTIVE_U8_BILINEAR_C1,
+        3 => oxide::entry::WARP_PERSPECTIVE_U8_BILINEAR_C3,
+        4 => oxide::entry::WARP_PERSPECTIVE_U8_BILINEAR_C4,
+        _ => return None,
+    };
+    // The loader caches a permanent failure, so after one this is a lookup.
+    oxide::__private::kernel(stream, entry).ok()
+}
 
 /// Launch the u8 bilinear warp-perspective kernel.
 ///
@@ -195,11 +207,39 @@ pub fn launch_warp_perspective_u8_bilinear_cuda(
     channels: u32,
     block_dim: Option<(u32, u32)>,
 ) -> Result<(), CudaWarpU8Error> {
+    let oxide = || oxide_kernel(stream, channels);
+    let (src_size, dst_size) = ((src_width, src_height), (dst_width, dst_height));
+    launch(
+        ctx, stream, src, dst, m_inv, src_size, dst_size, channels, block_dim, oxide,
+    )
+}
+
+/// [`launch_warp_perspective_u8_bilinear_cuda`] with the kernel from `oxide`, or NVRTC's for
+/// `None`. Loading binds the module to the context, so `oxide` is called after the checks.
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    src: &CudaSlice<u8>,
+    dst: &mut CudaSlice<u8>,
+    m_inv: &[f32; 9],
+    (src_width, src_height): (u32, u32),
+    (dst_width, dst_height): (u32, u32),
+    channels: u32,
+    block_dim: Option<(u32, u32)>,
+    oxide: impl FnOnce() -> Option<&'static CudaKernel>,
+) -> Result<(), CudaWarpU8Error> {
     super::check_geometry(src_width, src_height, dst_width, dst_height, block_dim)
         .map_err(CudaWarpU8Error::Cuda)?;
     if block_dim.is_some_and(|(_, bh)| bh > 8) {
         return Err(CudaWarpU8Error::Cuda(
             "warp_perspective_u8: block_dim.1 must be <= 8 (row-prologue smem)".into(),
+        ));
+    }
+    // The kernels take these as i32.
+    if src_width.max(src_height) > i32::MAX as u32 {
+        return Err(CudaWarpU8Error::Cuda(
+            "warp_perspective_u8: source sides must be <= i32::MAX".into(),
         ));
     }
     let need = (dst_width as usize) * (dst_height as usize) * (channels as usize);
@@ -219,27 +259,13 @@ pub fn launch_warp_perspective_u8_bilinear_cuda(
         });
     }
 
-    // Per-C specialized kernel (scoped-guard cache lookup).
-    let cache = PERSPECTIVE_U8_KERNELS.get_or_init(Default::default);
-    let key = (ctx.ordinal(), channels);
-    let cached = cache
-        .lock()
-        .expect("warp kernel cache poisoned")
-        .get(&key)
-        .cloned();
-    let kernel = if let Some(hit) = cached {
-        hit
-    } else {
-        let src_code = perspective_u8_src(channels as usize);
-        let name = format!("warp_perspective_u8_bilinear_c{channels}");
-        let built =
-            Arc::new(try_compile_with_l1(ctx, &src_code, &name).map_err(CudaWarpU8Error::Cuda)?);
-        cache
-            .lock()
-            .expect("warp kernel cache poisoned")
-            .entry(key)
-            .or_insert(built)
-            .clone()
+    let nvrtc;
+    let kernel = match oxide() {
+        Some(kernel) => kernel,
+        None => {
+            nvrtc = nvrtc_kernel(ctx, "perspective", perspective_u8_src, channels)?;
+            &*nvrtc
+        }
     };
 
     let (src_w_i, src_h_i) = (src_width as i32, src_height as i32);
@@ -268,3 +294,6 @@ pub fn launch_warp_perspective_u8_bilinear_cuda(
         )
         .map_err(|e| CudaWarpU8Error::Cuda(e.to_string()))
 }
+
+#[cfg(test)]
+mod tests;

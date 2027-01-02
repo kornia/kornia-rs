@@ -167,15 +167,20 @@ extern "C" __global__ void warp_affine_u8_bilinear_c{channels}(
     )
 }
 
-/// Keyed by `(device ordinal, channels)`: a kernel runs only in the context that loaded it.
-type PerCKernelCache = Mutex<HashMap<(usize, u32), Arc<CudaKernel>>>;
-static AFFINE_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
+/// Keyed by `(device ordinal, warp, channels)`: a kernel runs only in the context that loaded it.
+type PerCKernelCache = Mutex<HashMap<(usize, &'static str, u32), Arc<CudaKernel>>>;
+static BILINEAR_U8_KERNELS: OnceLock<PerCKernelCache> = OnceLock::new();
 
-/// The NVRTC kernel for `channels`, compiled on first use.
-fn nvrtc_kernel(ctx: &Arc<CudaContext>, channels: u32) -> Result<Arc<CudaKernel>, CudaWarpU8Error> {
+/// The NVRTC kernel of `warp` for `channels`, compiled from `source(channels)` on first use.
+pub(super) fn nvrtc_kernel(
+    ctx: &Arc<CudaContext>,
+    warp: &'static str,
+    source: fn(usize) -> String,
+    channels: u32,
+) -> Result<Arc<CudaKernel>, CudaWarpU8Error> {
     // Per-C specialized kernel (scoped-guard cache lookup).
-    let cache = AFFINE_U8_KERNELS.get_or_init(Default::default);
-    let key = (ctx.ordinal(), channels);
+    let cache = BILINEAR_U8_KERNELS.get_or_init(Default::default);
+    let key = (ctx.ordinal(), warp, channels);
     let cached = cache
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -184,8 +189,8 @@ fn nvrtc_kernel(ctx: &Arc<CudaContext>, channels: u32) -> Result<Arc<CudaKernel>
     if let Some(hit) = cached {
         return Ok(hit);
     }
-    let src_code = affine_u8_src(channels as usize);
-    let name = format!("warp_affine_u8_bilinear_c{channels}");
+    let src_code = source(channels as usize);
+    let name = format!("warp_{warp}_u8_bilinear_c{channels}");
     let built =
         Arc::new(try_compile_with_l1(ctx, &src_code, &name).map_err(CudaWarpU8Error::Cuda)?);
     Ok(cache
@@ -284,7 +289,7 @@ fn launch(
     let kernel = match oxide() {
         Some(kernel) => kernel,
         None => {
-            nvrtc = nvrtc_kernel(ctx, channels)?;
+            nvrtc = nvrtc_kernel(ctx, "affine", affine_u8_src, channels)?;
             &*nvrtc
         }
     };
