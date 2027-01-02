@@ -34,7 +34,7 @@ use crate::pnp::PnPError;
 use crate::pose::{quadratic_roots, Pose3d, ROOT_EPS};
 use crate::ransac::{run, Estimator, RansacConfig, ThresholdConsensus};
 use kornia_algebra::{Mat3F64, Vec3F64, SO3F64};
-use nalgebra::{SMatrix, SVector, SymmetricEigen};
+use nalgebra::{Matrix3, SMatrix, SVector, SymmetricEigen, Vector3};
 use std::ops::{Add, Mul, Sub};
 
 /// Solutions of the three quadrics at most (Bézout).
@@ -520,18 +520,21 @@ const DLT_MIN_MATCHES: usize = 6;
 /// Unknowns of the stacked system: the translation (3), the homogenizing
 /// scale (1) and the 9 entries of the rotation, row by row.
 const DLT_UNKNOWNS: usize = 13;
-/// Largest part of the scale column, after the translation is eliminated,
-/// relative to its squared norm, at which the rays count as central. That
-/// ratio is the squared sine of the column's angle to the translation
-/// columns; for lines through one point it is at most 2e-15 (rounding),
-/// measured with one origin and with origins slid up to 3 spreads along the
-/// rays.
-const DLT_CENTRAL_REL_TOL: f64 = 1e-12;
+/// Sum of squared distances from the ray lines to their nearest common point,
+/// relative to the sum of squared distances of the given origins from that
+/// point, at or below which the rays count as central. A line is only known
+/// to about `ε` times the distance of its origin, so lines through one point
+/// give at most 1.2e-32 (measured with one origin, origins jittered by
+/// 1e-15, and origins slid up to 3e9 spreads back along the rays); a rig
+/// counted central by this lies within about 3e-15 of its origins' distance
+/// of one point, so the pose moves by about that much.
+const DLT_CENTRAL_REL_TOL: f64 = 1e-29;
 /// Mean squared distance from the ray lines to their nearest common point, in
 /// units of the world points' squared spread, at which the rays count as
-/// central. Origins that differ by rounding alone give at most 1e-31;
-/// treating lines within 1e-10 spreads of one point as central moves the
-/// pose by about that much.
+/// central. It covers origins that coincide up to rounding, which leave the
+/// relative test above nothing to compare with: they give at most 1e-31, and
+/// the three-camera rigs of the tests at least 1e-5. Treating lines within
+/// 1e-10 spreads of one point as central moves the pose by about that much.
 const DLT_CENTRAL_ABS_TOL: f64 = 1e-20;
 /// Smallest ratio of the second-smallest to the largest eigenvalue of the
 /// rotation system for its null direction to count as one. Coplanar or
@@ -553,7 +556,11 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// In `(A, u, κ) = κ (R, t, 1)` the constraints are homogeneous,
 /// `d × (A X + u − κ o) = 0`, and the rows of every ray stack into one
 /// system in 13 unknowns. The world points are centred and scaled to unit RMS
-/// spread, and the ray origins centred on their mean and scaled alike.
+/// spread. The solve's rig frame is centred on the point nearest to every ray
+/// line in least squares and scaled alike, and each ray origin is replaced by
+/// the foot of the perpendicular from that point, so the solve sees only the
+/// lines: where the origins sit along them changes the pose by rounding
+/// alone.
 /// Least squares eliminates `u` and `κ`, which leaves a 9×9 symmetric system
 /// in `A`; its eigenvector of smallest eigenvalue (the smallest right singular
 /// vector of the rows with `u` and `κ` projected out) is `A` up to scale.
@@ -578,8 +585,8 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 /// gives the scale, and with `κ` dropped the system is the central DLT, whose
 /// rotation system has a one-dimensional null space for six or more rays on
 /// points that are not coplanar. `κ` is dropped when the lines pass within
-/// 1e-10 spreads of one point, or through one point up to rounding relative
-/// to the spread of the origins.
+/// 1e-10 spreads of one point, or through one point up to the rounding of
+/// lines given by origins that far from it.
 ///
 /// # Arguments
 ///
@@ -603,7 +610,8 @@ const DLT_MAX_EIGEN_ITERATIONS: usize = 1000;
 ///   collinear or coplanar world points, all rays parallel);
 /// - the pose is not finite;
 /// - the pose, which fits lines, puts half of the points or more behind their
-///   rays.
+///   rays. This reads the rays, so moving an origin past its point along the
+///   line can change it.
 ///
 /// # Errors
 ///
@@ -642,15 +650,32 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     if !usable(size) || matches.iter().any(|m| !usable(m.ray.direction.length())) {
         return None;
     }
+    // The point nearest to every line in least squares, from Σ Q (c − ō) = Σ Q (o − ō)
+    // with Q = I − d dᵀ: it depends on the lines only, not on where the origins sit
+    // along them. Σ Q is positive definite unless every ray is parallel.
+    let (mut lines_sum, mut moments_sum) = (Matrix3::<f64>::zeros(), Vector3::<f64>::zeros());
+    for m in matches {
+        let d = Vector3::from(m.ray.direction.normalize());
+        let across = Matrix3::identity() - d * d.transpose();
+        lines_sum += across;
+        moments_sum += across * Vector3::from(m.ray.origin - origin_centre);
+    }
+    let line_centre = origin_centre + Vec3F64::from(lines_sum.cholesky()?.solve(&moments_sum));
 
-    // Each ray adds the rows of [d]ₓ [I | −o | I ⊗ Xᵀ] over y = [u, κ, A by rows].
+    // Each ray adds the rows of [d]ₓ [I | −o | I ⊗ Xᵀ] over y = [u, κ, A by rows],
+    // with o its line's offset from the line centre (the foot of the perpendicular).
     let mut normal = SMatrix::<f64, DLT_UNKNOWNS, DLT_UNKNOWNS>::zeros();
     let mut row = SVector::<f64, DLT_UNKNOWNS>::zeros();
+    // The given origins' squared distances from the line centre, in spreads².
+    let mut origin_reach = 0.0;
     for m in matches {
         let x = ((m.point_world - centre) / size).to_array();
-        let o = (m.ray.origin - origin_centre) / size;
+        let d = m.ray.direction.normalize();
+        let from_centre = (m.ray.origin - line_centre) / size;
+        origin_reach += from_centre.dot(from_centre);
+        let o = from_centre - d * d.dot(from_centre);
         // The columns of [d]ₓᵀ are the rows of [d]ₓ.
-        let skew_rows = SO3F64::hat(m.ray.direction.normalize()).transpose();
+        let skew_rows = SO3F64::hat(d).transpose();
         for s in [skew_rows.x_axis(), skew_rows.y_axis(), skew_rows.z_axis()] {
             let s_entries = s.to_array();
             row.fixed_rows_mut::<3>(0).copy_from_slice(&s_entries);
@@ -675,7 +700,7 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
     // Σ |d × (o − v)|² at the point v nearest to every line: zero for central rays.
     let central_residual = reduced[(0, 0)];
     let mut rotation_system = reduced.fixed_view::<9, 9>(1, 1).into_owned();
-    if central_residual > DLT_CENTRAL_REL_TOL * normal[(3, 3)]
+    if central_residual > DLT_CENTRAL_REL_TOL * origin_reach
         && central_residual > DLT_CENTRAL_ABS_TOL * count
     {
         let scale_column = reduced.fixed_view::<9, 1>(1, 0);
@@ -711,8 +736,8 @@ pub fn generalized_dlt(matches: &[RayMatch]) -> Option<Pose3d> {
         .fixed_rows_mut::<9>(1)
         .copy_from_slice(&rotation.transpose().to_cols_array());
     let u = -translation_solve.solve(&(coupling * known));
-    // P − ō = s (R (X − c)/s + t')  ⇒  t = s t' + ō − R c.
-    let translation = Vec3F64::new(u[0], u[1], u[2]) * size + origin_centre - rotation * centre;
+    // P − c_lines = s (R (X − c)/s + t')  ⇒  t = s t' + c_lines − R c.
+    let translation = Vec3F64::new(u[0], u[1], u[2]) * size + line_centre - rotation * centre;
     if !(rotation.is_finite() && translation.to_array().iter().all(|v| v.is_finite())) {
         return None;
     }
