@@ -13,6 +13,23 @@ fn sz(width: usize, height: usize) -> ImageSize {
     ImageSize { width, height }
 }
 
+/// `v.round()` (half away from zero) without `f32::round`, the reference for
+/// the nearest rule. Without SSE4.1 `f32::round` is a `roundf` libm call, and
+/// the one linked for x86_64-pc-windows-gnu returns 1.0 for `0.499_999_97`
+/// (#1969). In f64 the truncation and the fractional part are exact for every
+/// `f32` below 2^23; at or above it, and for NaN and infinities, `v` is its own
+/// rounding. Equal to `f32::round` bit for bit on every non-NaN `f32` on
+/// Linux.
+fn round_half_away(v: f32) -> f32 {
+    if v.is_nan() || v.abs() >= 8_388_608.0 {
+        return v;
+    }
+    let a = (v as f64).abs();
+    let t = a as i64 as f64;
+    let r = if a - t >= 0.5 { t + 1.0 } else { t };
+    (r as f32).copysign(v)
+}
+
 /// Small seeded LCG, so the sweeps are reproducible without a dependency.
 struct Lcg(u64);
 
@@ -94,8 +111,8 @@ fn affine_nearest_reference(src: &Image<u8, 1>, m: &[f32; 6], size: ImageSize) -
         let (sx0, sy0) = (mi[1] * y as f32 + mi[2], mi[4] * y as f32 + mi[5]);
         for x in 0..size.width {
             if valid(mi[0], sx0, x, w) && valid(mi[3], sy0, x, h) {
-                let sx = (mi[0] * x as f32 + sx0).round().clamp(0.0, w - 1.0) as usize;
-                let sy = (mi[3] * x as f32 + sy0).round().clamp(0.0, h - 1.0) as usize;
+                let sx = round_half_away(mi[0] * x as f32 + sx0).clamp(0.0, w - 1.0) as usize;
+                let sy = round_half_away(mi[3] * x as f32 + sy0).clamp(0.0, h - 1.0) as usize;
                 out[y * size.width + x] = src.as_slice()[sy * src.cols() + sx];
             }
         }
@@ -305,8 +322,9 @@ fn warp_u8_nearest_non_finite_matrices() -> Result<(), ImageError> {
     Ok(())
 }
 
-/// `round_to_index` equals `round().clamp(..)` for ties, values one ulp either
-/// side of them, negatives, NaN, infinities and values past the edge.
+/// `round_to_index` equals `round().clamp(..)` ([`round_half_away`]) for
+/// ties, values one ulp either side of them, negatives, NaN, infinities and
+/// values past the edge.
 #[test]
 fn round_to_index_matches_round_and_clamp() {
     for len in [1usize, 2, 37] {
@@ -329,7 +347,7 @@ fn round_to_index_matches_round_and_clamp() {
             values.extend([v, v.next_up(), v.next_down()]);
         }
         for v in values {
-            let expected = v.round().clamp(0.0, len as f32 - 1.0) as usize;
+            let expected = round_half_away(v).clamp(0.0, len as f32 - 1.0) as usize;
             assert_eq!(round_to_index(v, len), expected, "v = {v:e}, len = {len}");
         }
     }
