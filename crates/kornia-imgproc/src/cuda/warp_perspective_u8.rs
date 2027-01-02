@@ -144,7 +144,7 @@ extern "C" __global__ void warp_perspective_u8_bilinear_c{channels}(
     // Bounds-checked Q10 sampler — mirror of warp::common::bilinear_sample_u8.
     int xi = (int)floorf(xf);
     int yi = (int)floorf(yf);
-    if (xi < 0 || xi >= src_w || yi < 0 || yi >= src_h) {{
+    if (!(xf >= 0.0f && yf >= 0.0f) || xi >= src_w || yi >= src_h) {{
         #pragma unroll
     for (unsigned int ch = 0; ch < C; ++ch) dst[d + ch] = 0;
         return;

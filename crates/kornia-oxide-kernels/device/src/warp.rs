@@ -620,8 +620,7 @@ unsafe fn warp_perspective_bilinear<const C: usize>(
     unsafe { *(dst as *mut [u8; C]).add(y as usize * dst_w as usize + x as usize) = pixel };
 }
 
-/// Perspective warp of a 1-channel u8 image with bilinear sampling. The arguments are those
-/// of [`warp_perspective_u8_nearest_c1`].
+/// Bilinear [`warp_perspective_u8_nearest_c1`], with the same arguments.
 ///
 /// # Safety
 ///

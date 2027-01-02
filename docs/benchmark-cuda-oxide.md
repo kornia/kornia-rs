@@ -25,7 +25,7 @@ One row per kernel (and arch), plus a short section. Method:
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.504, 0.649, 0.785 | not recorded | 0.99, 0.99, 1.02 median (unlocked) |
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 3.289, 3.988, 4.773 | not recorded | 0.98, 0.99, 1.00 min (unlocked) |
 | `warp_perspective_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.114, 0.436, 0.517 | 23.9-25.8, 29.6-31.0, 24.6-26.8 (2 threads) | 0.98, 1.00, 1.00 median (unlocked) |
-| `warp_perspective_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.309, 0.561, 0.711 | 17.3-18.5, 23.5-24.9, 33.7-34.5 (2 threads) | 0.44, 0.77, 0.87 median (unlocked) |
+| `warp_perspective_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.309, 0.561, 0.711 | 15.8-17.5, 22.6-24.3, 33.1-33.7 (2 threads) | 0.44, 0.77, 0.87 median (unlocked) |
 | `hamming_nearest_two` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.478 (4096 x 4096 descriptors, whole call) | 9.59 (the same, 4 threads) | new op, no kernel on main |
 
 ## System

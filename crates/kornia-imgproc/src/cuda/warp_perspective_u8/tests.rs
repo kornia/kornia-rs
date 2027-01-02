@@ -49,12 +49,21 @@ fn check_bit_exact<const C: usize>(build: Build) {
         for scale in SCALES {
             check((16, 8), (24, 8), LEFT_OUT.map(|v| scale * v));
         }
-        // A row that enters the source at column 8, with a slope of 2^-43.
-        let (slope, shift) = (-1.0 / (1u64 << 43) as f32, 1.0 / (1u64 << 40) as f32);
+        // A row that enters the source at column 8 and one that leaves it there, with a
+        // slope of 2^-43.
+        for side in [1.0, -1.0] {
+            let (slope, shift) = (-side / (1u64 << 43) as f32, side / (1u64 << 40) as f32);
+            check(
+                (40, 30),
+                (50, 45),
+                [1.0, 0.0, 0.0, slope, 1.0, shift, 0.0, 0.0, 1.0],
+            );
+        }
+        // Coordinates that are not numbers: infinity times 0.
         check(
-            (40, 30),
-            (50, 45),
-            [1.0, 0.0, 0.0, slope, 1.0, shift, 0.0, 0.0, 1.0],
+            (16, 12),
+            (20, 14),
+            [1e-38, 3e19, 0.0, 0.0, 1e19, 0.0, 1e-39, 0.0, 1e-19],
         );
         // The bounds overflow to a quotient that is not a number, falling then rising.
         for (tilt, w) in [(-1.0, 1e-37), (0.05, 5e-39)] {
