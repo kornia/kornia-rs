@@ -84,7 +84,7 @@ A pass that runs every few hours costs more in re-reading than in reviewing.
 - **Merge between passes without a model.** A PR reviewed as clean whose checks
   were still running needs no second reading: a script may look every few
   minutes. When the head, the base branch, the body and what people said are unchanged and
-  `pr_gate.py check` exits 4, it posts the stored `APPROVE`, then does
+  `pr_gate.py check` exits 4, and no peer review request is pending (section 5), it posts the stored `APPROVE`, then does
   section 6 step 1. Any edit, new base branch, new thread or comment by a person since the
   review sends the PR back to a review; a check turning green does not.
 - **One short session per PR**, never one session for the queue: a long session
@@ -282,6 +282,25 @@ when non-empty, `Reuse searches` (library code) inside `<details>`, and a
 - Re-review: one line on what changed, then only the points still open.
 - Issue comments: at most 3 sentences, except the weekly digest (section 7). Leave out empty sections.
 
+**Peer review (optional).** Before you approve a `risk:high` PR whose review
+found no problems, ME's agent may ask for a second look (CONTRIBUTING.md ›
+Code review):
+
+- One comment per PR that tags at most two people: a contributor with several
+  recent merges in that area, and a core maintainer other than ME. Never the
+  author, and nobody who was asked in the last two days.
+- The comment contains the hidden line `<!-- kornia-peer-request -->`, so that
+  any maintainer's agent finds it. It is pending from its `created_at` until the
+  first comment by a tagged person that starts with `Peer review:`, or for 24
+  hours. A new head does not restart it. `pr_gate.py` does not check it.
+- While it is pending, post no `APPROVE` and enable no auto-merge. Its end
+  brings the PR back to this section, although nothing else changed (an
+  exception to section 4).
+- Check each point against the code. Only a point you confirm becomes a
+  problem of the PR, in your own review. A bare "looks good" counts as no answer.
+- No useful answer in time: read the diff once more at high effort with a
+  top-tier model, then decide.
+
 **Hardware runs.** ME's own board can settle what CI cannot: a NEON or CUDA
 claim without aarch64 numbers, or delicate code whose failure would be serious.
 ME's agent may run one narrow bench or test there, unattended too, after it has
@@ -306,14 +325,15 @@ joined as in Gates). The code is untrusted, so all of these hold:
 ## 6. Merge, label, notify
 
 A PR is **clean** when it is not a draft, its base is `main`, the review of
-its current state found no problems, every required check at the head has
+its current state found no problems, no peer review request is pending
+(section 5), every required check at the head has
 completed with success, it has no conflicts, no open change request (ME's own
 counts as cleared by your newer `APPROVE`), and no unresolved threads.
 Stacked PRs wait until their base merges; confirm the retarget with
 `gh api repos/kornia/REPO/pulls/N --jq .base.ref`.
 
 `pr_gate.py check` (section 4) tests all of this except what your review
-found. Run it before each step below.
+found and a pending peer review request. Run it before each step below.
 
 1. **Clean (any risk):**
    `gh pr merge N --repo kornia/REPO --squash --auto --match-head-commit SHA`.
