@@ -859,7 +859,11 @@ pub struct TwoViewResult {
     /// Unit-norm translation direction in camera-2 coordinates, in the same
     /// convention as [`Self::rotation`]. Monocular scale is unobservable.
     pub translation: Vec3F64,
-    /// Triangulated 3D points for inliers.
+    /// Inliers triangulated with [`Self::rotation`] and [`Self::translation`],
+    /// in camera-1 coordinates. Only points in front of both cameras with
+    /// enough parallax are kept. If the refined pose keeps fewer than
+    /// [`TriangulationConfig::min_cheirality_count`] (at least one), the result
+    /// holds the cheirality vote's pose and its points instead.
     pub points3d: Vec<Vec3F64>,
     /// Index into the input `x1`/`x2` arrays for each point in `points3d`.
     pub inlier_indices: Vec<usize>,
@@ -986,7 +990,11 @@ impl TwoViewEstimator {
     ///    `triangulate_inliers` pass (4×4 SVD per point). Cheap counts also
     ///    drive the ambiguity-ratio guard so the test stays in one unit.
     /// 6. **Pose refinement** through the registered [`PoseRefiner`]
-    ///    ([`LmRefiner`] by default; [`NoopRefiner`] to skip).
+    ///    ([`LmRefiner`] by default; [`NoopRefiner`] to skip). The inliers are
+    ///    triangulated with the refined pose, so `points3d` belongs to the
+    ///    returned pose; if the refined pose keeps fewer points than
+    ///    `min_cheirality_count` (at least one), the vote's pose and its points
+    ///    are returned instead.
     ///
     /// # Arguments
     ///
@@ -1368,13 +1376,22 @@ impl TwoViewEstimator {
         self.refiner.refine(r, t, &ctx)
     }
 
-    /// The result for one of `candidate`'s poses: the inliers triangulated with
-    /// `pose`, and `refined`.
+    /// The result for one of `candidate`'s poses: `refined`, with the inliers
+    /// triangulated with it.
+    ///
+    /// If `refined` puts fewer inliers in front of both cameras with enough
+    /// parallax than the vote's `min_cheirality_count` (at least one), the
+    /// result keeps `pose`, the cheirality vote's pose, and the points
+    /// triangulated with it, if those are more. Either way the returned points
+    /// belong to the returned pose.
+    ///
+    /// The choice between tied homography poses in `compare_poses` is made on
+    /// their refined poses, before this fallback.
     fn finish(
         &self,
         views: &Views<'_>,
         candidate: &Candidate,
-        (r, t): Pose,
+        pose: Pose,
         refined: Pose,
     ) -> TwoViewResult {
         let tri_params = TriangulateParams {
@@ -1382,12 +1399,26 @@ impl TwoViewEstimator {
             k2_inv: views.k2_inv,
             config: &self.triangulation,
         };
-        let (_full_count, points3d, inlier_indices) =
-            triangulate_inliers(views.x1, views.x2, &candidate.inliers, &r, &t, &tri_params);
+        let triangulate = |(r, t): &Pose| {
+            let (_count, points3d, inlier_indices) =
+                triangulate_inliers(views.x1, views.x2, &candidate.inliers, r, t, &tri_params);
+            (points3d, inlier_indices)
+        };
+        let (mut points3d, mut inlier_indices) = triangulate(&refined);
+        let mut chosen = refined;
+        // The vote accepts no pose with fewer points than this, so the result
+        // keeps none either.
+        let min_points = self.triangulation.min_cheirality_count.max(1);
+        if points3d.len() < min_points {
+            let (vote_points, vote_indices) = triangulate(&pose);
+            if vote_points.len() > points3d.len() {
+                (points3d, inlier_indices, chosen) = (vote_points, vote_indices, pose);
+            }
+        }
         TwoViewResult {
             model: candidate.model,
-            rotation: refined.0,
-            translation: refined.1,
+            rotation: chosen.0,
+            translation: chosen.1,
             points3d,
             inlier_indices,
             inliers: candidate.inliers.clone(),
