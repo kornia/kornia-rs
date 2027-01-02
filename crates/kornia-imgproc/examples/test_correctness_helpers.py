@@ -3,13 +3,92 @@
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from correctness_helpers import ramp, report
+from correctness_helpers import check_bins, ramp, report
 
 
 class CorrectnessHelpersTest(unittest.TestCase):
+    def make_script(self, directory: str, name: str, body: str) -> str:
+        path = Path(directory) / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_check_bins_reports_missing_binary(self):
+        output = StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output):
+            missing = str(Path(directory) / "missing-dump")
+            result = check_bins([missing], "cargo build --example dump")
+
+        self.assertFalse(result)
+        self.assertIn("Binary not found", output.getvalue())
+        self.assertIn("cargo build --example dump", output.getvalue())
+
+    def test_check_bins_reports_startup_failure_with_stderr_tail(self):
+        output = StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output):
+            binary = self.make_script(
+                directory,
+                "broken-dump",
+                "printf 'startup detail %s\\n' 1 2 3 4 5 6 >&2\n"
+                "echo 'error while loading shared libraries: libnvrtc.so' >&2\n"
+                "exit 127",
+            )
+            result = check_bins([binary], "cargo build --example dump")
+
+        self.assertFalse(result)
+        self.assertEqual(
+            output.getvalue().splitlines(),
+            [
+                f"Binary found, but cannot start: {binary}",
+                "startup detail 3",
+                "startup detail 4",
+                "startup detail 5",
+                "startup detail 6",
+                "error while loading shared libraries: libnvrtc.so",
+            ],
+        )
+
+    def test_check_bins_reports_non_executable_binary(self):
+        output = StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output):
+            binary = Path(directory) / "non-executable-dump"
+            binary.write_text("#!/bin/sh\necho 'Usage: should not run' >&2\n")
+            result = check_bins([str(binary)], "cargo build --example dump")
+
+        self.assertFalse(result)
+        self.assertIn("Binary found, but cannot start", output.getvalue())
+
+    def test_check_bins_reports_missing_interpreter(self):
+        output = StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output):
+            interpreter = Path(directory) / "missing-interpreter"
+            binary = Path(directory) / "dump-with-missing-interpreter"
+            binary.write_text(f"#!{interpreter}\n")
+            binary.chmod(0o755)
+            result = check_bins([str(binary)], "cargo build --example dump")
+
+        self.assertFalse(result)
+        self.assertIn("Binary found, but cannot start", output.getvalue())
+        self.assertNotIn("Binary not found", output.getvalue())
+
+    def test_check_bins_accepts_healthy_binary(self):
+        output = StringIO()
+        with TemporaryDirectory() as directory, redirect_stdout(output):
+            binary = self.make_script(
+                directory,
+                "healthy-dump",
+                'test "$1" = --help && echo "Usage: healthy-dump [options]" >&2\nexit 1',
+            )
+            result = check_bins([binary], "cargo build --example dump")
+
+        self.assertTrue(result)
+        self.assertEqual(output.getvalue(), "")
+
     def test_ramp_is_repeatable_float32(self):
         expected = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float32)
         first = ramp(5)

@@ -48,7 +48,7 @@ import sys
 
 import numpy as np
 
-from correctness_helpers import ramp, report
+from correctness_helpers import check_bins, ramp, report
 
 try:
     import vpi  # noqa: F401 — just test availability
@@ -299,23 +299,6 @@ def check_warp_perspective(all_ok: bool) -> bool:
 # Main
 # ---------------------------------------------------------------------------
 
-def check_bins() -> bool:
-    ok = True
-    for path in (RESIZE_BIN, WARP_AFF_BIN, WARP_PER_BIN):
-        try:
-            subprocess.run([path, "--help"], capture_output=True)
-        except FileNotFoundError:
-            print(f"Binary not found: {path}")
-            print(
-                "Build with: cargo build --features cuda --release "
-                "--example dump_cuda_resize "
-                "--example dump_cuda_warp_affine "
-                "--example dump_cuda_warp_perspective"
-            )
-            ok = False
-    return ok
-
-
 if __name__ == "__main__":
     if not HAS_VPI:
         print(
@@ -327,7 +310,13 @@ if __name__ == "__main__":
         )
         sys.exit(0)
 
-    if not check_bins():
+    if not check_bins(
+        [RESIZE_BIN, WARP_AFF_BIN, WARP_PER_BIN],
+        "cargo build --features cuda --release "
+        "--example dump_cuda_resize "
+        "--example dump_cuda_warp_affine "
+        "--example dump_cuda_warp_perspective",
+    ):
         sys.exit(1)
 
     load_vpi_interps()
