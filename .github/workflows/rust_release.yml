@@ -40,7 +40,7 @@ jobs:
         with:
           persist-credentials: false # builds third-party code (cuda-oxide)
 
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # stable
 
       - name: Install build deps for cargo publish verification
         run: |
