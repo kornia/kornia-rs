@@ -18,9 +18,7 @@
 
 use std::{hint::black_box, sync::Arc, time::Instant};
 
-use cudarc::driver::{
-    sys::CUevent_flags, CudaContext, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
-};
+use cudarc::driver::{sys::CUevent_flags, CudaContext, CudaSlice, CudaStream};
 use kornia_image::{Image, ImageError, ImageSize};
 use kornia_imgproc::enhance::adjust_brightness;
 use kornia_imgproc::{
@@ -36,10 +34,9 @@ use kornia_imgproc::{
     },
     flip::{horizontal_flip, vertical_flip},
     interpolation::InterpolationMode,
-    warp::{get_rotation_matrix2d, warp_affine_u8},
+    warp::{get_rotation_matrix2d, warp_affine_u8, warp_perspective_u8},
 };
 use kornia_oxide_kernels::ENTRIES;
-use kornia_tensor::Tensor;
 
 const WARMUP: u32 = 50;
 const ROUNDS: u32 = 5;
@@ -54,7 +51,7 @@ type GpuFn = fn(
     ImageSize,
 ) -> Result<(), CudaColorError>;
 
-/// One row: an op at one size, its CPU path and its public GPU launcher.
+/// One row: an op at one size, its CPU path and its GPU arm.
 struct Case {
     op: &'static str,
     size: (usize, usize),
@@ -64,7 +61,8 @@ struct Case {
     bytes_per_px: usize,
     /// Builds the CPU runner around the input bytes.
     cpu: fn(ImageSize, Vec<u8>) -> Box<dyn CpuRun>,
-    gpu: GpuFn,
+    /// The public launcher, or `None` to run the CPU path's function on device images.
+    gpu: Option<GpuFn>,
 }
 
 fn gray_cpu(size: ImageSize, input: Vec<u8>) -> Box<dyn CpuRun> {
@@ -87,7 +85,7 @@ const fn gray(size: (usize, usize)) -> Case {
         in_ch: 3,
         bytes_per_px: 4,
         cpu: gray_cpu,
-        gpu: gray_gpu,
+        gpu: Some(gray_gpu),
     }
 }
 
@@ -98,9 +96,9 @@ const fn sepia(size: (usize, usize)) -> Case {
         in_ch: 3,
         bytes_per_px: 6,
         cpu: |size, input| cpu_op::<3, 3>(size, input, sepia_from_rgb_u8),
-        gpu: |stream, src, dst, size| {
+        gpu: Some(|stream, src, dst, size| {
             launch_sepia_from_rgb_u8(stream, src, dst, size.width * size.height)
-        },
+        }),
     }
 }
 
@@ -127,7 +125,7 @@ const fn bgr(size: (usize, usize)) -> Case {
         in_ch: 3,
         bytes_per_px: 6,
         cpu: bgr_cpu,
-        gpu: bgr_gpu,
+        gpu: Some(bgr_gpu),
     }
 }
 
@@ -159,7 +157,7 @@ const fn colormap(size: (usize, usize)) -> Case {
         in_ch: 1,
         bytes_per_px: 4,
         cpu: colormap_cpu,
-        gpu: colormap_gpu,
+        gpu: Some(colormap_gpu),
     }
 }
 
@@ -186,7 +184,7 @@ const fn rgb_from_rgba_case(size: (usize, usize)) -> Case {
         in_ch: 4,
         bytes_per_px: 7,
         cpu: rgb_from_rgba_cpu,
-        gpu: rgb_from_rgba_gpu,
+        gpu: Some(rgb_from_rgba_gpu),
     }
 }
 
@@ -213,35 +211,8 @@ const fn rgb_from_bgra_case(size: (usize, usize)) -> Case {
         in_ch: 4,
         bytes_per_px: 7,
         cpu: rgb_from_bgra_cpu,
-        gpu: rgb_from_bgra_gpu,
+        gpu: Some(rgb_from_bgra_gpu),
     }
-}
-
-/// GPU arm of an op without a public launcher: `f` on images that borrow the
-/// device buffers.
-fn run_on_images<const C: usize>(
-    stream: &Arc<CudaStream>,
-    src: &CudaSlice<u8>,
-    dst: &mut CudaSlice<u8>,
-    size: ImageSize,
-    f: fn(&Image<u8, C>, &mut Image<u8, C>) -> Result<(), ImageError>,
-) -> Result<(), CudaColorError> {
-    let shape = [size.height, size.width, C];
-    let borrow = |ptr| {
-        // SAFETY: `ptr` is a buffer of `shape` bytes that outlives the image, and a
-        // foreign tensor never frees its memory.
-        let slice = unsafe { stream.upgrade_device_ptr::<u8>(ptr, shape.iter().product()) };
-        let owner = Box::new(());
-        Image::<u8, C>(Tensor::from_foreign_cudaslice(
-            slice,
-            shape,
-            stream.clone(),
-            owner,
-        ))
-    };
-    let src = borrow(src.device_ptr(stream).0);
-    let mut dst = borrow(dst.device_ptr_mut(stream).0);
-    f(&src, &mut dst).map_err(|e| CudaColorError::Cuda(e.to_string()))
 }
 
 /// `horizontal_flip` at `size`: `C` bytes read and `C` written per pixel.
@@ -252,7 +223,7 @@ const fn hflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
         in_ch: C,
         bytes_per_px: 2 * C,
         cpu: |size, input| cpu_op::<C, C>(size, input, horizontal_flip),
-        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, horizontal_flip),
+        gpu: None,
     }
 }
 
@@ -260,7 +231,6 @@ const fn hflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
 const fn vflip<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     Case {
         cpu: |size, input| cpu_op::<C, C>(size, input, vertical_flip),
-        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, vertical_flip),
         ..hflip::<C>(op, size)
     }
 }
@@ -292,6 +262,18 @@ fn rotate_bilinear<const C: usize>(
     rotate(src, dst, InterpolationMode::Bilinear)
 }
 
+/// `warp_perspective_u8` with nearest sampling: [`rotate`] and a tilt that moves the
+/// divisor by up to a tenth along each axis.
+fn tilt_nearest<const C: usize>(
+    src: &Image<u8, C>,
+    dst: &mut Image<u8, C>,
+) -> Result<(), ImageError> {
+    let (w, h) = (src.width() as f32, src.height() as f32);
+    let [a, b, c, d, e, f] = get_rotation_matrix2d((w / 2.0, h / 2.0), 30.0, 1.0);
+    let m = [a, b, c, d, e, f, 0.1 / w, 0.1 / h, 1.0];
+    warp_perspective_u8(src, dst, &m, InterpolationMode::Nearest)
+}
+
 /// [`rotate_nearest`] at `size`: `C` bytes written and at most `C` read per pixel.
 const fn warp_nearest<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     Case {
@@ -300,7 +282,7 @@ const fn warp_nearest<const C: usize>(op: &'static str, size: (usize, usize)) ->
         in_ch: C,
         bytes_per_px: 2 * C,
         cpu: |size, input| cpu_op::<C, C>(size, input, rotate_nearest),
-        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, rotate_nearest),
+        gpu: None,
     }
 }
 
@@ -309,7 +291,14 @@ const fn warp_nearest<const C: usize>(op: &'static str, size: (usize, usize)) ->
 const fn warp_bilinear<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
     Case {
         cpu: |size, input| cpu_op::<C, C>(size, input, rotate_bilinear),
-        gpu: |stream, src, dst, size| run_on_images::<C>(stream, src, dst, size, rotate_bilinear),
+        ..warp_nearest::<C>(op, size)
+    }
+}
+
+/// [`tilt_nearest`] at `size`, as [`warp_nearest`].
+const fn perspective_nearest<const C: usize>(op: &'static str, size: (usize, usize)) -> Case {
+    Case {
+        cpu: |size, input| cpu_op::<C, C>(size, input, tilt_nearest),
         ..warp_nearest::<C>(op, size)
     }
 }
@@ -369,12 +358,24 @@ const CASES: &[Case] = &[
     warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (320, 240)),
     warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (1920, 1080)),
     warp_bilinear::<4>("warp_affine_u8_bilinear_c4", (3840, 2160)),
+    perspective_nearest::<1>("warp_perspective_u8_nearest_c1", (320, 240)),
+    perspective_nearest::<1>("warp_perspective_u8_nearest_c1", (1920, 1080)),
+    perspective_nearest::<1>("warp_perspective_u8_nearest_c1", (3840, 2160)),
+    perspective_nearest::<3>("warp_perspective_u8_nearest_c3", (320, 240)),
+    perspective_nearest::<3>("warp_perspective_u8_nearest_c3", (1920, 1080)),
+    perspective_nearest::<3>("warp_perspective_u8_nearest_c3", (3840, 2160)),
+    perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (320, 240)),
+    perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (1920, 1080)),
+    perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (3840, 2160)),
 ];
 
 /// A CPU op with its images preallocated.
 trait CpuRun {
     fn run(&mut self);
     fn output(&self) -> &[u8];
+    /// The GPU launch to time: the same function on device images, made here and
+    /// compared once with the output of [`run`](Self::run).
+    fn on_device(&self, stream: &Arc<CudaStream>, op: &str) -> Box<dyn FnMut()>;
 }
 
 struct CpuOp<const C: usize, const D: usize> {
@@ -389,6 +390,15 @@ impl<const C: usize, const D: usize> CpuRun for CpuOp<C, D> {
     }
     fn output(&self) -> &[u8] {
         self.dst.as_slice()
+    }
+    fn on_device(&self, stream: &Arc<CudaStream>, op: &str) -> Box<dyn FnMut()> {
+        let (size, f) = (self.dst.size(), self.f);
+        let src = self.src.to_cuda(stream).expect("htod");
+        let mut dst = Image::zeros_cuda(size, stream).expect("alloc");
+        f(&src, &mut dst).expect("launch");
+        let out = dst.to_host_owned().expect("dtoh");
+        assert_eq!(out.as_slice(), self.output(), "{op} GPU != CPU at {size}");
+        Box::new(move || f(black_box(&src), black_box(&mut dst)).expect("launch"))
     }
 }
 
@@ -470,7 +480,7 @@ fn main() {
         Err(_) => "NVRTC fallback",
     };
     println!(
-        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  vflip: {}  warp: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
+        "<!-- bench_cuda_oxide  GPU: {} (sm_{major}{minor})  gray: {}  bgr: {}  colormap: {}  rgba: {}  bgra: {}  hflip: {}  vflip: {}  warp: {}  perspective: {}  warmup={WARMUP} rounds={ROUNDS} iters={ITERS} cycles={CYCLES}  CPU threads: {} -->",
         ctx.name().unwrap_or_default(),
         path("gray_from_rgb_u8"),
         path("bgr_from_rgb_u8"),
@@ -480,6 +490,7 @@ fn main() {
         path("horizontal_flip_u8_c3"),
         path("vertical_flip_u8"),
         path("warp_affine_u8_nearest_c3"),
+        path("warp_perspective_u8_nearest_c3"),
         std::thread::available_parallelism().map_or(0, |n| n.get()),
     );
     // The A/B script also compiles this bench against revisions with host-only brightness.
@@ -506,30 +517,37 @@ fn main() {
         let input: Vec<u8> = (0..n * case.in_ch)
             .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(7) as u8)
             .collect();
-        let src = stream.clone_htod(&input).expect("htod");
-        let mut cpu = (case.cpu)(size, input);
+        let mut cpu = (case.cpu)(size, input.clone());
         cpu.run();
-        let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
-        (case.gpu)(&stream, &src, &mut dst, size).expect("launch");
-        let out = stream.clone_dtoh(&dst).expect("dtoh");
-        stream.synchronize().expect("sync");
-        assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
+        let stream = &stream;
+        let launch: Box<dyn FnMut()> = match case.gpu {
+            None => cpu.on_device(stream, case.op),
+            Some(gpu) => {
+                let src = stream.clone_htod(&input).expect("htod");
+                let mut dst = stream.alloc_zeros::<u8>(cpu.output().len()).expect("alloc");
+                gpu(stream, &src, &mut dst, size).expect("launch");
+                let out = stream.clone_dtoh(&dst).expect("dtoh");
+                stream.synchronize().expect("sync");
+                assert_eq!(out, cpu.output(), "{} GPU != CPU at {w}x{h}", case.op);
+                Box::new(move || {
+                    gpu(
+                        black_box(stream),
+                        black_box(&src),
+                        black_box(&mut dst),
+                        black_box(size),
+                    )
+                    .expect("launch");
+                })
+            }
+        };
         measure(
             &ctx,
-            &stream,
+            stream,
             case.op,
             case.size,
             case.bytes_per_px,
             || cpu.run(),
-            || {
-                (case.gpu)(
-                    black_box(&stream),
-                    black_box(&src),
-                    black_box(&mut dst),
-                    black_box(size),
-                )
-                .expect("launch");
-            },
+            launch,
         );
     }
 

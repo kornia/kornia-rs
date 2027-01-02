@@ -20,10 +20,14 @@ fn truncate(v: f32) -> u32 {
 /// below 0.
 #[inline(always)]
 fn round_to_index(v: f32, len: u32) -> u32 {
-    let t = truncate(v);
-    let up = (v - t as f32 >= 0.5) as u32;
-    // The first `min` keeps the sum from overflowing for a saturated `t`.
-    (t.min(len - 1) + up).min(len - 1)
+    let up: f32;
+    // Rounding the sum toward zero keeps it on its side of every integer, so the
+    // truncation is exact.
+    // SAFETY: register-only arithmetic, no memory or side effects.
+    unsafe {
+        ptx_asm!("add.rz.f32 %0, %1, 0f3F000000;", out("=f") up, in("f") v, options(register_only));
+    }
+    truncate(up).min(len - 1)
 }
 
 /// `warp::affine::axis_in_bounds`, with `s = d * x + s0` already evaluated.
@@ -154,6 +158,107 @@ pub unsafe fn warp_affine_u8_nearest_c4(
     dst_h: u32,
 ) {
     let map = affine_map([m0, m1, m2, m3, m4, m5], src_w, src_h);
+    // SAFETY: this kernel's contract.
+    unsafe { warp_nearest::<4>(src, dst, (src_w, src_h), (dst_w, dst_h), map) }
+}
+
+/// The coordinate of `warp::perspective::transform_point` under the inverse matrix
+/// `m`. The grouping is the CPU's: do not regroup.
+#[inline(always)]
+fn perspective_map(m: [f32; 9], src_w: u32, src_h: u32) -> impl Fn(f32, f32) -> Option<(f32, f32)> {
+    let [m0, m1, m2, m3, m4, m5, m6, m7, m8] = m;
+    move |xf, yf| {
+        let w = m6 * xf + m7 * yf + m8;
+        let sx = (m0 * xf + m1 * yf + m2) / w;
+        let sy = (m3 * xf + m4 * yf + m5) / w;
+        // A `w` of 0 gives an infinity or a NaN, which both fail the test.
+        let inside = sx >= 0.0 && sx < src_w as f32 && sy >= 0.0 && sy < src_h as f32;
+        inside.then_some((sx, sy))
+    }
+}
+
+/// Perspective warp of a 1-channel u8 image with nearest sampling. `m0..m8` is the
+/// inverse (dst -> src) homography, row-major. The source is `src_w` x `src_h` pixels and the
+/// destination `dst_w` x `dst_h`.
+///
+/// # Safety
+///
+/// As [`warp_affine_u8_nearest_c1`].
+#[kernel]
+pub unsafe fn warp_perspective_u8_nearest_c1(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let map = perspective_map([m0, m1, m2, m3, m4, m5, m6, m7, m8], src_w, src_h);
+    // SAFETY: this kernel's contract.
+    unsafe { warp_nearest::<1>(src, dst, (src_w, src_h), (dst_w, dst_h), map) }
+}
+
+/// As [`warp_perspective_u8_nearest_c1`], for 3 interleaved channels.
+///
+/// # Safety
+///
+/// As [`warp_perspective_u8_nearest_c1`], with 3 bytes per pixel.
+#[kernel]
+pub unsafe fn warp_perspective_u8_nearest_c3(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let map = perspective_map([m0, m1, m2, m3, m4, m5, m6, m7, m8], src_w, src_h);
+    // SAFETY: this kernel's contract.
+    unsafe { warp_nearest::<3>(src, dst, (src_w, src_h), (dst_w, dst_h), map) }
+}
+
+/// As [`warp_perspective_u8_nearest_c1`], for 4 interleaved channels.
+///
+/// # Safety
+///
+/// As [`warp_perspective_u8_nearest_c1`], with 4 bytes per pixel.
+#[kernel]
+pub unsafe fn warp_perspective_u8_nearest_c4(
+    src: *const u8,
+    dst: *mut u8,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    m4: f32,
+    m5: f32,
+    m6: f32,
+    m7: f32,
+    m8: f32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let map = perspective_map([m0, m1, m2, m3, m4, m5, m6, m7, m8], src_w, src_h);
     // SAFETY: this kernel's contract.
     unsafe { warp_nearest::<4>(src, dst, (src_w, src_h), (dst_w, dst_h), map) }
 }

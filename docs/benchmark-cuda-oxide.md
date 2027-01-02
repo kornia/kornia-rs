@@ -20,9 +20,11 @@ One row per kernel (and arch), plus a short section. Method:
 | `vertical_flip_u8` (1, 3, 4 channels) | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096 (0.017 from L2), 0.288, 0.384 | 1.55, 2.80, 3.52 (16 threads) | new op, no kernel on main |
 | `vertical_flip_u8` (1, 3, 4 channels) | sm_87 (Orin), PTX sm_75 | yes | 0.179, 0.520, 0.692 | not recorded | new op, no kernel on main |
 | `adjust_brightness_f32` | sm_87 (Orin), PTX sm_75 | yes | 0.891-0.894 | 1.57-1.61 (6 threads) | new op, no kernel on main |
-| `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.101, 0.445, 0.532 | not recorded | 0.97, 1.00, 1.00 median (unlocked) |
-| `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 0.921, 1.155, 1.413 | not recorded | 0.98, 0.97, 0.96 min (unlocked) |
+| `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.096, 0.441, 0.517 | not recorded | 0.92, 1.00, 1.00 median (unlocked) |
+| `warp_affine_u8_nearest_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 0.921, 1.155, 1.413 (before #2111) | not recorded | 0.98, 0.97, 0.96 min (unlocked) |
 | `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.504, 0.649, 0.785 | not recorded | 0.99, 0.99, 1.02 median (unlocked) |
+| `warp_affine_u8_bilinear_c1`, `_c3`, `_c4` | sm_87 (Orin), PTX sm_75 | yes | 3.289, 3.988, 4.773 | not recorded | 0.98, 0.99, 1.00 min (unlocked) |
+| `warp_perspective_u8_nearest_c1`, `_c3`, `_c4` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.114, 0.436, 0.517 | 23.9-25.8, 29.6-31.0, 24.6-26.8 (2 threads) | 0.98, 1.00, 1.00 median (unlocked) |
 | `hamming_nearest_two` | sm_89 (RTX 4050 Laptop), PTX sm_75 | yes | 0.478 (4096 x 4096 descriptors, whole call) | 9.59 (the same, 4 threads) | new op, no kernel on main |
 
 ## System
@@ -441,16 +443,17 @@ all other values by bits, including signed zero.
 Per-pixel f32 coordinate, bounds test and rounded index of the CPU path, 1 px/thread in blocks of
 32x8. Replaces main's NVRTC kernels of the same names, which stay as the fallback.
 
-- **Codegen:** `ptxas -v -arch=sm_87`: 14, 18 and 14 registers, 0 bytes stack, 0 spills.
-- **Against main's NVRTC kernels** (2026-12-27, RTX 4050 Laptop, driver clocks): this bench built at
-  `823c32a0` and at the port, cut to these rows with the CPU timed once, six alternating runs each.
-  Median of the runs' medians, ms, NVRTC / cuda-oxide:
+- **Codegen:** `ptxas -v -arch=sm_87`: 12, 18 and 14 registers, 0 bytes stack, 0 spills.
+- **Against the NVRTC kernels** (2026-12-29, RTX 4050 Laptop, driver clocks): this bench built at
+  `2b620272` without the PTX and at #2111's nearest port, which rounds the coordinate in fewer
+  instructions. Cut to the nearest rows with the CPU timed once, six alternating runs each. Median of
+  the runs' medians, ms, NVRTC / cuda-oxide:
 
   | Channels | 1920x1080 | 3840x2160 |
   |---:|---:|---:|
-  | 1 | 0.0275 / 0.0268 | 0.1058 / 0.1028 |
-  | 3 | 0.0422 / 0.0406 | 0.4572 / 0.4559 |
-  | 4 | 0.0536 / 0.0527 | 0.5429 / 0.5414 |
+  | 1 | 0.0273 / 0.0253 | 0.1041 / 0.0958 |
+  | 3 | 0.0420 / 0.0415 | 0.4400 / 0.4407 |
+  | 4 | 0.0538 / 0.0529 | 0.5173 / 0.5171 |
 
 - **On Orin** (2026-12-27, `sm_87`, MAXN_SUPER, clocks not locked, `62102f63` against `0568db82`):
   the row in the table above is the minimum over the cycles, median of six alternating runs each.
@@ -472,6 +475,26 @@ Valid span and Q16 coordinate of the CPU path, once per row in shared memory, th
   | 1 | 0.1281 / 0.1277 | 0.5087 / 0.5037 |
   | 3 | 0.1452 / 0.1454 | 0.6575 / 0.6490 |
   | 4 | 0.1699 / 0.1731 | 0.7711 / 0.7853 |
+
+- **On Orin** (2026-12-28, `sm_87`, MAXN_SUPER, clocks not locked, the commit before `bce2058c`
+  against `bce2058c`): the row in the table above is each run's fastest cycle, median of six
+  alternating runs. Other programs were running.
+- **Not measured:** other libraries.
+
+## `warp_perspective_u8_nearest_c1`, `_c3` and `_c4`
+
+As `warp_affine_u8_nearest_*`, with the CPU's perspective coordinate: two divisions per pixel.
+Replaces main's NVRTC kernels of the same names, which stay as the fallback.
+
+- **Codegen:** `ptxas -v -arch=sm_87`: 21 registers each, 0 bytes stack, 0 spills.
+- **Against main's NVRTC kernels:** in the runs of `warp_affine_u8_nearest_*` above, with a rotation by
+  30 degrees and a tilt. Median of the runs' medians, ms, NVRTC / cuda-oxide:
+
+  | Channels | 1920x1080 | 3840x2160 |
+  |---:|---:|---:|
+  | 1 | 0.0297 / 0.0291 | 0.1162 / 0.1144 |
+  | 3 | 0.0440 / 0.0421 | 0.4353 / 0.4355 |
+  | 4 | 0.0543 / 0.0532 | 0.5177 / 0.5168 |
 
 - **Not measured:** Jetson Orin and other libraries.
 
