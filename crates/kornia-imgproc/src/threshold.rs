@@ -539,6 +539,44 @@ where
 /// # Ok::<(), kornia_image::ImageError>(())
 /// ```
 pub fn compute_otsu_threshold(src: &Image<u8, 1>) -> Result<u8, ImageError> {
+    compute_otsu_threshold_with_separability(src).map(|(threshold, _)| threshold)
+}
+
+/// Compute Otsu's threshold together with its separability `eta`.
+///
+/// `eta` is the between-class variance divided by the total variance,
+/// from 0 to 1. Empty and constant images give `(0, 0.0)`, and so does an image
+/// without a usable split (see [`compute_otsu_threshold`]).
+///
+/// # Arguments
+///
+/// * `src` - The input single-channel `u8` image, in host memory, or in device
+///   memory with the `cuda` feature.
+///
+/// # Returns
+///
+/// The same threshold as [`compute_otsu_threshold`], and `eta`.
+///
+/// # Errors
+///
+/// Returns an error if the histogram of `src` cannot be computed.
+///
+/// # Example
+///
+/// ```
+/// use kornia_image::{Image, ImageSize};
+/// use kornia_imgproc::threshold::compute_otsu_threshold_with_separability;
+///
+/// let size = ImageSize { width: 2, height: 2 };
+/// let src = Image::<u8, 1>::new(size, vec![0, 0, 200, 200])?;
+/// let (threshold, eta) = compute_otsu_threshold_with_separability(&src)?;
+/// assert_eq!(threshold, 0);
+/// assert!((eta - 1.0).abs() < 1e-12);
+/// # Ok::<(), kornia_image::ImageError>(())
+/// ```
+pub fn compute_otsu_threshold_with_separability(
+    src: &Image<u8, 1>,
+) -> Result<(u8, f64), ImageError> {
     let mut hist = [0; NUM_LEVELS];
     compute_histogram(src, &mut hist, NUM_LEVELS)?;
     Ok(otsu_from_histogram(&hist))
@@ -595,14 +633,14 @@ pub fn threshold_otsu(
     Ok(threshold)
 }
 
-/// Level with the largest between-class variance, or 0 without a split.
+/// Best split level and its separability, or `(0, 0.0)` without a split.
 ///
 /// The class means update from level to level. The order of the floating-point
 /// operations decides which of several equal splits wins, so keep it.
-fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> u8 {
+fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> (u8, f64) {
     let total: usize = hist.iter().sum();
     if total == 0 {
-        return 0;
+        return (0, 0.0);
     }
     let scale = 1.0 / total as f64;
     let mean = scale
@@ -612,6 +650,15 @@ fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> u8 {
             .map(|(level, &count)| level as f64 * count as f64)
             .sum::<f64>();
 
+    let total_variance = scale
+        * hist
+            .iter()
+            .enumerate()
+            .map(|(level, &count)| {
+                let diff = level as f64 - mean;
+                count as f64 * diff * diff
+            })
+            .sum::<f64>();
     // A class with a smaller share of the pixels than this counts as empty.
     let min_share = f64::from(f32::EPSILON);
     let (mut dark_share, mut dark_mean) = (0.0, 0.0);
@@ -638,7 +685,12 @@ fn otsu_from_histogram(hist: &[usize; NUM_LEVELS]) -> u8 {
             best_level = level;
         }
     }
-    best_level
+    let eta = if total_variance > 0.0 {
+        (best_variance / total_variance).clamp(0.0, 1.0)
+    } else {
+        0.0 // all pixels identical: avoid dividing by zero
+    };
+    (best_level, eta)
 }
 
 // TODO: triangle
