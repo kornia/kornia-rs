@@ -8,6 +8,10 @@ use kornia_algebra::{Mat3F64, Mat4F64, QuatF64, Vec3F64, Vec4F64, SE3F64, SO3F64
 // Minimum horizontal X-axis projection before falling back to local +Y at pitch ±pi/2.
 const YAW_GIMBAL_LOCK_TOL: f64 = 1e-12;
 
+/// Largest [`Pose3d::rotation_defect`] of a pose [`Pose3d::is_rigid`] accepts: room
+/// for a rotation built from an `f32` quaternion, far below any real scale.
+const RIGID_ROTATION_TOLERANCE: f64 = 1e-5;
+
 /// Errors when constructing a [`Pose3d`] from a quaternion and translation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -252,6 +256,17 @@ impl Pose3d {
             return f64::INFINITY;
         }
         residual.iter().fold(0.0, |acc, v| acc.max(v.abs()))
+    }
+
+    /// Whether the pose is finite with an orthonormal, `det > 0` rotation: a finite
+    /// translation, a [`Pose3d::rotation_defect`] of at most `1e-5` (a non-finite
+    /// rotation has an infinite defect) and a positive determinant.
+    pub(crate) fn is_rigid(&self) -> bool {
+        let t = self.translation;
+        let finite_t = t.x.is_finite() && t.y.is_finite() && t.z.is_finite();
+        finite_t
+            && self.rotation_defect() <= RIGID_ROTATION_TOLERANCE
+            && self.rotation.determinant() > 0.0
     }
 
     /// The pose with its rotation projected back onto `SO(3)`; the

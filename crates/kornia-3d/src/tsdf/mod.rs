@@ -694,16 +694,9 @@ pub(crate) fn fp_env_is_default() -> bool {
     true
 }
 
-/// Largest [`Pose3d::rotation_defect`] of an accepted pose rotation: room
-/// for a rotation built from an `f32` quaternion, far below any real scale.
-const ROTATION_TOLERANCE: f64 = 1e-5;
-
-/// `Ok` for a finite pose with an orthonormal, `det = +1` rotation.
+/// `Ok` for a finite pose with an orthonormal, `det = +1` rotation ([`Pose3d::is_rigid`]).
 pub(crate) fn check_pose(p: &Pose3d) -> Result<(), TsdfError> {
-    let t = p.translation;
-    let finite_t = t.x.is_finite() && t.y.is_finite() && t.z.is_finite();
-    // a non-finite rotation has an infinite defect
-    if !(finite_t && p.rotation_defect() <= ROTATION_TOLERANCE && p.rotation.determinant() > 0.0) {
+    if !p.is_rigid() {
         return Err(TsdfError::InvalidTransform);
     }
     Ok(())
