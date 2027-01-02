@@ -84,8 +84,9 @@ A pass that runs every few hours costs more in re-reading than in reviewing.
 - **Merge between passes without a model.** A PR reviewed as clean whose checks
   were still running needs no second reading: a script may look every few
   minutes. When the head, the base branch, the body and what people said are unchanged and
-  `pr_gate.py check` exits 4, and no peer review request is pending (section 5), it posts the stored `APPROVE`, then does
-  section 6 step 1. Any edit, new base branch, new thread or comment by a person since the
+  `pr_gate.py check` exits 4, it posts the stored `APPROVE`, then does
+  section 6 step 1. A peer review request cancels a stored `APPROVE`: when it
+  ends, the PR goes back to section 5, and only the decision made there counts. Any edit, new base branch, new thread or comment by a person since the
   review sends the PR back to a review; a check turning green does not.
 - **One short session per PR**, never one session for the queue: a long session
   pays for every earlier PR again on each turn. Give it the PR text, the linked
