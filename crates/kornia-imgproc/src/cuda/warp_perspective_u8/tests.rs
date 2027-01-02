@@ -59,6 +59,12 @@ fn check_bit_exact<const C: usize>(build: Build) {
                 [1.0, 0.0, 0.0, slope, 1.0, shift, 0.0, 0.0, 1.0],
             );
         }
+        // A slope so small that the bound of a row is above `i64::MAX`.
+        for (i, slope) in [(3, 1e-19), (6, 1e-20), (6, -1e-20)] {
+            let mut m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            m[i] = slope;
+            check((16, 12), (20, 14), m);
+        }
         // Coordinates that are not numbers: infinity times 0.
         check(
             (16, 12),

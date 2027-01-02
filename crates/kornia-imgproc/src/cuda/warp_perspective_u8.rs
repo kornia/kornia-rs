@@ -23,9 +23,7 @@
 //!
 //! The launcher takes the ALREADY-INVERTED homography: the adapter inverts
 //! with the same `inverse_perspective_matrix` the CPU path calls.
-//!
-//! As for [`super::warp_affine_u8`], the kernels for 1, 3 and 4 channels are
-//! written in Rust, and the NVRTC kernel below is their fallback.
+//! The kernels for 1, 3 and 4 channels are in Rust; the one below is their fallback.
 
 use std::sync::Arc;
 
@@ -50,7 +48,7 @@ __device__ __forceinline__ void constrain_span(
         return;
     }}
     float k = -b / a;
-    if (k != k) k = 0.0f; // as the CPU's cast of NaN
+    k = k == k ? fminf(k, 1e18f) : 0.0f; // the CPU's limit, and its cast of NaN
     if (ge) {{
         if (a > 0.0f) {{ long long v = (long long)ceilf(k);      if (v > *lo) *lo = v; }}
         else          {{ long long v = (long long)floorf(k) + 1; if (v < *hi) *hi = v; }}

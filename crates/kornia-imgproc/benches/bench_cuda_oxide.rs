@@ -376,13 +376,10 @@ const CASES: &[Case] = &[
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (320, 240)),
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (1920, 1080)),
     perspective_nearest::<4>("warp_perspective_u8_nearest_c4", (3840, 2160)),
-    perspective_bilinear::<1>("warp_perspective_u8_bilinear_c1", (320, 240)),
     perspective_bilinear::<1>("warp_perspective_u8_bilinear_c1", (1920, 1080)),
     perspective_bilinear::<1>("warp_perspective_u8_bilinear_c1", (3840, 2160)),
-    perspective_bilinear::<3>("warp_perspective_u8_bilinear_c3", (320, 240)),
     perspective_bilinear::<3>("warp_perspective_u8_bilinear_c3", (1920, 1080)),
     perspective_bilinear::<3>("warp_perspective_u8_bilinear_c3", (3840, 2160)),
-    perspective_bilinear::<4>("warp_perspective_u8_bilinear_c4", (320, 240)),
     perspective_bilinear::<4>("warp_perspective_u8_bilinear_c4", (1920, 1080)),
     perspective_bilinear::<4>("warp_perspective_u8_bilinear_c4", (3840, 2160)),
 ];
